@@ -4,6 +4,7 @@
 #include "logger.h"
 #include "processregistry.h"
 #include "silencedetector.h"
+#include "denoisepreset.h"
 #include "videoenhancer.h"
 #include "videoframeview.h"
 #include "videofxworker.h"
@@ -37,6 +38,9 @@
 #include <QStyle>
 #include <QStyleOptionSlider>
 #include <QTimer>
+#ifdef Q_OS_WIN
+#include <windows.h>
+#endif
 #include <QToolButton>
 #include <QVBoxLayout>
 #include <QVideoFrame>
@@ -1052,14 +1056,23 @@ bool VideoPlayerWidget::openMedia(const QString &filePath)
     m_endReached = false;
     m_endPaused = false;
 
-    // 音频降噪开着：已有降噪副本直接播副本；否则后台生成，就绪后自动无缝切换
+    // 音频降噪开着：已有降噪副本直接播副本；否则延迟 2.5s 后台生成（就绪后自动无缝切换）。
+    // 延迟的原因：ffmpeg 生成副本要整读一遍视频文件，立即启动会与起播解码爆发期
+    // 抢磁盘/CPU，造成“开降噪后起播卡顿”
     QString actual = m_logicalPath;
     if (m_denoiseAudioOn) {
         const QString cached = denoisedCachePath(m_logicalPath);
-        if (QFileInfo::exists(cached))
+        if (QFileInfo::exists(cached)) {
             actual = cached;
-        else
-            startDenoiseBuild(m_logicalPath);
+        } else {
+            const QString lp = m_logicalPath;
+            QTimer::singleShot(2500, this, [this, lp]() {
+                // 期间可能已切走视频/关了降噪/已有副本：满足条件才真正启动
+                if (m_denoiseAudioOn && hasMedia() && m_logicalPath == lp
+                    && m_loadedPath == lp && m_denoiseActiveFile.isEmpty())
+                    startDenoiseBuild(lp);
+            });
+        }
     }
 
     m_player->setSource(QUrl::fromLocalFile(actual));
@@ -1481,12 +1494,28 @@ void VideoPlayerWidget::startDenoiseBuild(const QString &logicalPath)
                     swapPlaybackTo(out, logical);
                 }
             });
-    // 视频流直接复制（快且无损），只对音轨做 afftdn 降噪后转 AAC
+    connect(proc, &QProcess::started, proc, [proc]() {
+#ifdef Q_OS_WIN
+        // 生成进程降到“低于正常”优先级：afftdn+编码虽轻，也绝不与播放解码抢 CPU/磁盘
+        const auto pid = proc->processId();
+        if (pid != 0) {
+            HANDLE h = ::OpenProcess(PROCESS_SET_INFORMATION, FALSE, pid);
+            if (h) {
+                ::SetPriorityClass(h, BELOW_NORMAL_PRIORITY_CLASS);
+                ::CloseHandle(h);
+            }
+        }
+#else
+        Q_UNUSED(proc);
+#endif
+    });
+    // 视频流直接复制（快且无损），只对音轨做降噪后转 AAC；滤镜链由 DenoisePreset 统一构造
+    // （标准 afftdn / AI arnndn + 强度档位 + 带宽前置），与导出共用同一份配置
     proc->start(ff, {QStringLiteral("-y"), QStringLiteral("-hide_banner"),
                      QStringLiteral("-loglevel"), QStringLiteral("error"),
                      QStringLiteral("-i"), logicalPath,
                      QStringLiteral("-c:v"), QStringLiteral("copy"),
-                     QStringLiteral("-af"), QStringLiteral("afftdn=nr=12:nf=-30:tn=1"),
+                     QStringLiteral("-af"), DenoisePreset::buildDenoiseChain(),
                      QStringLiteral("-c:a"), QStringLiteral("aac"),
                      QStringLiteral("-b:a"), QStringLiteral("160k"),
                      part});

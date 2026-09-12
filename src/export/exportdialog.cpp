@@ -3,6 +3,7 @@
 #include "logger.h"
 #include "settingsdialog.h"
 #include "silencedetector.h"
+#include "denoisepreset.h"
 #include "silencestore.h"
 #include "subtitletypes.h"
 #include "subtitlestore.h"
@@ -210,7 +211,7 @@ ExportDialog::ExportDialog(const QString &srcPath, qint64 durationMs, QWidget *p
     m_skipSilence = new QCheckBox(QStringLiteral("跳过静音段（按静音分析结果裁剪）"), optBox);
     m_burnSub = new QCheckBox(QStringLiteral("烧录字幕（把已有字幕写进画面）"), optBox);
     m_enhance->setToolTip(QStringLiteral("与播放器「画质增强」效果一致"));
-    m_denoise->setToolTip(QStringLiteral("使用 ffmpeg afftdn 滤镜处理音轨，画面保持原样；"
+    m_denoise->setToolTip(QStringLiteral("对音轨做降噪处理（算法与强度在 设置→通用→音频降噪），画面保持原样；"
                                          "播放器工具栏的「降噪」同样只处理声音"));
     if (!m_hasRanges) {
         m_skipSilence->setEnabled(false);
@@ -505,7 +506,7 @@ void ExportDialog::buildPlans()
     if (m_enhance->isChecked())
         vf << QStringLiteral("eq=contrast=1.12:saturation=1.32");
     if (m_denoise->isChecked())
-        af << QStringLiteral("afftdn=nr=12:nf=-30:tn=1");
+        af << DenoisePreset::buildDenoiseChain(); // 统一降噪链（标准/AI 档 + 强度 + 带宽前置）
     if (burn) {
         // 去静音时字幕按保留段重映射到合并输出（0 起始）；否则按自定义范围平移
         const QString srt = remove ? makeTrimmedSubtitleFile(m_src, keeps, m_tmpDir)

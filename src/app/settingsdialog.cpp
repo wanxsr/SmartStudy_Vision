@@ -169,6 +169,26 @@ QString llmApiModel()
     return s.value(QStringLiteral("llm/apiModel")).toString().trimmed();
 }
 
+QString denoiseMode()
+{
+    QSettings s;
+    return s.value(QStringLiteral("denoise/mode"), QStringLiteral("standard")).toString().trimmed();
+}
+
+QString denoiseStrength()
+{
+    QSettings s;
+    return s.value(QStringLiteral("denoise/strength"), QStringLiteral("medium"))
+        .toString()
+        .trimmed();
+}
+
+QString denoiseModelPath()
+{
+    QSettings s;
+    return s.value(QStringLiteral("denoise/model")).toString().trimmed();
+}
+
 } // namespace AppSettings
 
 SettingsDialog::SettingsDialog(const QList<ShortcutRow> &shortcuts, QWidget *parent)
@@ -327,6 +347,37 @@ QWidget *SettingsDialog::makeGeneralPage()
         ap->setChecked(m_autoPolish);
         form->addRow(QStringLiteral(""), ap);
         connect(ap, &QCheckBox::toggled, this, [this](bool on) { m_autoPolish = on; });
+    }
+
+    // ---- 音频降噪：算法/强度全局档位，播放副本与导出共用同一份滤镜链 ----
+    form->addRow(QStringLiteral(""), new QLabel(QStringLiteral("音频降噪"), w));
+    m_denoiseMode = new QComboBox(w);
+    m_denoiseMode->addItem(QStringLiteral("标准（afftdn，稳态噪声/音乐类适用，零模型）"));
+    m_denoiseMode->addItem(QStringLiteral("AI 增强（arnndn，语音网课，键盘声等非稳态噪声）"));
+    m_denoiseMode->setCurrentIndex(AppSettings::denoiseMode() == QStringLiteral("ai") ? 1 : 0);
+    form->addRow(QStringLiteral("降噪算法"), m_denoiseMode);
+
+    m_denoiseStrength = new QComboBox(w);
+    m_denoiseStrength->addItems({QStringLiteral("轻（保留更多原声细节）"),
+                                 QStringLiteral("中（默认）"),
+                                 QStringLiteral("强（安静环境听感更净）")});
+    const QString st = AppSettings::denoiseStrength();
+    m_denoiseStrength->setCurrentIndex(st == QStringLiteral("light")   ? 0
+                                       : st == QStringLiteral("strong") ? 2
+                                                                        : 1);
+    form->addRow(QStringLiteral("降噪强度"), m_denoiseStrength);
+
+    m_denoiseModel = new QLineEdit(AppSettings::denoiseModelPath(), w);
+    m_denoiseModel->setPlaceholderText(
+        QStringLiteral("rnnoise 模型 *.rnnn；留空自动在 tools/rnnoise 查找（AI 档用）"));
+    form->addRow(QStringLiteral("降噪模型"), m_denoiseModel);
+    {
+        auto *dTip = new QLabel(
+            QStringLiteral("降噪作用于播放副本与导出，画面始终原样。AI 档是语音专用模型，"
+                           "音乐会被误压——音乐类视频请用标准档。"),
+            w);
+        dTip->setWordWrap(true);
+        form->addRow(QStringLiteral(""), dTip);
     }
 
     auto *tip = new QLabel(
@@ -549,6 +600,16 @@ void SettingsDialog::save()
     s.setValue(QStringLiteral("llm/apiKey"), m_apiKey ? m_apiKey->text().trimmed() : QString());
     s.setValue(QStringLiteral("llm/apiModel"),
                m_apiModel ? m_apiModel->text().trimmed() : QString());
+    s.setValue(QStringLiteral("denoise/mode"),
+               m_denoiseMode && m_denoiseMode->currentIndex() == 1 ? QStringLiteral("ai")
+                                                                   : QStringLiteral("standard"));
+    s.setValue(QStringLiteral("denoise/strength"),
+               !m_denoiseStrength ? QStringLiteral("medium")
+                     : m_denoiseStrength->currentIndex() == 0   ? QStringLiteral("light")
+                     : m_denoiseStrength->currentIndex() == 2   ? QStringLiteral("strong")
+                                                                : QStringLiteral("medium"));
+    s.setValue(QStringLiteral("denoise/model"),
+               m_denoiseModel ? m_denoiseModel->text().trimmed() : QString());
     s.setValue(QStringLiteral("subtitle/fontFamily"), m_fontFamily);
     s.setValue(QStringLiteral("subtitle/textColor"), m_textColor);
     s.setValue(QStringLiteral("subtitle/fontSize"), m_fontSize);

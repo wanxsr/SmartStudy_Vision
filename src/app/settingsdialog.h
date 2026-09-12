@@ -38,6 +38,9 @@ QString llmProvider();             // LLM 提供方: "local"(默认, llama-cli) 
 QString llmApiBase();              // OpenAI 兼容 API 地址(base_url, 如 https://api.xxx/v1)
 QString llmApiKey();               // API Key
 QString llmApiModel();             // 在线模型名
+QString denoiseMode();             // 音频降噪算法: "standard"(默认, afftdn) / "ai"(arnndn)
+QString denoiseStrength();         // 降噪强度: "light"/"medium"(默认)/"strong"
+QString denoiseModelPath();        // rnnoise 模型路径(空=自动在 tools/rnnoise 找)
 }
 
 // 快捷键表一行
@@ -84,6 +87,9 @@ private:
     QLineEdit *m_apiBase = nullptr;       // 在线 API base_url
     QLineEdit *m_apiKey = nullptr;        // 在线 API Key
     QLineEdit *m_apiModel = nullptr;      // 在线模型名
+    QComboBox *m_denoiseMode = nullptr;     // 0 标准 afftdn / 1 AI arnndn
+    QComboBox *m_denoiseStrength = nullptr; // 0 轻 / 1 中 / 2 强
+    QLineEdit *m_denoiseModel = nullptr;    // rnnoise 模型路径
     QString m_fontFamily;
     QColor m_textColor = Qt::white;
     int m_fontSize = 22;
