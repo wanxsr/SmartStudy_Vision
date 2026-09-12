@@ -386,7 +386,7 @@ QWidget *SettingsDialog::makeGeneralPage()
                        "Whisper：多语言识别，ggml 模型按需更换（如英文专用模型）；"
                        "下载慢可用镜像站 hf-mirror.com。\n"
                        "大模型（llama-cli + GGUF）：字幕校正在整片识别完毕后自动后台执行；"
-                       "内容总结默认走「在线 API」页的免费大模型，本地模型作为兜底。\n"
+                       "内容总结走「在线 API」页的云端免费大模型（需填 Key），本地模型仅在显式切换后使用。\n"
                        "留空的路径项将自动在程序目录 tools/ 下查找。"),
         w);
     tip->setWordWrap(true);
@@ -538,10 +538,11 @@ QWidget *SettingsDialog::makeApiPage()
     form->addRow(QStringLiteral("模型名"), m_apiModel);
 
     auto *tip = new QLabel(
-        QStringLiteral("免费 Key：open.bigmodel.cn 注册后在「API Keys」页创建。\n"
-                       "长视频总结会按字幕分多次请求（分块提取要点后合并），在线模型响应快、"
-                       "不吃本机内存；断网或 Key 失效时自动改用本地模型，总结不会中断。\n"
-                       "「仅本地模型」适合比赛演示等完全离线场景。"),
+        QStringLiteral("内容总结默认走云端免费 API（智谱 GLM-4-Flash，open.bigmodel.cn 注册即得"
+                       "免费 Key），长视频总结分块请求、速度快不吃本机内存。\n"
+                       "未配置 Key 时点生成总结会明确提示；请求失败也会直接报错（检查网络/Key），"
+                       "不会偷偷改用本地模型。\n"
+                       "「仅本地模型」为完全离线选项（比赛演示用），走通用页的本地大模型。"),
         w);
     tip->setWordWrap(true);
     form->addRow(QStringLiteral(""), tip);

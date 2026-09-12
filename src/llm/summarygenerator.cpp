@@ -128,16 +128,19 @@ SummaryGenerator::SummaryGenerator(QObject *parent)
                                                QStringLiteral("4b")},
                                    QStringList{QStringLiteral("1.5b")});
     if (onlineConfigured()) {
-        Logger::instance().info(QStringLiteral("内容总结：在线 API 模式（%1 @ %2）")
+        Logger::instance().info(QStringLiteral("内容总结：云端免费 API 模式（%1 @ %2）")
                                     .arg(onlineModel(), chatEndpoint()));
+    } else if (AppSettings::llmProvider() == QStringLiteral("openai")) {
+        Logger::instance().info(QStringLiteral(
+            "内容总结：默认云端免费 API，但未配置 Key——生成总结时将提示配置"
+            "（open.bigmodel.cn 注册即得免费 GLM-4-Flash）"));
     } else if (available()) {
-        Logger::instance().info(QStringLiteral("内容总结：本地模式已就绪(%1 + %2)；"
-                                               "在设置里填在线 API Key 可改用免费大模型")
+        Logger::instance().info(QStringLiteral("内容总结：仅本地模型模式（完全离线，%1 + %2）")
                                     .arg(QFileInfo(m_cli).fileName(),
                                          QFileInfo(m_model).fileName()));
     } else {
         Logger::instance().info(QStringLiteral(
-            "内容总结：不可用（未配置在线 API Key，且缺 llama-cli/总结模型）"));
+            "内容总结：不可用（当前=仅本地模式，但缺 llama-cli/总结模型）"));
     }
 }
 
@@ -189,26 +192,27 @@ void SummaryGenerator::generateAsync(const QString &videoPath,
         emit failed(videoPath, QStringLiteral("已有总结在生成中"));
         return;
     }
-    // 后端解析：设置选在线且已配 Key → 在线；否则本地。在线配置不全而本地可用时回退本地。
+    // 后端解析（用户定案：总结首选/默认走云端免费 API，不静默回退本地）：
+    // 引擎=在线 且已配 Key → 在线；引擎=在线 但无 Key → 明确报错引导配置；
+    // 引擎=仅本地 → 本地（完全离线选项，比赛演示用）。
     const bool wantOnline = AppSettings::llmProvider() == QStringLiteral("openai");
     const bool haveKey = !AppSettings::llmApiKey().isEmpty();
     const bool localReady = !m_cli.isEmpty() && QFileInfo::exists(m_cli)
                             && !m_model.isEmpty() && QFileInfo::exists(m_model);
     if (wantOnline && haveKey) {
         m_useOnline = true;
-    } else if (localReady) {
-        if (wantOnline)
-            Logger::instance().info(QStringLiteral(
-                "内容总结：未配置在线 API Key，本次改用本地模型"));
+    } else if (!wantOnline) {
+        if (!localReady) {
+            emit failed(videoPath,
+                        QStringLiteral("本地总结模型未就绪（缺 llama-cli 或 GGUF 模型）"));
+            return;
+        }
         m_useOnline = false;
-    } else if (wantOnline) {
-        emit failed(videoPath, QStringLiteral(
-                                   "在线 API 未配置 Key：请在 设置→通用→在线大模型 API 填入 API Key"
-                                   "（默认免费大模型 GLM-4-Flash，注册即得），或改用本地模型"));
-        return;
     } else {
-        emit failed(videoPath,
-                    QStringLiteral("本地总结模型未就绪（缺 llama-cli 或 GGUF 模型）"));
+        emit failed(videoPath, QStringLiteral(
+                                   "未配置在线 API Key：请在「设置 → 通用 → 在线 API」粘贴 Key"
+                                   "（默认免费大模型 GLM-4-Flash，open.bigmodel.cn 注册即得）；"
+                                   "如需完全离线可在设置切换「仅本地模型」"));
         return;
     }
     m_busy = true;
@@ -345,24 +349,15 @@ void SummaryGenerator::runPrompt(int gen, const QString &path, const QString &pr
         runLocalPrompt(gen, prompt, maxNewTokens, ok, fail);
         return;
     }
-    // 在线请求失败 → 若本地模型就绪则自动回退本地重跑同一提示词（只回退一次：
-    // 回退后 m_useOnline=false，后续全部走本地，不再反复撞网络）
+    // 云端失败不再静默回退本地（用户定案：总结用云端免费 API）：直接报错并给排查指引。
+    // map 阶段单块失败会跳过继续（见 runMapNext），全部失败才整体失败。
     runOnlinePrompt(gen, prompt, maxNewTokens, ok,
-                    [this, gen, path, prompt, maxNewTokens, ok, fail](const QString &reason) {
+                    [this, gen, fail](const QString &reason) {
                         if (gen != m_generation.load())
                             return;
-                        const bool localReady = !m_cli.isEmpty() && QFileInfo::exists(m_cli)
-                                                && !m_model.isEmpty()
-                                                && QFileInfo::exists(m_model);
-                        if (!localReady) {
-                            fail(reason);
-                            return;
-                        }
-                        Logger::instance().warn(QStringLiteral(
-                            "内容总结：在线 API 不可用(%1) → 自动改用本地模型").arg(reason));
-                        emit stateChanged(QStringLiteral("在线 API 不可用，改用本地模型…"));
-                        m_useOnline = false;
-                        runLocalPrompt(gen, prompt, maxNewTokens, ok, fail);
+                        fail(QStringLiteral("%1（请检查网络与 API Key；"
+                                            "或在设置切换「仅本地模型」）")
+                                 .arg(reason));
                     });
 }
 
