@@ -27,7 +27,8 @@ struct SubtitleTextRecord
     qint64 videoMtimeMs = 0; // 落库时的视频修改时间（新鲜度校验）
     QString model;           // 生成引擎标识（sensevoice/whisper/mock）
     QString cuesJson;        // Cue 数组 JSON（s/e/t/k）
-    bool complete = false;   // 整片识别是否完整（部分进度也落盘供断点续识别）
+    bool complete = false;   // 已保存 = 识别+优化都完毕
+    bool recognized = false; // 识别完毕（整片覆盖完成）
 };
 
 // 观看历史存储单例（QSqlDatabase 非线程安全，全程在 GUI 线程使用）
@@ -52,7 +53,8 @@ public:
     // 移除课程时由 purgeVideoData 显式调 removeSubtitleText）
     bool subtitleTextFor(const QString &path, SubtitleTextRecord *out) const;
     void setSubtitleText(const QString &path, qint64 videoSize, qint64 videoMtimeMs,
-                         const QString &model, const QString &cuesJson, bool complete);
+                         const QString &model, const QString &cuesJson, bool complete,
+                         bool recognized);
     void removeSubtitleText(const QString &path);
     // 退出前调用：显式关闭并归还 QSqlDatabase 连接，避免 Qt 退出清理阶段挂起
     void shutdown();

@@ -40,8 +40,12 @@ void LiveSubtitleController::startFor(const QString &path, qint64 playheadMs,
 {
     if (path.isEmpty())
         return;
-    if (m_active && m_path == path)
-        return; // 已在为该视频工作
+    if (m_active && m_path == path) {
+        // 已在为该视频工作；若此前是在媒体时长就绪前启动的（duration=0），这里补正
+        if (durationMs > 0 && m_durationMs <= 0)
+            m_durationMs = durationMs;
+        return;
+    }
     stop();
     m_path = path;
     m_durationMs = durationMs;

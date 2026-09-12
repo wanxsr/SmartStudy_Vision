@@ -32,7 +32,19 @@ void SubtitleStore::removeCues(const QString &videoPath)
     m_store.remove(videoPath);
     m_model.remove(videoPath);
     m_complete.remove(videoPath);
+    m_recognized.remove(videoPath);
     emit cuesChanged(videoPath);
+}
+
+void SubtitleStore::setRecognized(const QString &videoPath, bool recognized)
+{
+    if (!videoPath.isEmpty())
+        m_recognized[videoPath] = recognized;
+}
+
+bool SubtitleStore::isRecognized(const QString &videoPath) const
+{
+    return m_recognized.value(videoPath, false);
 }
 
 void SubtitleStore::setComplete(const QString &videoPath, bool complete)
@@ -66,7 +78,8 @@ bool SubtitleStore::loadFromSrt(const QString &videoPath, const QString &srtPath
     if (cues.isEmpty())
         return false;
     m_store.insert(videoPath, cues);
-    m_complete[videoPath] = true; // SRT 导入视为完整成稿
+    m_complete[videoPath] = true;    // SRT 导入视为完整成稿（无需优化）
+    m_recognized[videoPath] = true;
     emit cuesChanged(videoPath);
     return true;
 }

@@ -20,8 +20,13 @@ public:
     bool hasCues(const QString &videoPath) const;
     void removeCues(const QString &videoPath);
 
-    // 字幕完整性：整片识别完成=true；实时识别进行中/部分续接=false。
-    // 随 cues 一起持久化——部分字幕也要落盘，下次打开从断点续接而不是重新识别。
+    // 两级状态：
+    //   recognized = 识别完毕（整片覆盖完成，时间轴/文本已定）
+    //   complete   = 已保存 = 识别完毕 **且** 优化（AI 校对）完毕。
+    // 只有 complete 的字幕才视为成稿——重开视频不再做任何识别与优化；
+    // recognized 而未 complete 的（优化被取消/中途关程序）只补跑优化，不重复识别。
+    void setRecognized(const QString &videoPath, bool recognized);
+    bool isRecognized(const QString &videoPath) const;
     void setComplete(const QString &videoPath, bool complete);
     bool isComplete(const QString &videoPath) const;
 
@@ -41,6 +46,7 @@ private:
     QMap<QString, QVector<Subtitle::Cue>> m_store;
     QMap<QString, QString> m_model;
     QMap<QString, bool> m_complete;
+    QMap<QString, bool> m_recognized;
 };
 
 #endif // SUBTITLESTORE_H

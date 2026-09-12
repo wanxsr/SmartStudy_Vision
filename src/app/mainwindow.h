@@ -147,6 +147,8 @@ private:
     TextPolisher *m_polisher = nullptr;   // 字幕 LLM 校对（整片识别完毕后分块后台）
     VideoSummaryWidget *m_summaryWidget = nullptr; // 内容总结（本地 LLM）
     void polishSubtitles(const QString &path); // 取该视频全片字幕分块交给校对器
+    bool polishUsable() const; // 自动校对开关 + 1.5B 模型就绪（决定“识别完”能否走向“已保存”）
+    QMap<QString, int> m_polishPendingCount; // 实时校对按块计数（归零=优化完毕→已保存）
     bool m_autoSkipPending = false; // 开启自动去静音时等待自动分析结果后再启用
     QMenu *m_recentMenu = nullptr;
     QStringList m_recentPaths;

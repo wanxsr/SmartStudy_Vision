@@ -70,14 +70,18 @@ bool HistoryStore::ensureDb()
                   "model TEXT NOT NULL DEFAULT '',"
                   "cues_json TEXT NOT NULL DEFAULT '[]',"
                   "complete INTEGER NOT NULL DEFAULT 0,"
+                  "recognized INTEGER NOT NULL DEFAULT 0,"
                   "updated_at INTEGER NOT NULL DEFAULT 0)"))) {
         Logger::instance().error(QStringLiteral("字幕成稿：建表失败：%1").arg(q.lastError().text()));
         ok = false;
     }
-    // 旧库迁移：已有 subtitle_text 表补 complete 列（已存在时 ALTER 报错，忽略即可）
-    if (ok)
+    // 旧库迁移：已有 subtitle_text 表补标记列（已存在时 ALTER 报错，忽略即可）
+    if (ok) {
         q.exec(QStringLiteral(
             "ALTER TABLE subtitle_text ADD COLUMN complete INTEGER NOT NULL DEFAULT 0"));
+        q.exec(QStringLiteral(
+            "ALTER TABLE subtitle_text ADD COLUMN recognized INTEGER NOT NULL DEFAULT 0"));
+    }
     m_dbOk = ok;
     return m_dbOk;
 }
@@ -192,7 +196,7 @@ bool HistoryStore::subtitleTextFor(const QString &path, SubtitleTextRecord *out)
         return false;
     QSqlQuery q(QSqlDatabase::database(QStringLiteral("history")));
     q.prepare(QStringLiteral(
-        "SELECT path,video_size,video_mtime,model,cues_json,complete "
+        "SELECT path,video_size,video_mtime,model,cues_json,complete,recognized "
         "FROM subtitle_text WHERE path = ?"));
     q.addBindValue(path);
     if (!q.exec() || !q.next())
@@ -204,21 +208,23 @@ bool HistoryStore::subtitleTextFor(const QString &path, SubtitleTextRecord *out)
         out->model = q.value(3).toString();
         out->cuesJson = q.value(4).toString();
         out->complete = q.value(5).toInt() != 0;
+        out->recognized = q.value(6).toInt() != 0;
     }
     return true;
 }
 
 void HistoryStore::setSubtitleText(const QString &path, qint64 videoSize, qint64 videoMtimeMs,
-                                   const QString &model, const QString &cuesJson, bool complete)
+                                   const QString &model, const QString &cuesJson, bool complete,
+                                   bool recognized)
 {
     if (!m_dbOk || path.isEmpty())
         return;
     QSqlQuery q(QSqlDatabase::database(QStringLiteral("history")));
     q.prepare(QStringLiteral(
-        "INSERT INTO subtitle_text(path,video_size,video_mtime,model,cues_json,complete,updated_at) "
-        "VALUES(?,?,?,?,?,?,?) "
+        "INSERT INTO subtitle_text(path,video_size,video_mtime,model,cues_json,complete,recognized,updated_at) "
+        "VALUES(?,?,?,?,?,?,?,?) "
         "ON CONFLICT(path) DO UPDATE SET video_size=?, video_mtime=?, model=?, "
-        "cues_json=?, complete=?, updated_at=?"));
+        "cues_json=?, complete=?, recognized=?, updated_at=?"));
     const qint64 now = QDateTime::currentMSecsSinceEpoch();
     q.addBindValue(path);
     q.addBindValue(videoSize);
@@ -226,12 +232,14 @@ void HistoryStore::setSubtitleText(const QString &path, qint64 videoSize, qint64
     q.addBindValue(model);
     q.addBindValue(cuesJson);
     q.addBindValue(complete ? 1 : 0);
+    q.addBindValue(recognized ? 1 : 0);
     q.addBindValue(now);
     q.addBindValue(videoSize);
     q.addBindValue(videoMtimeMs);
     q.addBindValue(model);
     q.addBindValue(cuesJson);
     q.addBindValue(complete ? 1 : 0);
+    q.addBindValue(recognized ? 1 : 0);
     q.addBindValue(now);
     if (!q.exec())
         Logger::instance().warn(QStringLiteral("字幕成稿：写入失败：%1").arg(q.lastError().text()));

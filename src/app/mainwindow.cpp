@@ -63,40 +63,34 @@ namespace {
 
 // 内存没有字幕时尝试从磁盘缓存装载（视频文件未变才采纳，命中后写入内存并带上模型标记）。
 // 识别/校对/编辑是内存优先，这里作为“重启后再次播放直接调用”的补给线。
-// outComplete 返回缓存是否为完整成稿（部分进度也缓存，供续识别判断）。
-bool ensureCachedSubtitles(const QString &path, bool *outComplete = nullptr)
+// 两级状态一并恢复：recognized（识别完毕）/ complete（已保存=识别+优化完毕）。
+bool ensureCachedSubtitles(const QString &path)
 {
-    if (outComplete)
-        *outComplete = false;
-    if (path.isEmpty() || SubtitleStore::instance().hasCues(path)) {
-        if (outComplete)
-            *outComplete = SubtitleStore::instance().isComplete(path);
+    if (path.isEmpty() || SubtitleStore::instance().hasCues(path))
         return true;
-    }
     QVector<Subtitle::Cue> cues;
     QString model;
-    bool complete = false;
-    if (!SubtitleCache::tryLoad(path, &cues, &model, &complete) || cues.isEmpty())
+    bool complete = false, recognized = false;
+    if (!SubtitleCache::tryLoad(path, &cues, &model, &complete, &recognized) || cues.isEmpty())
         return false;
     SubtitleStore::instance().setSubtitleModel(path, model);
+    SubtitleStore::instance().setRecognized(path, recognized);
     SubtitleStore::instance().setComplete(path, complete);
     SubtitleStore::instance().setCues(path, cues);
     Logger::instance().info(QStringLiteral("已从缓存装载字幕：%1（%2 条，%3，模型 %4）")
                                 .arg(QFileInfo(path).fileName())
                                 .arg(cues.size())
-                                .arg(complete ? QStringLiteral("完整成稿")
-                                              : QStringLiteral("部分进度，将续接识别"))
+                                .arg(complete ? QStringLiteral("已保存成稿")
+                                        : recognized ? QStringLiteral("已识别未优化，将补跑优化")
+                                                     : QStringLiteral("部分进度，将续接识别"))
                                 .arg(model.isEmpty() ? QStringLiteral("未知") : model));
-    if (outComplete)
-        *outComplete = complete;
     return true;
 }
 
 } // namespace
 
-// 把当前内存字幕 + 模型固化到磁盘（识别/校对/编辑完成等“定型”时刻调用）。
+// 把当前内存字幕 + 模型 + 两级状态固化到磁盘（识别/校对/编辑等“定型”时刻调用）。
 // 仅课程列表内的视频才写：已移除的视频不允许被迟到的完成事件“复活”出缓存。
-// 完整度取自 SubtitleStore——实时识别中途也周期落盘部分进度，供断点续识别。
 void MainWindow::persistSubtitles(const QString &path)
 {
     if (path.isEmpty() || !m_courseList->hasPath(path))
@@ -105,7 +99,8 @@ void MainWindow::persistSubtitles(const QString &path)
         return;
     SubtitleCache::write(path, SubtitleStore::instance().cues(path),
                          SubtitleStore::instance().subtitleModel(path),
-                         SubtitleStore::instance().isComplete(path));
+                         SubtitleStore::instance().isComplete(path),
+                         SubtitleStore::instance().isRecognized(path));
 }
 
 MainWindow::MainWindow(QWidget *parent)
@@ -755,8 +750,10 @@ void MainWindow::wireSubtitleSignals()
                         m_taskMgr->updateTask(lid, TaskState::ok(),
                                               QStringLiteral("已识别完整"));
                 }
-                SubtitleStore::instance().setComplete(path, true);
-                persistSubtitles(path); // 整片识别完毕 → 固化完整成稿到磁盘
+                SubtitleStore::instance().setRecognized(path, true); // 识别完毕
+                if (!polishUsable())
+                    SubtitleStore::instance().setComplete(path, true); // 无优化可跑：识别完即已保存
+                persistSubtitles(path); // 固化（complete 标记待优化完成后由块计数翻转）
                 if (m_taskMgr)
                     m_taskMgr->start(); // 重新调度：被字幕卡住的总结任务此时可运行
             });
@@ -770,21 +767,40 @@ void MainWindow::wireSubtitleSignals()
                                     .arg(QFileInfo(path).fileName()));
         persistSubtitles(path); // 校对修订后的字幕即时固化（重启后调用的是优化版）
     });
-    // 切换视频：自动识别开着且字幕显示、新视频无字幕/只有部分进度 → 实时识别（部分进度
-    // 由控制器按覆盖区间续接，不重复识别已识别部分）；字幕关着则停掉。
+    // 优化字幕按块推进：全部块结束 = 识别+优化都完毕 → 标记“已保存”并固化
+    connect(m_polisher, &TextPolisher::chunkFinished, this, [this](const QString &path) {
+        const int remaining = m_polishPendingCount.value(path, 0) - 1;
+        if (remaining > 0) {
+            m_polishPendingCount[path] = remaining;
+            return;
+        }
+        m_polishPendingCount.remove(path);
+        if (SubtitleStore::instance().hasCues(path)
+            && !SubtitleStore::instance().isComplete(path)) {
+            SubtitleStore::instance().setComplete(path, true); // 已保存 = 识别+优化都完毕
+            persistSubtitles(path);
+            Logger::instance().info(QStringLiteral("字幕已保存（识别+优化完毕）：%1")
+                                        .arg(QFileInfo(path).fileName()));
+        }
+    });
+    // 切换视频：自动识别开着且字幕显示、新视频无字幕/识别未完整 → 实时识别（部分进度
+    // 由控制器按覆盖区间续接，不重复识别已识别部分）；已识别未优化 → 只补跑优化；
+    // 已保存（识别+优化完毕）→ 直接调用，什么都不做。字幕关着则停掉实时识别。
     // “自动识别字幕”关闭时打开无字幕视频不再自动起识别（手动入口不受影响）
     connect(m_playerWidget, &VideoPlayerWidget::mediaLoaded, this,
             [this](const QString &path, qint64 dur) {
                 if (path.isEmpty())
                     return;
                 m_summaryWidget->setVideo(path, dur);
-                // 磁盘已有该视频的字幕（完整成稿或部分进度）→ 先装载，装载结果决定是否续识别
-                bool cacheComplete = false;
-                ensureCachedSubtitles(path, &cacheComplete);
+                // 磁盘已有该视频的字幕 → 先装载，两级状态决定后续动作
+                ensureCachedSubtitles(path);
                 const bool hasCues = SubtitleStore::instance().hasCues(path);
+                const bool recognized = SubtitleStore::instance().isRecognized(path);
+                const bool complete = SubtitleStore::instance().isComplete(path);
                 if (AppSettings::autoRecognizeSubtitles() && m_playerWidget->subtitleEnabled()
-                    && (!hasCues || !cacheComplete)) {
-                    // 未完整：标记后从续播位置起续接识别（已覆盖区间由控制器自动跳过）
+                    && (!hasCues || !recognized)) {
+                    // 识别未完整：标记后从续播位置起续接识别（已覆盖区间由控制器自动跳过）
+                    SubtitleStore::instance().setRecognized(path, false);
                     SubtitleStore::instance().setComplete(path, false);
                     if (!hasCues) // 全新识别：打模型标记（部分进度沿用缓存里带的标记）
                         SubtitleStore::instance().setSubtitleModel(path, resolveAsrEngineId());
@@ -792,9 +808,17 @@ void MainWindow::wireSubtitleSignals()
                         qBound<qint64>(0, m_pendingResumePos, qMax<qint64>(0, dur - 1000));
                     m_liveSub->startFor(path, anchor, dur);
                     ensureLiveSubtitleTask();
-                } else if (!m_playerWidget->subtitleEnabled()) {
-                    m_liveSub->stop();
+                } else if (hasCues && recognized && !complete) {
+                    // 已识别未优化（上次优化被取消/中断/尚未跑完）：只补优化，不重复识别
+                    if (polishUsable()) {
+                        polishSubtitles(path);
+                    } else {
+                        SubtitleStore::instance().setComplete(path, true); // 无优化可跑即视为已保存
+                        persistSubtitles(path);
+                    }
                 }
+                if (!m_playerWidget->subtitleEnabled())
+                    m_liveSub->stop();
             });
 
     // 内容总结：点「生成总结」→ 入任务队列（等该视频字幕识别完整后执行，保证覆盖全片）
@@ -1024,18 +1048,34 @@ void MainWindow::onBatchTaskCompleted(int id, const QString &path, TaskOp op, bo
         syncSubtitlesFor(path);
     // 后台整片识别完成 = “识别完毕” → 固化成稿；AI 优化由配对的「优化字幕」队列任务接棒，
     // 不再在此触发 polishSubtitles（当前片的实时识别走 LiveSubtitleController 那条线）
+    // 队列整段识别完成 = 识别完毕（非已保存）：固化进度；若无配对优化任务（自动校对
+    // 关闭/模型缺失），识别完毕即视为已保存
     if (ok && op == TaskOp::Subtitle) {
-        SubtitleStore::instance().setComplete(path, true); // 队列整段识别 = 完整成稿
+        SubtitleStore::instance().setRecognized(path, true);
+        bool polishPending = false;
+        if (m_taskMgr) {
+            for (const TaskItem &t : m_taskMgr->tasks()) {
+                if (t.path == path && t.op == TaskOp::Polish
+                    && (t.state == TaskState::queued() || t.state == TaskState::running())) {
+                    polishPending = true;
+                    break;
+                }
+            }
+        }
+        if (!polishPending)
+            SubtitleStore::instance().setComplete(path, true); // 无优化可跑：识别完即已保存
         if (m_courseList->hasPath(path))
             persistSubtitles(path);
         else
             SubtitleStore::instance().removeCues(path);
     }
-    // 优化字幕完成：校对文本已由 TextPolisher 写回存储 → 固化 + 刷新视图
+    // 队列优化任务完成 = 识别+优化都完毕 → 标记“已保存”并固化成稿
     if (ok && op == TaskOp::Polish) {
+        SubtitleStore::instance().setRecognized(path, true);
+        SubtitleStore::instance().setComplete(path, true);
         persistSubtitles(path);
-        if (isCurrent)
-            syncSubtitlesFor(path);
+        if (path == m_playerWidget->currentFilePath())
+            syncSubtitlesFor(path); // 校对文本已写回存储，同步当前画面/编辑器
     }
     // 静音分析完成：联动“因开启自动去静音而触发的分析”，结果就绪后自动启用跳过
     if (ok && op == TaskOp::Silence && m_autoSkipPending) {
@@ -1542,16 +1582,19 @@ void MainWindow::onSubtitleToggleRequested(bool enabled)
             return;
         }
         m_playerWidget->setSubtitleEnabled(true);
-        // 已有完整字幕直接叠加；部分进度先叠加再续接识别；都没有则实时识别
-        bool cacheComplete = false;
-        ensureCachedSubtitles(path, &cacheComplete);
+        // 两级状态决定动作：已保存→直接叠加；已识别未优化→叠加+补优化；未识别完整→叠加+续接
+        ensureCachedSubtitles(path);
         const bool hasCues = SubtitleStore::instance().hasCues(path);
+        const bool recognized = SubtitleStore::instance().isRecognized(path);
+        const bool complete = SubtitleStore::instance().isComplete(path);
         if (hasCues)
             m_playerWidget->setSubtitles(SubtitleStore::instance().cues(path));
-        if (!hasCues || !cacheComplete)
+        if (!hasCues || !recognized)
             startSubtitleGeneration(path);
-        if (hasCues && cacheComplete)
-            statusBar()->showMessage(QStringLiteral("已从缓存加载字幕"), 3000);
+        else if (!complete && polishUsable())
+            polishSubtitles(path); // 补跑优化（识别完毕但未保存）
+        if (hasCues && complete)
+            statusBar()->showMessage(QStringLiteral("字幕已保存，直接调用"), 3000);
     } else {
         m_playerWidget->setSubtitleEnabled(false);
         m_liveSub->stop(); // 停止实时识别（已识别的字幕保留）
@@ -1571,23 +1614,33 @@ static QString subtitleModelLabel(const QString &model)
     return model.isEmpty() ? QStringLiteral("未知") : model;
 }
 
+bool MainWindow::polishUsable() const
+{
+    return AppSettings::autoPolishSubtitles() && m_polisher && m_polisher->available();
+}
+
 void MainWindow::polishSubtitles(const QString &path)
 {
-    if (path.isEmpty() || !m_polisher || !m_polisher->available())
+    if (path.isEmpty() || !polishUsable())
         return;
-    if (!AppSettings::autoPolishSubtitles() || !SubtitleStore::instance().hasCues(path))
+    if (!SubtitleStore::instance().hasCues(path))
         return;
     if (!m_courseList->hasPath(path))
         return; // 已移除的课程：不再为其排队校对（防迟到完成事件复活已删数据）
+    if (m_polishPendingCount.value(path, 0) > 0)
+        return; // 该视频已有校对块在跑/排队，避免重复提交
     // 全片分块后台校对：一块一次 llama-cli 调用，内部队列串行，失败那块保留原文
     const QVector<Subtitle::Cue> all = SubtitleStore::instance().cues(path);
     constexpr int kChunk = 30;
+    int chunks = 0;
     int done = 0;
     for (int i = 0; i < all.size(); i += kChunk) {
         const QVector<Subtitle::Cue> chunk = all.mid(i, kChunk);
         m_polisher->polishAsync(path, chunk);
         done += chunk.size();
+        ++chunks;
     }
+    m_polishPendingCount[path] = chunks; // 全部块结束（chunkFinished 计数归零）→ 标记已保存
     Logger::instance().info(QStringLiteral("AI 校对：已提交整片 %1 行字幕分块(%2)")
                                 .arg(done)
                                 .arg(QFileInfo(path).fileName()));
@@ -1611,21 +1664,42 @@ void MainWindow::startSubtitleGeneration(const QString &path, bool quiet)
         SubtitleStore::instance().setSubtitleModel(path, curModel);
 
     if (hasExisting) {
+        const bool recognized = SubtitleStore::instance().isRecognized(path);
         const bool complete = SubtitleStore::instance().isComplete(path);
         if (oldModel.isEmpty() || oldModel == curModel) {
-            if (!complete) {
-                // 部分进度：不重新生成，直接续接识别（已识别区间由控制器跳过）
+            if (!recognized) {
+                // 识别未完整：不重新生成，直接续接识别（已识别区间由控制器跳过）
                 if (!quiet)
                     statusBar()->showMessage(QStringLiteral("字幕未识别完整，将从断点续接"), 4000);
                 queueSubtitleGeneration(path, quiet);
+                return;
+            }
+            if (!complete) {
+                // 已识别未优化（未保存）：只补跑优化，不重复识别。
+                // 当前片直接走主窗口校对器；非当前片入队「优化字幕」任务（统一在队列可见）
+                if (polishUsable()) {
+                    if (path == m_playerWidget->currentFilePath()) {
+                        if (!quiet)
+                            statusBar()->showMessage(QStringLiteral("字幕已识别未优化，正在补跑优化"),
+                                                     4000);
+                        polishSubtitles(path);
+                    } else {
+                        queueSubtitleGeneration(path, quiet);
+                    }
+                } else {
+                    SubtitleStore::instance().setComplete(path, true); // 无优化可跑即已保存
+                    persistSubtitles(path);
+                    if (!quiet)
+                        statusBar()->showMessage(QStringLiteral("该视频已有字幕（可直接叠加/编辑）"),
+                                                 4000);
+                }
                 return;
             }
             if (!quiet)
                 statusBar()->showMessage(
                     oldModel.isEmpty()
                         ? QStringLiteral("该视频已有字幕（可直接叠加/编辑）")
-                        : QStringLiteral("当前模型一致（%1），字幕已就绪，无需重新生成")
-                              .arg(subtitleModelLabel(curModel)),
+                        : QStringLiteral("字幕已保存（识别+优化完毕），无需重新生成"),
                     4000);
             return;
         }
@@ -1669,6 +1743,20 @@ void MainWindow::queueSubtitleGeneration(const QString &path, bool quiet)
         return;
     }
     // 非当前视频：后台整段生成（已有一条同视频的字幕任务排队/执行中，则不重复加入）
+    // 已识别未优化（未保存）的视频：只补一条「优化字幕」任务，不重复识别
+    if (m_taskMgr && SubtitleStore::instance().hasCues(path)
+        && SubtitleStore::instance().isRecognized(path)
+        && !SubtitleStore::instance().isComplete(path)) {
+        m_taskMgr->addTasks({path}, TaskOp::Polish);
+        if (!quiet) {
+            if (const int qi = m_bottomTabs->indexOf(m_taskQueuePanel); qi >= 0)
+                m_bottomTabs->setCurrentIndex(qi);
+            statusBar()->showMessage(QStringLiteral("已加入队列：优化字幕（识别已完成）"), 4000);
+        }
+        Logger::instance().info(QStringLiteral("已加入队列优化字幕（识别已完成，跳过识别）：%1")
+                                    .arg(QFileInfo(path).fileName()));
+        return;
+    }
     bool pending = false;
     if (m_taskMgr) {
         for (const TaskItem &t : m_taskMgr->tasks()) {

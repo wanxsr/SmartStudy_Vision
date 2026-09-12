@@ -323,7 +323,8 @@ void TaskManager::beginSubtitle(const TaskItem &item)
 {
     const int id = item.id;
     const QString path = item.path;
-    SubtitleStore::instance().setComplete(path, false); // 识别中：不成稿
+    SubtitleStore::instance().setRecognized(path, false); // 识别中：未识别完整
+    SubtitleStore::instance().setComplete(path, false);   // 识别中：更未“已保存”
     // 引擎实例先建好并挂到成员：cancelTask 需要能对在跑的识别发取消请求（杀进度）
     m_subEngine = createWhisperEngine();
     m_subCancelRequested.store(false); // 引擎 runRange 入口会重置自身标志，取消与否须在此另记一份
