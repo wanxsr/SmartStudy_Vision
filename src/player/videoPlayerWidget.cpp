@@ -1056,22 +1056,15 @@ bool VideoPlayerWidget::openMedia(const QString &filePath)
     m_endReached = false;
     m_endPaused = false;
 
-    // 音频降噪开着：已有降噪副本直接播副本；否则延迟 2.5s 后台生成（就绪后自动无缝切换）。
-    // 延迟的原因：ffmpeg 生成副本要整读一遍视频文件，立即启动会与起播解码爆发期
-    // 抢磁盘/CPU，造成“开降噪后起播卡顿”
+    // 音频降噪开着：已有降噪副本直接播副本；没有则发信号请求生成（主窗口入任务队列，
+    // 队列串行 + 生成进程降优先级，不会与起播解码抢资源），就绪后 applyDenoiseCopyIfActive 换源
     QString actual = m_logicalPath;
     if (m_denoiseAudioOn) {
         const QString cached = denoisedCachePath(m_logicalPath);
         if (QFileInfo::exists(cached)) {
             actual = cached;
         } else {
-            const QString lp = m_logicalPath;
-            QTimer::singleShot(2500, this, [this, lp]() {
-                // 期间可能已切走视频/关了降噪/已有副本：满足条件才真正启动
-                if (m_denoiseAudioOn && hasMedia() && m_logicalPath == lp
-                    && m_loadedPath == lp && m_denoiseActiveFile.isEmpty())
-                    startDenoiseBuild(lp);
-            });
+            emit denoiseCopyRequested(m_logicalPath);
         }
     }
 
@@ -1383,24 +1376,18 @@ void VideoPlayerWidget::setDenoiseEnabled(bool on)
 {
     m_denoiseAudioOn = on;
     Logger::instance().info(QStringLiteral("音频降噪：%1").arg(on ? QStringLiteral("ON") : QStringLiteral("OFF")));
-    if (!hasMedia()) {
-        if (!on)
-            stopDenoiseBuild();
+    if (!hasMedia())
         return;
-    }
     if (on) {
-        // 已有降噪副本直接无缝换源；否则后台生成，就绪后自动切换
-        const QString cached = denoisedCachePath(m_logicalPath);
+        // 已有降噪副本直接无缝换源；没有则发信号请求生成（主窗口入任务队列，界面可见可取消）
+        const QString cached = DenoisePreset::denoisedCachePath(m_logicalPath);
         if (QFileInfo::exists(cached)) {
-            if (m_loadedPath != cached)
-                swapPlaybackTo(cached, m_logicalPath);
+            applyDenoiseCopyIfActive(m_logicalPath);
         } else if (m_denoiseActiveFile.isEmpty()) {
-            startDenoiseBuild(m_logicalPath);
+            emit denoiseCopyRequested(m_logicalPath);
         }
-    } else {
-        stopDenoiseBuild();
-        if (!m_denoiseActiveFile.isEmpty())
-            swapPlaybackTo(m_logicalPath, m_logicalPath); // 切回原声
+    } else if (!m_denoiseActiveFile.isEmpty()) {
+        swapPlaybackTo(m_logicalPath, m_logicalPath); // 切回原声
     }
 }
 
@@ -1415,127 +1402,36 @@ void VideoPlayerWidget::applyFxConfig()
         m_fxWorker->submit(m_lastRaw);
 }
 
-// ---- 音频降噪（后台生成降噪副本 + 无缝换源） ----
+// ---- 音频降噪（副本由任务队列生成，本控件负责换源与应用） ----
 
 // 缓存键 = 路径+大小+mtime 的哈希；源文件变化自动失效
 QString VideoPlayerWidget::denoisedCachePath(const QString &logicalPath) const
 {
-    const QFileInfo fi(logicalPath);
-    const QString basis = QStringLiteral("%1|%2|%3")
-                              .arg(fi.absoluteFilePath())
-                              .arg(fi.size())
-                              .arg(fi.lastModified().toMSecsSinceEpoch());
-    const QString key = QString::fromUtf8(
-        QCryptographicHash::hash(basis.toUtf8(), QCryptographicHash::Md5).toHex().left(16));
-    return QDir::temp().filePath(QStringLiteral("ssv_denoise_%1.mkv").arg(key));
+    return DenoisePreset::denoisedCachePath(logicalPath);
+}
+
+// 副本生成完毕（任务队列回调）：若降噪仍开着且仍在播该视频 → 无缝换源
+void VideoPlayerWidget::applyDenoiseCopyIfActive(const QString &logicalPath)
+{
+    if (!m_denoiseAudioOn || logicalPath.isEmpty() || !hasMedia()
+        || m_logicalPath != logicalPath)
+        return;
+    const QString cached = DenoisePreset::denoisedCachePath(logicalPath);
+    if (QFileInfo::exists(cached) && m_loadedPath != cached)
+        swapPlaybackTo(cached, logicalPath);
 }
 
 // 移除课程等“彻底清理”时删除该视频的降噪副本。
-// 正在播放的副本 / 正在生成的副本不动（文件被占用删除也只会失败），切走后不再引用。
+// 正在播放的副本不动（文件被占用删除也只会失败），切走后不再引用。
 void VideoPlayerWidget::removeDenoiseCopy(const QString &logicalPath)
 {
     if (logicalPath.isEmpty())
         return;
     const QString cached = denoisedCachePath(logicalPath);
-    if (cached == m_denoiseActiveFile || m_denoiseBuildLogical == logicalPath)
+    if (cached == m_denoiseActiveFile)
         return;
     QFile::remove(cached);
     QFile::remove(cached + QStringLiteral(".part"));
-}
-
-void VideoPlayerWidget::startDenoiseBuild(const QString &logicalPath)
-{
-    if (m_denoiseProc) {
-        if (m_denoiseBuildLogical == logicalPath)
-            return; // 同一片已在生成
-        stopDenoiseBuild();
-    }
-    const QString ff = SilenceDetector::findFfmpeg();
-    if (ff.isEmpty()) {
-        emit statusMessage(QStringLiteral("未找到 ffmpeg，无法进行音频降噪"));
-        Logger::instance().warn(QStringLiteral("音频降噪需要 ffmpeg，但未找到"));
-        return;
-    }
-    const QString out = denoisedCachePath(logicalPath);
-    const QString part = out + QStringLiteral(".part");
-    m_denoiseBuildLogical = logicalPath;
-    m_denoiseProc = new QProcess(this);
-    auto *proc = m_denoiseProc;
-    connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
-            [this, proc](int code, QProcess::ExitStatus st) {
-                Q_UNUSED(st);
-                if (m_denoiseProc != proc)
-                    return; // 已被取消/替换（stopDenoiseBuild 已清理）
-                m_denoiseProc = nullptr;
-                proc->deleteLater();
-                const QString logical = m_denoiseBuildLogical;
-                m_denoiseBuildLogical.clear();
-                const QString out = denoisedCachePath(logical);
-                const QString part = out + QStringLiteral(".part");
-                if (code != 0 || !QFileInfo::exists(part)) {
-                    QFile::remove(part);
-                    Logger::instance().warn(QStringLiteral("音频降噪处理失败（退出码 %1）：%2")
-                                                .arg(code)
-                                                .arg(QFileInfo(logical).fileName()));
-                    emit statusMessage(QStringLiteral("音频降噪处理失败，继续播放原声"));
-                    return;
-                }
-                QFile::remove(out);
-                if (!QFile::rename(part, out)) {
-                    QFile::remove(part);
-                    Logger::instance().warn(QStringLiteral("降噪副本保存失败：%1").arg(out));
-                    return;
-                }
-                Logger::instance().info(QStringLiteral("音频降噪副本已生成：%1")
-                                            .arg(QFileInfo(logical).fileName()));
-                // 生成期间用户可能已切换视频/关闭降噪：满足条件才真正切换
-                if (m_denoiseAudioOn && hasMedia() && m_logicalPath == logical
-                    && m_loadedPath != out) {
-                    swapPlaybackTo(out, logical);
-                }
-            });
-    connect(proc, &QProcess::started, proc, [proc]() {
-#ifdef Q_OS_WIN
-        // 生成进程降到“低于正常”优先级：afftdn+编码虽轻，也绝不与播放解码抢 CPU/磁盘
-        const auto pid = proc->processId();
-        if (pid != 0) {
-            HANDLE h = ::OpenProcess(PROCESS_SET_INFORMATION, FALSE, pid);
-            if (h) {
-                ::SetPriorityClass(h, BELOW_NORMAL_PRIORITY_CLASS);
-                ::CloseHandle(h);
-            }
-        }
-#else
-        Q_UNUSED(proc);
-#endif
-    });
-    // 视频流直接复制（快且无损），只对音轨做降噪后转 AAC；滤镜链由 DenoisePreset 统一构造
-    // （标准 afftdn / AI arnndn + 强度档位 + 带宽前置），与导出共用同一份配置。
-    // 输出扩展名是 .part（写完原子改名），ffmpeg 认不出该扩展名 → 必须显式 -f matroska，
-    // 否则报 "Unable to choose an output format"（降噪开启失败的根因，实测复现）
-    proc->start(ff, {QStringLiteral("-y"), QStringLiteral("-hide_banner"),
-                     QStringLiteral("-loglevel"), QStringLiteral("error"),
-                     QStringLiteral("-i"), logicalPath,
-                     QStringLiteral("-c:v"), QStringLiteral("copy"),
-                     QStringLiteral("-af"), DenoisePreset::buildDenoiseChain(),
-                     QStringLiteral("-c:a"), QStringLiteral("aac"),
-                     QStringLiteral("-b:a"), QStringLiteral("160k"),
-                     QStringLiteral("-f"), QStringLiteral("matroska"),
-                     part});
-    ProcessRegistry::add(proc);
-    emit statusMessage(QStringLiteral("正在生成降噪音频，完成后自动切换…"));
-    Logger::instance().info(QStringLiteral("开始生成音频降噪副本：%1")
-                                .arg(QFileInfo(logicalPath).fileName()));
-}
-
-void VideoPlayerWidget::stopDenoiseBuild()
-{
-    if (m_denoiseProc) {
-        m_denoiseProc->kill();
-        m_denoiseProc->deleteLater();
-        m_denoiseProc = nullptr;
-    }
-    m_denoiseBuildLogical.clear();
 }
 
 // 无缝换源：记住位置与播放态，setSource 后在 LoadedMedia 里恢复。

@@ -3,6 +3,7 @@
 #include "logger.h"
 #include "settingsdialog.h"
 
+#include <QCryptographicHash>
 #include <QCoreApplication>
 #include <QDir>
 #include <QFileInfo>
@@ -110,6 +111,18 @@ QString buildDenoiseChain()
     const AfftdnParams p = afftdnFor(s);
     chain += QStringLiteral("afftdn=nr=%1:nf=%2:tn=1").arg(p.nr).arg(p.nf);
     return chain;
+}
+
+QString denoisedCachePath(const QString &logicalPath)
+{
+    const QFileInfo fi(logicalPath);
+    const QString basis = QStringLiteral("%1|%2|%3")
+                              .arg(fi.absoluteFilePath())
+                              .arg(fi.size())
+                              .arg(fi.lastModified().toMSecsSinceEpoch());
+    const QString key = QString::fromUtf8(
+        QCryptographicHash::hash(basis.toUtf8(), QCryptographicHash::Md5).toHex().left(16));
+    return QDir::temp().filePath(QStringLiteral("ssv_denoise_%1.mkv").arg(key));
 }
 
 } // namespace DenoisePreset

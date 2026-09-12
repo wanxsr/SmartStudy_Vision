@@ -75,12 +75,30 @@ bool HistoryStore::ensureDb()
         Logger::instance().error(QStringLiteral("字幕成稿：建表失败：%1").arg(q.lastError().text()));
         ok = false;
     }
-    // 旧库迁移：已有 subtitle_text 表补标记列（已存在时 ALTER 报错，忽略即可）
+    // 旧库迁移：已有 subtitle_text 表补标记列（已存在时 ALTER 报错，忽略即可）。
+    // recognized 列缺失 = “两级状态”功能上线前的旧表——旧行只会在成稿时刻写入
+    //（识别完整/校对完/编辑），因此一次性补 recognized=1, complete=1，
+    // 避免旧成稿被当成“未识别完整”而触发续接任务。迁移后新写入的行不受影响。
     if (ok) {
+        bool hadRecognized = false;
+        QSqlQuery pi(db);
+        if (pi.exec(QStringLiteral("PRAGMA table_info(subtitle_text)"))) {
+            while (pi.next()) {
+                if (pi.value(1).toString() == QStringLiteral("recognized"))
+                    hadRecognized = true;
+            }
+        }
         q.exec(QStringLiteral(
             "ALTER TABLE subtitle_text ADD COLUMN complete INTEGER NOT NULL DEFAULT 0"));
-        q.exec(QStringLiteral(
-            "ALTER TABLE subtitle_text ADD COLUMN recognized INTEGER NOT NULL DEFAULT 0"));
+        if (!hadRecognized) {
+            q.exec(QStringLiteral(
+                "ALTER TABLE subtitle_text ADD COLUMN recognized INTEGER NOT NULL DEFAULT 0"));
+            q.exec(QStringLiteral(
+                "UPDATE subtitle_text SET recognized=1, complete=1 WHERE recognized=0"));
+            Logger::instance().info(
+                QStringLiteral("字幕成稿：旧库标记迁移完成（%1 行视为已保存）")
+                    .arg(q.numRowsAffected()));
+        }
     }
     m_dbOk = ok;
     return m_dbOk;

@@ -88,7 +88,8 @@ public:
 
     // ---- M5 画质增强 / 智能去静音 ----
     void setEnhanceEnabled(bool on);
-    void setDenoiseEnabled(bool on); // 音频降噪：后台生成降噪副本，就绪后无缝切换
+    void setDenoiseEnabled(bool on); // 音频降噪：有副本直接换源，无副本发 denoiseCopyRequested 请求生成
+    void applyDenoiseCopyIfActive(const QString &logicalPath); // 副本就绪后应用（任务队列回调）
     void removeDenoiseCopy(const QString &logicalPath); // 删除该视频的降噪副本（清理数据用）
     void setSilenceSkipEnabled(bool on);
     void setSilenceRegions(const QVector<QPair<qint64, qint64>> &ranges);
@@ -108,6 +109,7 @@ signals:
     void fullscreenChanged(bool on);
     void statusMessage(const QString &message);
     void subtitleToggleRequested(bool enabled);
+    void denoiseCopyRequested(const QString &logicalPath); // 需要生成降噪音频副本（主窗口入任务队列）
     void sceneClipCandidate(qint64 positionMs);
 
 protected:
@@ -145,8 +147,6 @@ private:
     // 字幕/断点/静音继续挂在逻辑路径上，不受换源影响。
     void loadSource(const QString &actualFile);
     QString denoisedCachePath(const QString &logicalPath) const;
-    void startDenoiseBuild(const QString &logicalPath);
-    void stopDenoiseBuild();
     void swapPlaybackTo(const QString &actualFile, const QString &logicalPath);
 
     QMediaPlayer *m_player = nullptr;
@@ -184,8 +184,6 @@ private:
 
     // 音频降噪状态
     bool m_denoiseAudioOn = false;
-    QProcess *m_denoiseProc = nullptr;  // 正在生成降噪副本的 ffmpeg 进程
-    QString m_denoiseBuildLogical;      // 正在为哪个逻辑路径生成
     QString m_denoiseActiveFile;        // 非空 = 当前实际播放的是降噪副本
     qint64 m_resumePosMs = -1;          // 续播位置（openMedia 时转入 pendingRestore 恢复）
     qint64 m_pendingRestorePos = -1;    // 换源后待恢复的播放位置（LoadedMedia 时生效）

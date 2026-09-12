@@ -82,7 +82,8 @@ private:
     void beginSummary(const TaskItem &item);
     void beginClipLabel(const TaskItem &item);
     void beginAiDetect(const TaskItem &item);
-    void beginPolish(const TaskItem &item); // 优化字幕：分块交给 TextPolisher，按块计数推进
+    void beginPolish(const TaskItem &item);  // 优化字幕：分块交给 TextPolisher，按块计数推进
+    void beginDenoise(const TaskItem &item); // 生成降噪音频副本（视频流复制，仅处理音轨）
     void runPolishNext();                   // 提交下一块（GUI 线程）
     void finishTask(int id, bool ok, const QString &message,
                     const QString &resultText = QString());
@@ -118,6 +119,7 @@ private:
     ClipLabeler *m_labeler = nullptr;         // AI 断点打关键词专用（同一时刻至多一个）
     AiClipDetector *m_clipDetector = nullptr; // AI 断点识别专用（同一时刻至多一个）
     TextPolisher *m_polisher = nullptr;       // 优化字幕专用（与主窗口实时校对的实例分开）
+    QProcess *m_denoiseProc = nullptr;        // 降噪音频生成进程（取消/收尾用）
     WhisperEngine *m_subEngine = nullptr;     // 正在执行的批量识别引擎（cancelTask 杀进度用）
     std::atomic<bool> m_subCancelRequested{false}; // 识别任务取消已请求（引擎入口会重置自身标志，须另记）
     // 优化字幕任务的分块推进状态

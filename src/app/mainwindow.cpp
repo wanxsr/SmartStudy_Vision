@@ -869,8 +869,27 @@ void MainWindow::wireSilenceSignals()
     });
     connect(action(QStringLiteral("toggle.denoise")), &QAction::toggled, this, [this](bool on) {
         m_playerWidget->setDenoiseEnabled(on);
+        if (m_taskMgr && !on) {
+            // 关降噪：取消该视频排队/执行中的降噪任务（副本已存在时保留，切换由播放器完成）
+            const QString cur = m_playerWidget->currentFilePath();
+            QList<int> ids;
+            for (const TaskItem &t : m_taskMgr->tasks())
+                if (t.path == cur && t.op == TaskOp::Denoise)
+                    ids << t.id;
+            for (int id : ids)
+                m_taskMgr->cancelTask(id);
+        }
         updateStatusBadge();
     });
+    // 降噪副本生成请求 → 任务队列（界面可见、可取消、与画面增强互不冲突）
+    connect(m_playerWidget, &VideoPlayerWidget::denoiseCopyRequested, this,
+            [this](const QString &path) {
+                if (path.isEmpty() || !m_taskMgr)
+                    return;
+                m_taskMgr->addTasks({path}, TaskOp::Denoise);
+                Logger::instance().info(QStringLiteral("已加入队列生成降噪音频：%1")
+                                            .arg(QFileInfo(path).fileName()));
+            });
     // 「智能去静音」工具栏开关已删除：自动跳过静音统一由「静音分析」页的开关控制
     // 工具菜单：静音分析（对当前视频）
     connect(action(QStringLiteral("tool.silence")), &QAction::triggered, this, [this]() {
@@ -939,9 +958,10 @@ bool MainWindow::hasActiveTaskFor(const QString &path) const
     if (path.isEmpty() || !m_taskMgr)
         return false;
     for (const TaskItem &t : m_taskMgr->tasks()) {
-        // 实时字幕监视行、内容总结、AI断点识别/AI打关键词（只读型操作）不参与播放互斥
+        // 实时字幕监视行、内容总结、AI断点识别/AI打关键词（只读型操作）、降噪音频
+        //（生成期间必须能切回该视频看效果）不参与播放互斥
         if (t.live || t.op == TaskOp::Summary || t.op == TaskOp::AiDetect
-            || t.op == TaskOp::ClipLabel)
+            || t.op == TaskOp::ClipLabel || t.op == TaskOp::Denoise)
             continue;
         if (t.path == path
             && (t.state == TaskState::queued() || t.state == TaskState::running()))
@@ -956,7 +976,10 @@ void MainWindow::ensureLiveSubtitleTask()
     if (path.isEmpty() || !m_taskMgr || !m_liveSub || !m_liveSub->isActiveFor(path))
         return;
     if (m_taskMgr->liveTaskId(path) < 0) {
-        m_taskMgr->addLiveTask(path, QStringLiteral("实时字幕识别中"));
+        // 已有部分字幕 → 是“续接识别”而不是从头识别，任务行文案如实区分
+        const bool resuming = SubtitleStore::instance().hasCues(path);
+        m_taskMgr->addLiveTask(path, resuming ? QStringLiteral("实时字幕：续接识别")
+                                              : QStringLiteral("实时字幕识别中"));
         m_liveTaskPath = path;
     }
 }
@@ -1013,6 +1036,17 @@ void MainWindow::onBatchTaskCompleted(int id, const QString &path, TaskOp op, bo
 {
     Q_UNUSED(id);
     const QString name = QFileInfo(path).fileName();
+    if (op == TaskOp::Denoise) {
+        // 降噪副本就绪：若降噪仍开着且仍在播该视频 → 无缝换源；失败则继续原声
+        if (ok)
+            m_playerWidget->applyDenoiseCopyIfActive(path);
+        else
+            showStatusMessage(QStringLiteral("音频降噪处理失败，继续播放原声"), 5000);
+        Logger::instance().info(QStringLiteral("生成降噪音频%1：%2 — %3")
+                                    .arg(ok ? QStringLiteral("完成") : QStringLiteral("失败"))
+                                    .arg(name, message));
+        return;
+    }
     if (op == TaskOp::Summary) {
         // 内容总结结果回填（可能已切走视频：path 对上才渲染，否则仅恢复按钮）
         const bool isTarget = path == m_summaryWidget->videoPath();

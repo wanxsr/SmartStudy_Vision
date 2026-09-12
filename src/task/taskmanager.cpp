@@ -3,9 +3,11 @@
 #include "aiclipdetector.h"
 #include "clipdetector.h"
 #include "clipstore.h"
+#include "denoisepreset.h"
 #include "cliplabeler.h"
 #include "llmutils.h"
 #include "logger.h"
+#include "processregistry.h"
 #include "settingsdialog.h"
 #include "silencedetector.h"
 #include "subtitlestore.h"
@@ -14,6 +16,9 @@
 #include "whisperengine.h"
 
 #include <QElapsedTimer>
+#ifdef Q_OS_WIN
+#include <windows.h>
+#endif
 #include <QFileInfo>
 #include <QProcess>
 #include <QRegularExpression>
@@ -168,6 +173,11 @@ void TaskManager::stopAll()
         m_labeler->stop();
     if (m_clipDetector)
         m_clipDetector->stop();
+    if (m_denoiseProc) {
+        m_denoiseProc->kill();
+        m_denoiseProc->deleteLater();
+        m_denoiseProc = nullptr;
+    }
     abortRest();
 }
 
@@ -315,6 +325,9 @@ void TaskManager::runTask(int id)
         break;
     case TaskOp::Polish:
         beginPolish(item);
+        break;
+    case TaskOp::Denoise:
+        beginDenoise(item);
         break;
     }
 }
@@ -780,6 +793,16 @@ void TaskManager::cancelTask(int id)
             m_polisher->cancelFor(item.path); // 在跑的 llama 作废、排队块丢弃
         finishCancelled(id, QStringLiteral("用户取消，已丢弃优化进度"));
         return;
+    case TaskOp::Denoise:
+        if (m_denoiseProc) {
+            m_denoiseProc->kill();
+            m_denoiseProc->deleteLater();
+            m_denoiseProc = nullptr; // 迟到的 finished 信号由指针守卫丢弃
+        }
+        QFile::remove(DenoisePreset::denoisedCachePath(item.path)
+                      + QStringLiteral(".part"));
+        finishCancelled(id, QStringLiteral("用户取消"));
+        return;
     case TaskOp::Clip:
         // 纯文本计算、秒级完成：无法也无须中途终止，等它自然结束
         Logger::instance().info(QStringLiteral("断点检测为快速计算，等待其完成（不可终止）"));
@@ -865,6 +888,79 @@ void TaskManager::moveTasks(const QList<int> &ids, int targetRow)
         m_tasks.insert(qMin(insertAt + i, m_tasks.size()), moved.at(i));
     emit tasksChanged();
     Logger::instance().info(QStringLiteral("已调整 %1 个任务的优先级").arg(moved.size()));
+}
+
+// ---- 生成降噪音频（视频流复制、仅处理音轨；产物供播放器无缝换源） ----
+
+void TaskManager::beginDenoise(const TaskItem &item)
+{
+    const int id = item.id;
+    const QString path = item.path;
+    if (m_denoiseProc) { // 不应发生（队列串行），防御性收尾
+        m_denoiseProc->kill();
+        m_denoiseProc->deleteLater();
+        m_denoiseProc = nullptr;
+    }
+    const QString out = DenoisePreset::denoisedCachePath(path);
+    if (QFileInfo::exists(out)) {
+        finishTask(id, true, QStringLiteral("已有降噪副本，直接可用"));
+        return;
+    }
+    const QString ff = SilenceDetector::findFfmpeg();
+    if (ff.isEmpty()) {
+        finishTask(id, false, QStringLiteral("未找到 ffmpeg，无法生成降噪音频"));
+        return;
+    }
+    const QString part = out + QStringLiteral(".part");
+    setStatus(id, TaskState::running(), QStringLiteral("生成降噪音频…"));
+
+    auto *proc = new QProcess(this);
+    m_denoiseProc = proc;
+    ProcessRegistry::add(proc);
+    connect(proc, &QProcess::started, proc, [proc]() {
+#ifdef Q_OS_WIN
+        // 降优先级：绝不与播放解码抢 CPU/磁盘
+        const auto pid = proc->processId();
+        if (pid != 0) {
+            HANDLE h = ::OpenProcess(PROCESS_SET_INFORMATION, FALSE, pid);
+            if (h) {
+                ::SetPriorityClass(h, BELOW_NORMAL_PRIORITY_CLASS);
+                ::CloseHandle(h);
+            }
+        }
+#endif
+    });
+    connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
+            [this, proc, id, path, part, out](int code, QProcess::ExitStatus) {
+                Q_UNUSED(path);
+                if (m_denoiseProc != proc)
+                    return; // 已被取消/替换：迟到信号忽略
+                m_denoiseProc = nullptr;
+                proc->deleteLater();
+                if (code != 0 || !QFileInfo::exists(part)) {
+                    QFile::remove(part);
+                    finishTask(id, false,
+                               QStringLiteral("音频降噪处理失败（检查音轨是否可解码）"));
+                    return;
+                }
+                QFile::remove(out);
+                if (!QFile::rename(part, out)) {
+                    QFile::remove(part);
+                    finishTask(id, false, QStringLiteral("降噪副本保存失败"));
+                    return;
+                }
+                finishTask(id, true, QStringLiteral("已生成降噪音频"));
+            });
+    // 视频流逐比特复制（画面零影响），仅音轨降噪转 AAC；.part 需显式 -f matroska
+    proc->start(ff, {QStringLiteral("-y"), QStringLiteral("-hide_banner"),
+                     QStringLiteral("-loglevel"), QStringLiteral("error"),
+                     QStringLiteral("-i"), path,
+                     QStringLiteral("-c:v"), QStringLiteral("copy"),
+                     QStringLiteral("-af"), DenoisePreset::buildDenoiseChain(),
+                     QStringLiteral("-c:a"), QStringLiteral("aac"),
+                     QStringLiteral("-b:a"), QStringLiteral("160k"),
+                     QStringLiteral("-f"), QStringLiteral("matroska"),
+                     part});
 }
 
 void TaskManager::finishTask(int id, bool ok, const QString &message,
