@@ -2,6 +2,7 @@
 #ifndef MAINWINDOW_H
 #define MAINWINDOW_H
 
+#include <QElapsedTimer>
 #include <QMainWindow>
 #include <QMap>
 
@@ -152,8 +153,8 @@ private:
 
     // 观看历史 / 续播状态
     QTimer *m_historySaveTimer = nullptr; // 播放位置节流写入（1s）
-    QString m_pendingResumePath;          // 待续播路径（mediaLoaded 时消费）
-    qint64 m_pendingResumePos = 0;
+    qint64 m_pendingResumePos = 0;        // 本次打开的续播目标（实时识别锚点用）
+    QElapsedTimer m_partialPersistClock;  // 实时识别部分进度落盘节流（20s）
 
     QString m_liveTaskPath;               // 当前片实时字幕在队列里的监视行对应的视频
     QMap<QString, QAction *> m_actions;

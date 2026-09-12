@@ -63,20 +63,32 @@ namespace {
 
 // 内存没有字幕时尝试从磁盘缓存装载（视频文件未变才采纳，命中后写入内存并带上模型标记）。
 // 识别/校对/编辑是内存优先，这里作为“重启后再次播放直接调用”的补给线。
-bool ensureCachedSubtitles(const QString &path)
+// outComplete 返回缓存是否为完整成稿（部分进度也缓存，供续识别判断）。
+bool ensureCachedSubtitles(const QString &path, bool *outComplete = nullptr)
 {
-    if (path.isEmpty() || SubtitleStore::instance().hasCues(path))
+    if (outComplete)
+        *outComplete = false;
+    if (path.isEmpty() || SubtitleStore::instance().hasCues(path)) {
+        if (outComplete)
+            *outComplete = SubtitleStore::instance().isComplete(path);
         return true;
+    }
     QVector<Subtitle::Cue> cues;
     QString model;
-    if (!SubtitleCache::tryLoad(path, &cues, &model) || cues.isEmpty())
+    bool complete = false;
+    if (!SubtitleCache::tryLoad(path, &cues, &model, &complete) || cues.isEmpty())
         return false;
     SubtitleStore::instance().setSubtitleModel(path, model);
+    SubtitleStore::instance().setComplete(path, complete);
     SubtitleStore::instance().setCues(path, cues);
-    Logger::instance().info(QStringLiteral("已从缓存装载字幕：%1（%2 条，模型 %3）")
+    Logger::instance().info(QStringLiteral("已从缓存装载字幕：%1（%2 条，%3，模型 %4）")
                                 .arg(QFileInfo(path).fileName())
                                 .arg(cues.size())
+                                .arg(complete ? QStringLiteral("完整成稿")
+                                              : QStringLiteral("部分进度，将续接识别"))
                                 .arg(model.isEmpty() ? QStringLiteral("未知") : model));
+    if (outComplete)
+        *outComplete = complete;
     return true;
 }
 
@@ -84,6 +96,7 @@ bool ensureCachedSubtitles(const QString &path)
 
 // 把当前内存字幕 + 模型固化到磁盘（识别/校对/编辑完成等“定型”时刻调用）。
 // 仅课程列表内的视频才写：已移除的视频不允许被迟到的完成事件“复活”出缓存。
+// 完整度取自 SubtitleStore——实时识别中途也周期落盘部分进度，供断点续识别。
 void MainWindow::persistSubtitles(const QString &path)
 {
     if (path.isEmpty() || !m_courseList->hasPath(path))
@@ -91,7 +104,8 @@ void MainWindow::persistSubtitles(const QString &path)
     if (!SubtitleStore::instance().hasCues(path))
         return;
     SubtitleCache::write(path, SubtitleStore::instance().cues(path),
-                         SubtitleStore::instance().subtitleModel(path));
+                         SubtitleStore::instance().subtitleModel(path),
+                         SubtitleStore::instance().isComplete(path));
 }
 
 MainWindow::MainWindow(QWidget *parent)
@@ -120,6 +134,7 @@ MainWindow::MainWindow(QWidget *parent)
     m_historySaveTimer = new QTimer(this);
     m_historySaveTimer->setInterval(1000);
     connect(m_historySaveTimer, &QTimer::timeout, this, &MainWindow::onHistorySaveTick);
+    m_partialPersistClock.start(); // 部分进度落盘节流起点
     m_historySaveTimer->start();
 
     // 打开即恢复历史：把曾经播放过的视频直接铺进课程列表（缺失文件会列在列表里，双击时提示清除）
@@ -139,6 +154,9 @@ void MainWindow::closeEvent(QCloseEvent *event)
         m_historySaveTimer->stop();
     // 必须先落盘再 stop：QMediaPlayer::stop() 会把位置重置为 0
     flushHistory();
+    // 实时识别进行中：把已识别的部分进度也落盘（下次打开从断点续识别）
+    if (m_liveSub && m_liveSub->isActiveFor(m_playerWidget->currentFilePath()))
+        persistSubtitles(m_playerWidget->currentFilePath());
     // 提前停播放并带超时等后端安静，规避“seek 进行中销毁播放器”的退出死锁
     if (m_playerWidget)
         m_playerWidget->shutdownPlayback();
@@ -519,23 +537,7 @@ void MainWindow::wireCourseSignals()
                 statusBar()->showMessage(QStringLiteral("媒体已加载，时长 %1 秒")
                                              .arg(ms / 1000), 5000);
                 Logger::instance().info(QStringLiteral("媒体加载完成：%1").arg(path));
-                // 续播：仅在本次主动打开、且路径匹配时消费清理一次
-                // （降噪换源或上一个视频的迟到 mediaLoaded 不会误清新的 pending）
-                if (path == m_pendingResumePath) {
-                    if (m_pendingResumePos > 5000) {
-                        m_playerWidget->seekToMs(m_pendingResumePos);
-                        const qint64 s = m_pendingResumePos / 1000;
-                        statusBar()->showMessage(
-                            QStringLiteral("已续播至 %1:%2:%3")
-                                .arg(s / 3600, 2, 10, QLatin1Char('0'))
-                                .arg((s % 3600) / 60, 2, 10, QLatin1Char('0'))
-                                .arg(s % 60, 2, 10, QLatin1Char('0')),
-                            5000);
-                        Logger::instance().info(QStringLiteral("续播：%1 → %2ms").arg(path).arg(m_pendingResumePos));
-                    }
-                    m_pendingResumePath.clear();
-                    m_pendingResumePos = 0;
-                }
+                // 续播位置由播放器在 LoadedMedia 时自动恢复（setResumeAfterLoad），此处不再 seek
             });
     connect(m_playerWidget, &VideoPlayerWidget::fullscreenChanged, this,
             [](bool on) {
@@ -608,14 +610,22 @@ void MainWindow::openMediaPath(const QString &path)
     const bool newlyAdded = !m_courseList->hasPath(path);
     if (newlyAdded)
         m_courseList->addPath(path);
+    // 续播：取上次播放位置（看过片尾的从 0 开始），交给播放器在 LoadedMedia 时恢复
+    const HistoryRecord rec = HistoryStore::instance().recordFor(path);
+    qint64 resumePos = rec.lastPositionMs;
+    if (resumePos > 0 && rec.durationMs > 0 && resumePos >= rec.durationMs - 10000)
+        resumePos = 0; // 上次已看完：重新播放
+    m_playerWidget->setResumeAfterLoad(resumePos);
     if (m_playerWidget->openMedia(path)) {
         addToRecentList(path);
-        // 观看历史：记一次打开，设置续播目标（mediaLoaded 拿到时长后消费，立即跳转）
+        // 观看历史：记一次打开（mediaLoaded 消费续播位置）
         HistoryStore::instance().noteOpened(path);
-        m_pendingResumePath = path;
-        m_pendingResumePos = HistoryStore::instance().recordFor(path).lastPositionMs;
+        m_pendingResumePos = resumePos;
         refreshCoursePlayedMark(path);
         statusBar()->showMessage(QStringLiteral("正在播放：%1").arg(QFileInfo(path).fileName()), 4000);
+    } else {
+        m_playerWidget->setResumeAfterLoad(-1);
+        m_pendingResumePos = 0;
     }
     syncSubtitlesFor(path);
     // 新加入课程列表的视频：自动开始字幕生成（受“自动识别字幕”开关控制；已生成过的自动跳过）
@@ -709,6 +719,11 @@ void MainWindow::wireSubtitleSignals()
             m_playerWidget->setSubtitles(SubtitleStore::instance().cues(path));
         if (path == m_subtitleEditor->videoPath())
             m_subtitleEditor->refreshFromStore();
+        // 部分进度周期落盘（20s 一次）：中途关程序，下次打开从断点续识别而不是从头来
+        if (m_liveSub->isActiveFor(path) && m_partialPersistClock.elapsed() > 20000) {
+            m_partialPersistClock.restart();
+            persistSubtitles(path);
+        }
     });
     connect(m_liveSub, &LiveSubtitleController::stateChanged, this,
             [this](const QString &info) {
@@ -740,7 +755,8 @@ void MainWindow::wireSubtitleSignals()
                         m_taskMgr->updateTask(lid, TaskState::ok(),
                                               QStringLiteral("已识别完整"));
                 }
-                persistSubtitles(path); // 整片识别完毕 → 固化成稿到磁盘
+                SubtitleStore::instance().setComplete(path, true);
+                persistSubtitles(path); // 整片识别完毕 → 固化完整成稿到磁盘
                 if (m_taskMgr)
                     m_taskMgr->start(); // 重新调度：被字幕卡住的总结任务此时可运行
             });
@@ -754,20 +770,27 @@ void MainWindow::wireSubtitleSignals()
                                     .arg(QFileInfo(path).fileName()));
         persistSubtitles(path); // 校对修订后的字幕即时固化（重启后调用的是优化版）
     });
-    // 切换视频：自动识别开着且字幕显示、新视频无字幕 → 从 0 开始实时识别；字幕关着则停掉。
+    // 切换视频：自动识别开着且字幕显示、新视频无字幕/只有部分进度 → 实时识别（部分进度
+    // 由控制器按覆盖区间续接，不重复识别已识别部分）；字幕关着则停掉。
     // “自动识别字幕”关闭时打开无字幕视频不再自动起识别（手动入口不受影响）
     connect(m_playerWidget, &VideoPlayerWidget::mediaLoaded, this,
             [this](const QString &path, qint64 dur) {
                 if (path.isEmpty())
                     return;
                 m_summaryWidget->setVideo(path, dur);
-                // 磁盘已有该视频的成稿字幕 → 先装载，装载后下方不再触发重新识别
-                ensureCachedSubtitles(path);
+                // 磁盘已有该视频的字幕（完整成稿或部分进度）→ 先装载，装载结果决定是否续识别
+                bool cacheComplete = false;
+                ensureCachedSubtitles(path, &cacheComplete);
+                const bool hasCues = SubtitleStore::instance().hasCues(path);
                 if (AppSettings::autoRecognizeSubtitles() && m_playerWidget->subtitleEnabled()
-                    && !SubtitleStore::instance().hasCues(path)) {
-                    // 打模型标记：识别完整固化缓存时带上真实引擎 id，供下次“模型一致”比对
-                    SubtitleStore::instance().setSubtitleModel(path, resolveAsrEngineId());
-                    m_liveSub->startFor(path, 0, dur);
+                    && (!hasCues || !cacheComplete)) {
+                    // 未完整：标记后从续播位置起续接识别（已覆盖区间由控制器自动跳过）
+                    SubtitleStore::instance().setComplete(path, false);
+                    if (!hasCues) // 全新识别：打模型标记（部分进度沿用缓存里带的标记）
+                        SubtitleStore::instance().setSubtitleModel(path, resolveAsrEngineId());
+                    const qint64 anchor =
+                        qBound<qint64>(0, m_pendingResumePos, qMax<qint64>(0, dur - 1000));
+                    m_liveSub->startFor(path, anchor, dur);
                     ensureLiveSubtitleTask();
                 } else if (!m_playerWidget->subtitleEnabled()) {
                     m_liveSub->stop();
@@ -1002,6 +1025,7 @@ void MainWindow::onBatchTaskCompleted(int id, const QString &path, TaskOp op, bo
     // 后台整片识别完成 = “识别完毕” → 固化成稿；AI 优化由配对的「优化字幕」队列任务接棒，
     // 不再在此触发 polishSubtitles（当前片的实时识别走 LiveSubtitleController 那条线）
     if (ok && op == TaskOp::Subtitle) {
+        SubtitleStore::instance().setComplete(path, true); // 队列整段识别 = 完整成稿
         if (m_courseList->hasPath(path))
             persistSubtitles(path);
         else
@@ -1518,13 +1542,16 @@ void MainWindow::onSubtitleToggleRequested(bool enabled)
             return;
         }
         m_playerWidget->setSubtitleEnabled(true);
-        // 已有字幕直接叠加（磁盘缓存 → 内存均已就绪）；否则走实时字幕控制器（B 站式：从当前播放位置边看边出）
-        ensureCachedSubtitles(path);
-        if (SubtitleStore::instance().hasCues(path)) {
+        // 已有完整字幕直接叠加；部分进度先叠加再续接识别；都没有则实时识别
+        bool cacheComplete = false;
+        ensureCachedSubtitles(path, &cacheComplete);
+        const bool hasCues = SubtitleStore::instance().hasCues(path);
+        if (hasCues)
             m_playerWidget->setSubtitles(SubtitleStore::instance().cues(path));
-        } else {
+        if (!hasCues || !cacheComplete)
             startSubtitleGeneration(path);
-        }
+        if (hasCues && cacheComplete)
+            statusBar()->showMessage(QStringLiteral("已从缓存加载字幕"), 3000);
     } else {
         m_playerWidget->setSubtitleEnabled(false);
         m_liveSub->stop(); // 停止实时识别（已识别的字幕保留）
@@ -1584,7 +1611,15 @@ void MainWindow::startSubtitleGeneration(const QString &path, bool quiet)
         SubtitleStore::instance().setSubtitleModel(path, curModel);
 
     if (hasExisting) {
+        const bool complete = SubtitleStore::instance().isComplete(path);
         if (oldModel.isEmpty() || oldModel == curModel) {
+            if (!complete) {
+                // 部分进度：不重新生成，直接续接识别（已识别区间由控制器跳过）
+                if (!quiet)
+                    statusBar()->showMessage(QStringLiteral("字幕未识别完整，将从断点续接"), 4000);
+                queueSubtitleGeneration(path, quiet);
+                return;
+            }
             if (!quiet)
                 statusBar()->showMessage(
                     oldModel.isEmpty()

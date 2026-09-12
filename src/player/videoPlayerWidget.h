@@ -65,6 +65,8 @@ public:
     // 关闭进程用：断开媒体信号 + 停止 + 清源，带超时等后端回到 NoMedia，
     // 规避“seek 进行中销毁 QMediaPlayer 造成的退出死锁”
     void shutdownPlayback();
+    // 续播：设置“打开媒体后自动恢复到的位置”（LoadedMedia 时应用，须在 openMedia 前调用）
+    void setResumeAfterLoad(qint64 ms) { m_resumePosMs = ms; }
     void setSubtitles(const QVector<Subtitle::Cue> &cues);
     void clearSubtitles();
     void setSubtitleEnabled(bool enabled);
@@ -185,6 +187,7 @@ private:
     QProcess *m_denoiseProc = nullptr;  // 正在生成降噪副本的 ffmpeg 进程
     QString m_denoiseBuildLogical;      // 正在为哪个逻辑路径生成
     QString m_denoiseActiveFile;        // 非空 = 当前实际播放的是降噪副本
+    qint64 m_resumePosMs = -1;          // 续播位置（openMedia 时转入 pendingRestore 恢复）
     qint64 m_pendingRestorePos = -1;    // 换源后待恢复的播放位置（LoadedMedia 时生效）
     bool m_pendingRestorePlay = false;
 

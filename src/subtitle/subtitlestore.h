@@ -20,6 +20,11 @@ public:
     bool hasCues(const QString &videoPath) const;
     void removeCues(const QString &videoPath);
 
+    // 字幕完整性：整片识别完成=true；实时识别进行中/部分续接=false。
+    // 随 cues 一起持久化——部分字幕也要落盘，下次打开从断点续接而不是重新识别。
+    void setComplete(const QString &videoPath, bool complete);
+    bool isComplete(const QString &videoPath) const;
+
     bool loadFromSrt(const QString &videoPath, const QString &srtPath);
     bool saveToSrt(const QString &videoPath, const QString &srtPath) const;
 
@@ -35,6 +40,7 @@ private:
     SubtitleStore() = default;
     QMap<QString, QVector<Subtitle::Cue>> m_store;
     QMap<QString, QString> m_model;
+    QMap<QString, bool> m_complete;
 };
 
 #endif // SUBTITLESTORE_H

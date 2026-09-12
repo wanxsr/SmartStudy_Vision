@@ -45,7 +45,8 @@ QJsonArray cuesToJson(const QVector<Subtitle::Cue> &cues)
 }
 } // namespace
 
-bool write(const QString &videoPath, const QVector<Subtitle::Cue> &cues, const QString &model)
+bool write(const QString &videoPath, const QVector<Subtitle::Cue> &cues, const QString &model,
+           bool complete)
 {
     cleanupLegacyFiles();
     if (videoPath.isEmpty())
@@ -57,11 +58,13 @@ bool write(const QString &videoPath, const QVector<Subtitle::Cue> &cues, const Q
     const QFileInfo fi(videoPath);
     HistoryStore::instance().setSubtitleText(
         videoPath, fi.size(), fi.lastModified().toMSecsSinceEpoch(), model,
-        QString::fromUtf8(QJsonDocument(cuesToJson(cues)).toJson(QJsonDocument::Compact)));
+        QString::fromUtf8(QJsonDocument(cuesToJson(cues)).toJson(QJsonDocument::Compact)),
+        complete);
     return HistoryStore::instance().isAvailable();
 }
 
-bool tryLoad(const QString &videoPath, QVector<Subtitle::Cue> *outCues, QString *outModel)
+bool tryLoad(const QString &videoPath, QVector<Subtitle::Cue> *outCues, QString *outModel,
+             bool *outComplete)
 {
     cleanupLegacyFiles();
     if (videoPath.isEmpty())
@@ -102,6 +105,8 @@ bool tryLoad(const QString &videoPath, QVector<Subtitle::Cue> *outCues, QString 
         *outCues = cues;
     if (outModel)
         *outModel = rec.model;
+    if (outComplete)
+        *outComplete = rec.complete;
     return true;
 }
 

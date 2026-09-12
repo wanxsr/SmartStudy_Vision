@@ -1041,7 +1041,11 @@ bool VideoPlayerWidget::openMedia(const QString &filePath)
     m_logicalPath = info.absoluteFilePath();
     m_loadedPath = m_logicalPath;
     m_denoiseActiveFile.clear();
-    m_pendingRestorePos = -1;
+    // 续播：加载完成（LoadedMedia）时由 onMediaStatusChanged 统一恢复位置并开播——
+    // 与降噪换源的恢复共用同一机制，避免“LoadedMedia 时机 seek 丢失”的问题
+    m_pendingRestorePos = m_resumePosMs > 5000 ? m_resumePosMs : -1;
+    m_pendingRestorePlay = true;
+    m_resumePosMs = -1;
     m_view->clear();
     m_labelSubtitle->hide();
     m_activeCueStartMs = -1;
@@ -1247,13 +1251,16 @@ void VideoPlayerWidget::onMediaStatusChanged(QMediaPlayer::MediaStatus status)
         m_seek->setValue(kSliderMax);
         updatePlayButton();
     } else if (status == QMediaPlayer::LoadedMedia || status == QMediaPlayer::BufferedMedia) {
-        // 降噪换源后恢复播放位置/状态（openMedia 正常打开时 pending 为 -1 跳过）
+        // 降噪换源后恢复播放位置/状态（openMedia 正常打开时 pending 为 -1 跳过；
+        // openMedia 设置的 pending 即“续播位置”，在这里恢复最可靠）
         if (m_pendingRestorePos >= 0) {
             m_player->setPosition(m_pendingRestorePos);
             if (m_pendingRestorePlay)
                 m_player->play();
             else
                 m_player->pause();
+            Logger::instance().info(QStringLiteral("已恢复播放位置：%1")
+                                        .arg(formatMs(m_pendingRestorePos)));
             m_pendingRestorePos = -1;
         }
         Logger::instance().info(QStringLiteral("媒体就绪，时长 %1").arg(formatMs(durationMs())));

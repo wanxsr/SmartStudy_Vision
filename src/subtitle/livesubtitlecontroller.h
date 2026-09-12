@@ -42,6 +42,7 @@ signals:
 
 private:
     void recognizeFrom(qint64 anchorMs);
+    void seedCoveredFromStore(); // 由已有字幕条推导已识别区间（断点续识别）
     void onWindowFinished(int gen, const QString &path, qint64 winStart, qint64 winEnd,
                           const QVector<Subtitle::Cue> &cues);
     void chainNext();

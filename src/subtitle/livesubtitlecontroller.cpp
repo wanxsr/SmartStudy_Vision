@@ -50,6 +50,9 @@ void LiveSubtitleController::startFor(const QString &path, qint64 playheadMs,
     m_covered.clear();
     m_emptyRuns = 0;
     m_pushClock.start();
+    // 断点续识别：存储里已有上次识别的部分字幕 → 由字幕条推导已覆盖区间，
+    // chainNext 会自动跳过这些区间、只补未识别的部分（重复打开不再从头识别）
+    seedCoveredFromStore();
     // 预热音频缓存：延后 2s 再后台建全片 16k wav 缓冲，避开起播瞬间的解码争抢
     QTimer::singleShot(2000, this, [this, path, durationMs]() {
         if (m_active && m_path == path)
@@ -64,6 +67,41 @@ void LiveSubtitleController::startFor(const QString &path, qint64 playheadMs,
     updatePlayhead(playheadMs);
     m_pushTimer->start();
     m_pollTimer->start();
+}
+
+// 由存储中已有的字幕条推导“已识别”区间：相邻条目间隙 ≤3s 合并（连续语音的句间停顿
+// ≤0.8s 必然合并；音乐/静音的大间隙成为边界，之后由补洞逻辑重识别或按空段标记）。
+// 每段前后各留 0.5s 余量。
+void LiveSubtitleController::seedCoveredFromStore()
+{
+    QVector<Subtitle::Cue> cues = SubtitleStore::instance().cues(m_path);
+    if (cues.isEmpty())
+        return;
+    std::sort(cues.begin(), cues.end(),
+              [](const Subtitle::Cue &a, const Subtitle::Cue &b) { return a.start < b.start; });
+    constexpr qint64 kGapMergeMs = 3000;
+    qint64 a = -1, b = -1;
+    for (const Subtitle::Cue &c : cues) {
+        const qint64 s = qMax<qint64>(0, c.start - 500);
+        const qint64 e = c.end + 1500;
+        if (a < 0) {
+            a = s;
+            b = e;
+            continue;
+        }
+        if (s - b <= kGapMergeMs)
+            b = qMax(b, e); // 间隙小 → 并入同一段
+        else {
+            markCovered(a, b);
+            a = s;
+            b = e;
+        }
+    }
+    if (a >= 0)
+        markCovered(a, b);
+    if (!m_covered.isEmpty())
+        Logger::instance().info(QStringLiteral("实时字幕：检测到已有 %1 段识别进度，从断点续接")
+                                    .arg(m_covered.size()));
 }
 
 void LiveSubtitleController::stop()
