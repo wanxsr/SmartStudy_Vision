@@ -186,6 +186,7 @@ private:
     bool m_denoiseAudioOn = false;
     QString m_denoiseActiveFile;        // 非空 = 当前实际播放的是降噪副本
     qint64 m_resumePosMs = -1;          // 续播位置（openMedia 时转入 pendingRestore 恢复）
+    qint64 m_restoreTarget = -1;        // 恢复校验目标（首个位置回报≈0 时补 seek 用）
     qint64 m_pendingRestorePos = -1;    // 换源后待恢复的播放位置（LoadedMedia 时生效）
     bool m_pendingRestorePlay = false;
 

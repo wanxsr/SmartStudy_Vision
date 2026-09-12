@@ -1270,16 +1270,21 @@ void VideoPlayerWidget::onMediaStatusChanged(QMediaPlayer::MediaStatus status)
         updatePlayButton();
     } else if (status == QMediaPlayer::LoadedMedia || status == QMediaPlayer::BufferedMedia) {
         // 降噪换源后恢复播放位置/状态（openMedia 正常打开时 pending 为 -1 跳过；
-        // openMedia 设置的 pending 即“续播位置”，在这里恢复最可靠）
+        // openMedia 设置的 pending 即“续播位置”，在这里恢复最可靠）。
+        // 先进播放/暂停态再 setPosition；若这次 seek 仍被吞，由 onPositionChanged 的
+        // 恢复校验补一次（m_restoreTarget）
         if (m_pendingRestorePos >= 0) {
-            m_player->setPosition(m_pendingRestorePos);
+            const qint64 target = m_pendingRestorePos;
+            m_pendingRestorePos = -1;
             if (m_pendingRestorePlay)
                 m_player->play();
             else
                 m_player->pause();
+            m_player->setPosition(target);
+            if (target > 0)
+                m_restoreTarget = target; // 武装位置校验
             Logger::instance().info(QStringLiteral("已恢复播放位置：%1")
-                                        .arg(formatMs(m_pendingRestorePos)));
-            m_pendingRestorePos = -1;
+                                        .arg(formatMs(target)));
         }
         Logger::instance().info(QStringLiteral("媒体就绪，时长 %1").arg(formatMs(durationMs())));
     } else if (status == QMediaPlayer::InvalidMedia) {
@@ -1338,6 +1343,16 @@ void VideoPlayerWidget::setSceneDetectEnabled(bool on)
 
 void VideoPlayerWidget::onPositionChanged(qint64 ms)
 {
+    // 换源/续播恢复校验：LoadedMedia 时的 setPosition 可能被 ffmpeg 后端吞掉
+    //（首个位置回报仍≈0 → 用户看到“重头播放”）。发现没到目标就补一次 seek，
+    // 到位（或用户已手动seek过目标附近）即解除。
+    if (m_restoreTarget > 0) {
+        if (ms < m_restoreTarget - 2000) {
+            m_player->setPosition(m_restoreTarget);
+            return;
+        }
+        m_restoreTarget = -1;
+    }
     m_labelPos->setText(formatMs(ms));
     if (!m_seeking && durationMs() > 0)
         m_seek->setValue(static_cast<int>(ms * kSliderMax / durationMs()));
