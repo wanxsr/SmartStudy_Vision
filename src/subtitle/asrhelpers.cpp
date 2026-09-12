@@ -1,0 +1,205 @@
+#include "asrhelpers.h"
+
+#include "logger.h"
+#include "processregistry.h"
+#include "silencedetector.h"
+
+#include <QCryptographicHash>
+#include <QDateTime>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QProcess>
+#include <QRegularExpression>
+#include <QUuid>
+
+namespace AsrHelpers {
+
+namespace {
+// 16kHz 16bit 单声道 → 每秒 32000 字节（wav 头 ~44B 忽略）
+constexpr qint64 kBytesPerSec = 32000;
+
+// 缓存键：路径+大小+mtime 的哈希，媒体文件变了缓存自动失效
+QString cacheKey(const QString &mediaPath)
+{
+    const QFileInfo fi(mediaPath);
+    const QString basis = QStringLiteral("%1|%2|%3")
+                              .arg(fi.absoluteFilePath())
+                              .arg(fi.size())
+                              .arg(fi.lastModified().toMSecsSinceEpoch());
+    return QString::fromUtf8(
+        QCryptographicHash::hash(basis.toUtf8(), QCryptographicHash::Md5).toHex().left(16));
+}
+
+QString cachePath(const QString &mediaPath)
+{
+    return QDir::temp().filePath(QStringLiteral("ssv_asr_cache_%1.wav").arg(cacheKey(mediaPath)));
+}
+
+// 缓存完整性：大小必须接近"时长×码率"（90% 下限），半截文件一律视为无效
+bool cacheValid(const QString &wav, qint64 durationMs)
+{
+    const QFileInfo fi(wav);
+    if (!fi.exists() || fi.size() <= 44)
+        return false;
+    if (durationMs <= 0)
+        return true; // 未知时长只做存在性检查（配合原子重命名已足够）
+    return fi.size() >= durationMs / 1000 * kBytesPerSec * 9 / 10;
+}
+} // namespace
+
+QString ensureCachedWav(const QString &mediaPath, qint64 durationMs)
+{
+    const QString ff = SilenceDetector::findFfmpeg();
+    if (ff.isEmpty() || mediaPath.isEmpty())
+        return {};
+    const QString wav = cachePath(mediaPath);
+    if (cacheValid(wav, durationMs))
+        return wav; // 已缓存且完整
+    // 唯一临时名：并发预热互不踩踏，写完原子改名，杜绝读到半截文件
+    const QString part = wav + QStringLiteral(".%1.part")
+                                   .arg(QUuid::createUuid().toString(QUuid::Id128).left(8));
+    QProcess p;
+    p.start(ff, {QStringLiteral("-y"), QStringLiteral("-hide_banner"),
+                 QStringLiteral("-loglevel"), QStringLiteral("error"),
+                 QStringLiteral("-i"), mediaPath,
+                 QStringLiteral("-vn"), QStringLiteral("-ac"), QStringLiteral("1"),
+                 QStringLiteral("-ar"), QStringLiteral("16000"),
+                 QStringLiteral("-f"), QStringLiteral("wav"), part});
+    ProcessRegistry::add(&p);
+    if (!p.waitForFinished(600000) || p.exitCode() != 0) {
+        p.kill();
+        QFile::remove(part);
+        Logger::instance().warn(QStringLiteral("ASR 缓存：整条音频抽取失败 %1")
+                                    .arg(QFileInfo(mediaPath).fileName()));
+        return {};
+    }
+    QFile::remove(wav);
+    if (!QFile::rename(part, wav)) {
+        QFile::remove(part);
+        return {};
+    }
+    Logger::instance().info(QStringLiteral("ASR 缓存：已生成全片音频 %1")
+                                .arg(QFileInfo(wav).fileName()));
+    return wav;
+}
+
+QString cachedWavPathIfReady(const QString &mediaPath, qint64 durationMs)
+{
+    const QString wav = cachePath(mediaPath);
+    return cacheValid(wav, durationMs) ? wav : QString();
+}
+
+void removeCachedWav(const QString &mediaPath)
+{
+    if (mediaPath.isEmpty())
+        return;
+    const QString wav = cachePath(mediaPath);
+    if (!QFile::remove(wav))
+        return; // 不存在或被占用（正在切片读取），后者留给系统临时目录清理
+    Logger::instance().info(QStringLiteral("ASR 缓存：已删除 %1")
+                                .arg(QFileInfo(wav).fileName()));
+    // 同键的半截 .part（预热中断留下的）一并清掉
+    const QFileInfo fi(wav);
+    const QDir dir = fi.absoluteDir();
+    const QStringList parts = dir.entryList(QStringList{fi.fileName() + QStringLiteral(".*")},
+                                            QDir::Files);
+    for (const QString &p : parts)
+        QFile::remove(dir.filePath(p));
+}
+
+QString sliceWindow(const QString &sourcePath, qint64 startMs, qint64 durationMs,
+                    const QString &ffmpeg, bool fromCache, bool *ok)
+{
+    if (ok)
+        *ok = false;
+    const QString out = QDir::temp().filePath(
+        QStringLiteral("ssv_asr_slice_%1.wav")
+            .arg(QCryptographicHash::hash(
+                     QStringLiteral("%1|%2|%3")
+                         .arg(sourcePath)
+                         .arg(startMs)
+                         .arg(durationMs)
+                         .toUtf8(),
+                     QCryptographicHash::Md5)
+                     .toHex()
+                     .left(12)));
+    QProcess p;
+    QStringList args{QStringLiteral("-y"), QStringLiteral("-hide_banner"),
+                     QStringLiteral("-loglevel"), QStringLiteral("error")};
+    if (startMs > 0)
+        args << QStringLiteral("-ss") << QString::number(startMs / 1000.0, 'f', 3);
+    if (durationMs > 0)
+        args << QStringLiteral("-t") << QString::number(durationMs / 1000.0, 'f', 3);
+    args << QStringLiteral("-i") << sourcePath;
+    if (fromCache)
+        args << QStringLiteral("-acodec") << QStringLiteral("copy"); // PCM 直接转写
+    else
+        args << QStringLiteral("-vn") << QStringLiteral("-ac") << QStringLiteral("1")
+             << QStringLiteral("-ar") << QStringLiteral("16000"); // 从媒体转码 16k 单声道
+    args << QStringLiteral("-f") << QStringLiteral("wav") << out;
+    p.start(ffmpeg, args);
+    ProcessRegistry::add(&p);
+    if (!p.waitForFinished(120000) || p.exitCode() != 0) {
+        const QString err = QString::fromLocal8Bit(p.readAllStandardError())
+                                .simplified()
+                                .left(200);
+        p.kill();
+        QFile::remove(out);
+        Logger::instance().warn(QStringLiteral("ASR 切片失败(%1): %2")
+                                    .arg(fromCache ? QStringLiteral("缓存")
+                                                   : QStringLiteral("媒体"),
+                                         err.isEmpty() ? QStringLiteral("无输出") : err));
+        return {};
+    }
+    if (ok)
+        *ok = true;
+    return out;
+}
+
+QVector<QPair<double, double>> speechSpansOfAudio(const QString &audioPath,
+                                                  const QString &ffmpeg)
+{
+    QVector<QPair<double, double>> speech;
+    if (ffmpeg.isEmpty() || audioPath.isEmpty())
+        return speech;
+    // silencedetect 输出走 stderr；-30dB/0.5s 只排除明显的音乐/静音段，避免误伤弱人声
+    QProcess p;
+    p.setProcessChannelMode(QProcess::MergedChannels);
+    p.start(ffmpeg, {QStringLiteral("-hide_banner"), QStringLiteral("-nostats"),
+                     QStringLiteral("-i"), audioPath,
+                     QStringLiteral("-af"), QStringLiteral("silencedetect=noise=-30dB:d=0.5"),
+                     QStringLiteral("-f"), QStringLiteral("null"), QStringLiteral("-")});
+    ProcessRegistry::add(&p);
+    if (!p.waitForFinished(60000)) {
+        p.kill();
+        return speech;
+    }
+    static const QRegularExpression startRe(
+        QStringLiteral("silence_start:\\s*(-?\\d+(?:\\.\\d+)?)"));
+    static const QRegularExpression endRe(QStringLiteral("silence_end:\\s*(\\d+(?:\\.\\d+)?)"));
+    double speechStart = 0.0;
+    bool inSpeech = true;
+    const QStringList lines =
+        QString::fromLocal8Bit(p.readAllStandardOutput()).split(QLatin1Char('\n'));
+    for (const QString &line : lines) {
+        QRegularExpressionMatch m = startRe.match(line);
+        if (m.hasMatch()) {
+            const double v = qMax(0.0, m.captured(1).toDouble());
+            if (v > speechStart)
+                speech << qMakePair(speechStart, v);
+            inSpeech = false;
+            continue;
+        }
+        m = endRe.match(line);
+        if (m.hasMatch()) {
+            speechStart = m.captured(1).toDouble();
+            inSpeech = true;
+        }
+    }
+    if (inSpeech)
+        speech << qMakePair(speechStart, 1e9); // 到文件尾都是人声
+    return speech;
+}
+
+} // namespace AsrHelpers

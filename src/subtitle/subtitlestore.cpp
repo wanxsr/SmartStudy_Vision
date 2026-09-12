@@ -1,0 +1,70 @@
+#include "subtitlestore.h"
+
+#include <QFile>
+
+SubtitleStore &SubtitleStore::instance()
+{
+    static SubtitleStore store;
+    return store;
+}
+
+void SubtitleStore::setCues(const QString &videoPath, const QVector<Subtitle::Cue> &cues)
+{
+    if (cues.isEmpty())
+        m_store.remove(videoPath);
+    else
+        m_store.insert(videoPath, cues);
+    emit cuesChanged(videoPath);
+}
+
+QVector<Subtitle::Cue> SubtitleStore::cues(const QString &videoPath) const
+{
+    return m_store.value(videoPath);
+}
+
+bool SubtitleStore::hasCues(const QString &videoPath) const
+{
+    return m_store.contains(videoPath) && !m_store.value(videoPath).isEmpty();
+}
+
+void SubtitleStore::removeCues(const QString &videoPath)
+{
+    m_store.remove(videoPath);
+    m_model.remove(videoPath);
+    emit cuesChanged(videoPath);
+}
+
+void SubtitleStore::setSubtitleModel(const QString &videoPath, const QString &model)
+{
+    if (!videoPath.isEmpty())
+        m_model[videoPath] = model;
+}
+
+QString SubtitleStore::subtitleModel(const QString &videoPath) const
+{
+    return m_model.value(videoPath);
+}
+
+bool SubtitleStore::loadFromSrt(const QString &videoPath, const QString &srtPath)
+{
+    QFile f(srtPath);
+    if (!f.open(QIODevice::ReadOnly))
+        return false;
+    const QVector<Subtitle::Cue> cues = Subtitle::parseSrt(f.readAll());
+    if (cues.isEmpty())
+        return false;
+    m_store.insert(videoPath, cues);
+    emit cuesChanged(videoPath);
+    return true;
+}
+
+bool SubtitleStore::saveToSrt(const QString &videoPath, const QString &srtPath) const
+{
+    if (!m_store.contains(videoPath))
+        return false;
+    QFile f(srtPath);
+    if (!f.open(QIODevice::WriteOnly))
+        return false;
+    f.write(Subtitle::toSrt(m_store.value(videoPath)));
+    return true;
+}

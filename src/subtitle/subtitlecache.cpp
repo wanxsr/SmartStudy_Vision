@@ -1,0 +1,118 @@
+#include "subtitlecache.h"
+
+#include "historystore.h"
+#include "logger.h"
+
+#include <QDir>
+#include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QJsonValue>
+#include <QStandardPaths>
+
+namespace SubtitleCache {
+
+namespace {
+// 旧版按文件散存（AppData/subtitles/<sha1>.json，文件名是路径哈希无法反查视频），
+// 改为入库后做一次性清理，旧文件不再有被读到的机会。
+void cleanupLegacyFiles()
+{
+    static bool done = false;
+    if (done)
+        return;
+    done = true;
+    const QString base = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+    const QString dir = base + QStringLiteral("/subtitles");
+    if (QDir(dir).exists()) {
+        if (QDir(dir).removeRecursively())
+            Logger::instance().info(QStringLiteral("字幕成稿：已清理旧版散存文件目录 %1").arg(dir));
+    }
+}
+
+QJsonArray cuesToJson(const QVector<Subtitle::Cue> &cues)
+{
+    QJsonArray arr;
+    for (const Subtitle::Cue &cue : cues) {
+        QJsonObject o;
+        o.insert(QStringLiteral("s"), cue.start);
+        o.insert(QStringLiteral("e"), cue.end);
+        o.insert(QStringLiteral("t"), cue.text);
+        o.insert(QStringLiteral("k"), QJsonArray::fromStringList(cue.keywords));
+        arr.append(o);
+    }
+    return arr;
+}
+} // namespace
+
+bool write(const QString &videoPath, const QVector<Subtitle::Cue> &cues, const QString &model)
+{
+    cleanupLegacyFiles();
+    if (videoPath.isEmpty())
+        return false;
+    if (cues.isEmpty()) {
+        remove(videoPath);
+        return true;
+    }
+    const QFileInfo fi(videoPath);
+    HistoryStore::instance().setSubtitleText(
+        videoPath, fi.size(), fi.lastModified().toMSecsSinceEpoch(), model,
+        QString::fromUtf8(QJsonDocument(cuesToJson(cues)).toJson(QJsonDocument::Compact)));
+    return HistoryStore::instance().isAvailable();
+}
+
+bool tryLoad(const QString &videoPath, QVector<Subtitle::Cue> *outCues, QString *outModel)
+{
+    cleanupLegacyFiles();
+    if (videoPath.isEmpty())
+        return false;
+    SubtitleTextRecord rec;
+    if (!HistoryStore::instance().subtitleTextFor(videoPath, &rec))
+        return false;
+
+    // 新鲜度：视频文件被重新生成/改动 → 旧字幕作废，删除记录以免下次再命中
+    const QFileInfo fi(videoPath);
+    if (!fi.exists() || rec.videoSize != fi.size()
+        || rec.videoMtimeMs != fi.lastModified().toMSecsSinceEpoch()) {
+        remove(videoPath);
+        return false;
+    }
+
+    const QJsonArray arr = QJsonDocument::fromJson(rec.cuesJson.toUtf8()).array();
+    QVector<Subtitle::Cue> cues;
+    cues.reserve(arr.size());
+    for (const QJsonValue &v : arr) {
+        const QJsonObject o = v.toObject();
+        Subtitle::Cue cue;
+        cue.start = o.value(QStringLiteral("s")).toVariant().toLongLong();
+        cue.end = o.value(QStringLiteral("e")).toVariant().toLongLong();
+        cue.text = o.value(QStringLiteral("t")).toString();
+        const QJsonArray ks = o.value(QStringLiteral("k")).toArray();
+        QStringList kw;
+        kw.reserve(ks.size());
+        for (const QJsonValue &kv : ks)
+            kw << kv.toString();
+        cue.keywords = kw;
+        if (cue.isValid())
+            cues << cue;
+    }
+    if (cues.isEmpty())
+        return false;
+    if (outCues)
+        *outCues = cues;
+    if (outModel)
+        *outModel = rec.model;
+    return true;
+}
+
+bool remove(const QString &videoPath)
+{
+    cleanupLegacyFiles();
+    if (videoPath.isEmpty())
+        return false;
+    const bool had = HistoryStore::instance().subtitleTextFor(videoPath, nullptr);
+    HistoryStore::instance().removeSubtitleText(videoPath);
+    return had;
+}
+
+} // namespace SubtitleCache

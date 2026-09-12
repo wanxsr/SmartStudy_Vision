@@ -1,0 +1,82 @@
+// ===== 实时字幕控制器：B 站式"边看边出"的核心。
+//        以播放头为锚，按窗口滚动调用 Whisper 识别：先识别用户正在看的片段立即叠加，
+//        再顺序向后填充；播放头跳进未覆盖区域时中止当前识别、从新位置重锚。
+//        识别结果随到随写入 SubtitleStore（节流），已识别区间永不重复计算。
+#ifndef LIVESUBTITLECONTROLLER_H
+#define LIVESUBTITLECONTROLLER_H
+
+#include "subtitletypes.h"
+
+#include <QElapsedTimer>
+#include <QObject>
+#include <QPair>
+#include <QTimer>
+#include <QVector>
+#include <functional>
+#include <memory>
+
+class WhisperEngine;
+
+class LiveSubtitleController : public QObject
+{
+    Q_OBJECT
+public:
+    explicit LiveSubtitleController(QObject *parent = nullptr);
+    ~LiveSubtitleController() override;
+
+    // 播放头来源（由主窗口注入，避免直接依赖播放器控件）
+    void setPositionProvider(std::function<qint64()> provider) { m_positionProvider = provider; }
+
+    // 为指定视频启动滚动识别；已在跑则忽略
+    void startFor(const QString &path, qint64 playheadMs, qint64 durationMs);
+    void stop(); // 停止并取消当前识别（保留已识别字幕）
+    bool isActiveFor(const QString &path) const { return m_active && m_path == path; }
+
+    // 播放头更新：进入未覆盖区域 → 中止当前窗口并从新位置重锚（B 站跳转即出字的关键）
+    void updatePlayhead(qint64 ms);
+
+signals:
+    void cuesUpdated(const QString &path);   // 已识别片段写入存储（节流后）
+    void stateChanged(const QString &info);  // 进度描述（空串=清空）
+    void recognitionComplete(const QString &path); // 全片时长已识别完毕（供触发整片校对等收尾）
+
+private:
+    void recognizeFrom(qint64 anchorMs);
+    void onWindowFinished(int gen, const QString &path, qint64 winStart, qint64 winEnd,
+                          const QVector<Subtitle::Cue> &cues);
+    void chainNext();
+    void flushPending(bool force);
+    void mergeIntoStore(const QVector<Subtitle::Cue> &incoming, qint64 winStart,
+                        qint64 winEnd);
+    bool isCovered(qint64 ms) const;
+    // 已覆盖区间维护（区间集合而非单游标：锚点从播放头开始后，回跳开头也要能补识别）
+    void markCovered(qint64 startMs, qint64 endMs);
+    qint64 nextUncoveredFrom(qint64 fromMs) const;
+
+    QString m_path;
+    qint64 m_durationMs = 0;
+    bool m_active = false;
+    bool m_busy = false;
+    int m_generation = 0; // 跳转重锚时递增，使在途窗口结果作废
+    qint64 m_curStart = -1, m_curEnd = -1; // 进行中窗口
+    qint64 m_nextStartMs = 0;              // 向后填充游标
+    QVector<QPair<qint64, qint64>> m_covered; // 已识别覆盖的区间（合并排序）
+    int m_emptyRuns = 0;                   // 连续空结果数（静音段/失败防护）
+
+    QVector<Subtitle::Cue> m_pending; // 待落盘片段（节流合并）
+    QElapsedTimer m_pushClock;
+    qint64 m_lastPush = -1000;
+
+    std::shared_ptr<WhisperEngine> m_engine; // 每窗口独立引擎，重锚时弃用旧的
+    QTimer *m_pushTimer = nullptr;
+    QTimer *m_pollTimer = nullptr;           // 轮询播放头，驱动重锚/向后填充
+
+    std::function<qint64()> m_positionProvider;
+
+    // 单窗 45s：SenseVoice 约 17 倍实时(含 1.2s 模型加载)，小窗口让"跳转后出字"
+    // 延迟压到约 4 秒内，加载开销占比仅 ~3%
+    static constexpr qint64 kWindowMs = 45000;
+    static constexpr qint64 kPushIntervalMs = 400;
+};
+
+#endif // LIVESUBTITLECONTROLLER_H

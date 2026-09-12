@@ -1,0 +1,296 @@
+#include "sensevoiceengine.h"
+
+#include "asrhelpers.h"
+#include "logger.h"
+#include "processregistry.h"
+#include "silencedetector.h"
+
+#include <QCoreApplication>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QProcess>
+#include <QSettings>
+#include <QThread>
+
+// ===== SenseVoiceEngine 实现 =====
+// 流程：整片音频缓存(AsrHelpers) → 按窗口切片 → sherpa-onnx-offline 一次性识别窗口
+// → 解析 JSON(tokens+timestamps) → 按"时间间隙+句长"把 token 流切成字幕条
+// → 逐条 onCue 回传(绝对时间)。识别约 30 倍实时，窗口内几秒即出全部条目。
+
+namespace {
+
+// 定位 sherpa-onnx-offline 与模型文件：设置 asr/cli、asr/model 优先，其次 tools/sherpa 自动发现
+struct SenseVoicePaths
+{
+    QString cli;
+    QString model;
+    QString tokens;
+};
+
+SenseVoicePaths locateSenseVoice()
+{
+    SenseVoicePaths p;
+    QSettings s;
+    p.cli = s.value(QStringLiteral("asr/cli")).toString().trimmed();
+    p.model = s.value(QStringLiteral("asr/model")).toString().trimmed();
+    p.tokens = s.value(QStringLiteral("asr/tokens")).toString().trimmed();
+
+    // exe 旁（绿色打包布局）优先，其次开发目录相对路径（build 目录上两级）
+    const QStringList dirs{
+        QDir(QCoreApplication::applicationDirPath())
+            .absoluteFilePath(QStringLiteral("tools/sherpa")),
+        QDir(QCoreApplication::applicationDirPath())
+            .absoluteFilePath(QStringLiteral("tools/sherpa/"
+                                             "sherpa-onnx-v1.13.7-win-x64-shared-MD-"
+                                             "Release-no-tts/bin")),
+        QDir(QCoreApplication::applicationDirPath())
+            .absoluteFilePath(QStringLiteral("../../tools/sherpa")),
+        QDir(QCoreApplication::applicationDirPath())
+            .absoluteFilePath(QStringLiteral("../../tools/sherpa/"
+                                             "sherpa-onnx-v1.13.7-win-x64-shared-MD-"
+                                             "Release-no-tts/bin")),
+        QStringLiteral("tools/sherpa")};
+    for (const QString &dir : dirs) {
+        const QDir d(dir);
+        if (p.cli.isEmpty()) {
+            const QString cand = d.absoluteFilePath(QStringLiteral("sherpa-onnx-offline.exe"));
+            if (QFileInfo::exists(cand))
+                p.cli = cand;
+        }
+        if (p.model.isEmpty()) {
+            const QString cand = d.absoluteFilePath(QStringLiteral("model.int8.onnx"));
+            if (QFileInfo::exists(cand))
+                p.model = cand;
+        }
+        if (p.tokens.isEmpty()) {
+            const QString cand = d.absoluteFilePath(QStringLiteral("tokens.txt"));
+            if (QFileInfo::exists(cand))
+                p.tokens = cand;
+        }
+        if (!p.cli.isEmpty() && !p.model.isEmpty() && !p.tokens.isEmpty())
+            break;
+    }
+    return p;
+}
+
+struct TokenItem
+{
+    QString text;
+    double startSec = 0;
+};
+
+// 把 token 流切成字幕条：遇 0.6s 以上停顿、满 16 字、或单条超 8s 即断句。
+// 无标点输出也能得到自然的字幕节奏。
+QVector<Subtitle::Cue> tokensToCues(const QVector<TokenItem> &tokens, qint64 startMs,
+                                    qint64 windowMs)
+{
+    QVector<Subtitle::Cue> cues;
+    if (tokens.isEmpty())
+        return cues;
+    Subtitle::Cue cur;
+    int charCount = 0;
+    double lastStart = -10;
+    auto flush = [&](double nextStartSec) {
+        if (cur.text.isEmpty())
+            return;
+        // 条目结束 = 末 token 之后最多 0.8s（可读性保留）；下一句紧随则无缝衔接。
+        // 关键：绝不能跨过大段静音把结束时间拖到下一个 token——否则歌声停顿时
+        // 一条 1~2 字的字幕会挂在画面上十几秒
+        double endSec = lastStart + 0.8;
+        if (nextStartSec > 0)
+            endSec = qMin(endSec, nextStartSec);
+        qint64 endMs = startMs + qint64(endSec * 1000);
+        if (windowMs > 0)
+            endMs = qMin(endMs, startMs + windowMs);
+        cur.end = qMax(cur.end, endMs);
+        cues << cur;
+        cur = Subtitle::Cue{}; // 必须重置，否则后续条目会累积前文
+        charCount = 0;
+    };
+    for (const TokenItem &t : tokens) {
+        const double gap = t.startSec - lastStart;
+        // 断句优先级：明显停顿(0.8s) > 满18字后的中停顿(0.4s) > 28字硬上限。
+        // 阈值偏宽松——字幕一行更长、节奏更完整，避免碎句
+        if (!cur.text.isEmpty()
+            && (gap > 0.8 || (charCount >= 18 && gap > 0.4) || charCount >= 28))
+            flush(t.startSec);
+        if (cur.text.isEmpty()) {
+            cur.start = startMs + qint64(t.startSec * 1000);
+            cur.end = cur.start;
+        }
+        cur.text += t.text;
+        charCount += t.text.size();
+        cur.end = startMs + qint64((t.startSec + 0.3) * 1000); // 单 token 时长估计
+        lastStart = t.startSec;
+        // 无停顿的连续语流：单条超 10s 强制断句
+        if (cur.end - cur.start > 10000)
+            flush(t.startSec + 0.3);
+    }
+    flush(-1);
+    return cues;
+}
+
+} // namespace
+
+bool SenseVoiceEngine::available(QString *whyNot)
+{
+    const SenseVoicePaths p = locateSenseVoice();
+    if (p.cli.isEmpty() || p.model.isEmpty() || p.tokens.isEmpty()) {
+        if (whyNot)
+            *whyNot = QStringLiteral("未找到 sherpa-onnx-offline/model.int8.onnx/tokens.txt");
+        return false;
+    }
+    return true;
+}
+
+QVector<Subtitle::Cue> SenseVoiceEngine::run(const QString &mediaPath, qint64 durationMs,
+                                             const ProgressFn &progress, const CueFn &onCue)
+{
+    return runRange(mediaPath, 0, durationMs, progress, onCue);
+}
+
+QVector<Subtitle::Cue> SenseVoiceEngine::runRange(const QString &mediaPath, qint64 startMs,
+                                                  qint64 durationMs, const ProgressFn &progress,
+                                                  const CueFn &onCue)
+{
+    m_cancel.store(false);
+    if (durationMs <= 0)
+        return {};
+    auto report = [&progress](int pct, const QString &step) {
+        if (progress)
+            progress(qBound(0, pct, 100), step);
+    };
+    report(5, QStringLiteral("准备音频"));
+
+    // ---- 1) 有缓存用缓存(流复制)，没缓存直接从媒体切窗口 ----
+    // 切片多带 2s 尾部语境：让跨窗句子在下一窗起点前自然收尾，字幕结束才能跟音对齐
+    const QString ff = SilenceDetector::findFfmpeg();
+    if (ff.isEmpty())
+        Logger::instance().warn(QStringLiteral("SenseVoice: 未找到 ffmpeg，无法切音频"));
+    QString wav;
+    bool ok = false;
+    const QString cached = AsrHelpers::cachedWavPathIfReady(mediaPath, durationMs);
+    if (!cached.isEmpty())
+        wav = AsrHelpers::sliceWindow(cached, startMs, durationMs + 2000, ff, true, &ok);
+    if (wav.isEmpty() && !ff.isEmpty())
+        wav = AsrHelpers::sliceWindow(mediaPath, startMs, durationMs + 2000, ff, false, &ok);
+    if (wav.isEmpty()) {
+        Logger::instance().warn(QStringLiteral("SenseVoice: 音频切片失败(缓存/媒体均未成功)"));
+        return {};
+    }
+
+    // ---- 2) sherpa-onnx-offline 识别窗口 ----
+    const SenseVoicePaths p = locateSenseVoice();
+    if (p.cli.isEmpty() || p.model.isEmpty() || p.tokens.isEmpty()) {
+        Logger::instance().warn(QStringLiteral(
+            "SenseVoice: 引擎文件不全(cli=%1 model=%2 tokens=%3)")
+                                    .arg(p.cli, p.model, p.tokens));
+        return {};
+    }
+    report(20, QStringLiteral("语音识别"));
+    // 线程数压到一半(≤6)：识别与视频解码共存，避免抢占解码导致丢帧
+    const int threads = qBound(2, QThread::idealThreadCount() / 2, 6);
+    QProcess proc;
+    proc.setProcessChannelMode(QProcess::MergedChannels);
+    proc.start(p.cli, {QStringLiteral("--sense-voice-model=") + p.model,
+                       QStringLiteral("--tokens=") + p.tokens,
+                       QStringLiteral("--sense-voice-language=zh"),
+                       QStringLiteral("--num-threads=") + QString::number(threads),
+                       wav});
+    ProcessRegistry::add(&proc); // 退出时统一补杀外部进程
+    if (!proc.waitForStarted(15000)) {
+        QFile::remove(wav);
+        Logger::instance().warn(QStringLiteral("SenseVoice: 无法启动 %1").arg(p.cli));
+        return {};
+    }
+    QByteArray out;
+    while (proc.state() == QProcess::Running) {
+        if (m_cancel.load()) {
+            proc.kill();
+            proc.waitForFinished(3000);
+            QFile::remove(wav);
+            return {};
+        }
+        if (proc.waitForReadyRead(200))
+            out += proc.readAllStandardOutput();
+    }
+    proc.waitForFinished(-1);
+    out += proc.readAllStandardOutput();
+    QFile::remove(wav);
+    if (proc.exitCode() != 0) {
+        Logger::instance().warn(QStringLiteral("SenseVoice: 识别失败 exit=%1")
+                                    .arg(proc.exitCode()));
+        return {};
+    }
+
+    // ---- 3) 解析 JSON 行：取含 "text" 且含 "timestamps" 的最后一行 ----
+    QJsonDocument doc;
+    const QList<QByteArray> lines = out.split('\n');
+    for (int i = lines.size() - 1; i >= 0; --i) {
+        const QByteArray t = lines.at(i).trimmed();
+        if (t.startsWith('{') && t.contains("\"timestamps\"")) {
+            doc = QJsonDocument::fromJson(t);
+            break;
+        }
+    }
+    if (doc.isNull()) {
+        Logger::instance().warn(QStringLiteral("SenseVoice: 输出中无结果 JSON"));
+        return {};
+    }
+    const QJsonObject obj = doc.object();
+    const QJsonArray tokens = obj.value(QStringLiteral("tokens")).toArray();
+    const QJsonArray stamps = obj.value(QStringLiteral("timestamps")).toArray();
+
+    QVector<TokenItem> items;
+    items.reserve(stamps.size());
+    for (int i = 0; i < stamps.size() && i < tokens.size(); ++i) {
+        TokenItem it;
+        it.text = tokens.at(i).toString().trimmed();
+        it.startSec = stamps.at(i).toDouble();
+        // 过滤 <|zh|> 等特殊标记与独立空格 token（中文里会产生零散空格）
+        if (!it.text.isEmpty() && !it.text.startsWith(QStringLiteral("<|")))
+            items << it;
+    }
+
+    // ---- 3) 人声区间过滤：片头曲/间奏里的纯配乐会诱导幻觉 token，剔除之 ----
+    const auto spans = AsrHelpers::speechSpansOfAudio(wav, ff);
+    if (!spans.isEmpty()) {
+        QVector<TokenItem> voiced;
+        voiced.reserve(items.size());
+        for (const TokenItem &t : items) {
+            for (const auto &sp : spans) {
+                // 容忍 0.4s 边界误差
+                if (t.startSec >= sp.first - 0.4 && t.startSec <= sp.second + 0.4) {
+                    voiced << t;
+                    break;
+                }
+            }
+        }
+        if (voiced.isEmpty()) {
+            Logger::instance().info(QStringLiteral("SenseVoice: 本窗口无人声，跳过(%1s~%2s)")
+                                        .arg(startMs / 1000)
+                                        .arg((startMs + durationMs) / 1000));
+            return {};
+        }
+        items = voiced;
+    }
+
+    report(90, QStringLiteral("整理字幕"));
+    // 尾部多带的 2s 语境允许句尾自然延伸，但条目起点仍须落在本窗口内
+    const QVector<Subtitle::Cue> windowCues =
+        tokensToCues(items, startMs, durationMs + 2000);
+    QVector<Subtitle::Cue> cues;
+    for (const Subtitle::Cue &c : windowCues) {
+        if (c.start < startMs + durationMs)
+            cues << c;
+    }
+    report(100, QStringLiteral("语音识别完成"));
+    if (onCue)
+        for (const Subtitle::Cue &c : cues)
+            onCue(c); // 逐条回传，供实时叠加
+    return cues;
+}

@@ -1,0 +1,803 @@
+#include "exportdialog.h"
+
+#include "logger.h"
+#include "settingsdialog.h"
+#include "silencedetector.h"
+#include "silencestore.h"
+#include "subtitletypes.h"
+#include "subtitlestore.h"
+
+#include <QCheckBox>
+#include <QDateTime>
+#include <QDir>
+#include <QFile>
+#include <QFileDialog>
+#include <QFileInfo>
+#include <QFormLayout>
+#include <QGroupBox>
+#include <QHBoxLayout>
+#include <QLabel>
+#include <QLineEdit>
+#include <QMessageBox>
+#include <QPlainTextEdit>
+#include <QProcess>
+#include "processregistry.h"
+#include <QProgressBar>
+#include <QPushButton>
+#include <QRadioButton>
+#include <QRegularExpression>
+#include <QTimeEdit>
+#include <QVBoxLayout>
+
+namespace {
+
+struct KeepSeg
+{
+    qint64 s;
+    qint64 e;
+};
+
+// 判断两条路径是否指向同一文件。Windows 下大小写不敏感；
+// 已存在的文件用 canonicalFilePath 解析 .. / 符号链接 / 盘符大小写，输出尚不存在时退化为绝对路径清洗比较。
+bool sameFile(const QString &a, const QString &b)
+{
+    const QString ca = QFileInfo(a).canonicalFilePath();
+    const QString cb = QFileInfo(b).canonicalFilePath();
+    if (!ca.isEmpty() && !cb.isEmpty())
+        return ca.compare(cb, Qt::CaseInsensitive) == 0;
+    const QString aa = QDir::cleanPath(QFileInfo(a).absoluteFilePath());
+    const QString ab = QDir::cleanPath(QFileInfo(b).absoluteFilePath());
+    return aa.compare(ab, Qt::CaseInsensitive) == 0;
+}
+
+// ffmpeg filter 参数里的文件名需要转义：反斜杠换正斜杠，并把盘符冒号前加反斜杠
+QString escapeFilterPath(QString path)
+{
+    path.replace(QLatin1Char('\\'), QLatin1Char('/'));
+    return path.replace(QLatin1Char(':'), QStringLiteral("\\:"));
+}
+
+// 按静音区间反推要保留的画面段；每段向内缩 marginMs，过短段落并入静音
+QList<KeepSeg> keepSegments(const QVector<SilenceRange> &ranges, qint64 start, qint64 end,
+                            qint64 marginMs, qint64 minKeepMs)
+{
+    QList<KeepSeg> keeps;
+    qint64 pos = start;
+    for (const SilenceRange &r : ranges) {
+        const qint64 s = qMax(r.start, start);
+        const qint64 e = qMin(r.end, end);
+        if (e <= s)
+            continue;
+        if (pos < s)
+            keeps.append({pos, s});
+        pos = e;
+    }
+    if (pos < end)
+        keeps.append({pos, end});
+
+    QList<KeepSeg> trimmed;
+    for (const KeepSeg &k : keeps) {
+        const qint64 s = k.s + marginMs;
+        const qint64 e = k.e - marginMs;
+        if (e - s >= minKeepMs)
+            trimmed.append({s, e});
+    }
+    return trimmed;
+}
+
+// 按保留段把字幕时间轴重映射到合并输出（0 起始、无间隙）：
+// cue 与每个保留段求交，跨界句拆成多条；落在静音段内的部分自然丢弃。
+// 过短碎片（<150ms）丢弃，避免画面上一闪而过。返回 SRT 路径，空串=无有效字幕。
+QString makeTrimmedSubtitleFile(const QString &src, const QList<KeepSeg> &keeps,
+                                const QString &tmpDir)
+{
+    const QVector<Subtitle::Cue> all = SubtitleStore::instance().cues(src);
+    if (all.isEmpty())
+        return QString();
+    QVector<Subtitle::Cue> out;
+    qint64 beforeMs = 0;
+    for (const KeepSeg &k : keeps) {
+        const qint64 len = k.e - k.s;
+        for (const Subtitle::Cue &c : all) {
+            if (c.end <= k.s || c.start >= k.e)
+                continue;
+            const qint64 is = qMax(c.start, k.s);
+            const qint64 ie = qMin(c.end, k.e);
+            const qint64 ns = is - k.s + beforeMs;
+            const qint64 ne = ie - k.s + beforeMs;
+            if (ne - ns < 150)
+                continue; // 过短碎片（一闪而过）丢弃
+            Subtitle::Cue n = c;
+            n.start = ns;
+            n.end = ne;
+            out.append(n);
+        }
+        beforeMs += len;
+    }
+    if (out.isEmpty())
+        return QString();
+    const QString path = tmpDir + QStringLiteral("/subs_trimmed.srt");
+    QFile f(path);
+    if (!f.open(QIODevice::WriteOnly))
+        return QString();
+    f.write(Subtitle::toSrt(out));
+    return path;
+}
+
+} // namespace
+
+ExportDialog::ExportDialog(const QString &srcPath, qint64 durationMs, QWidget *parent)
+    : QDialog(parent)
+    , m_src(srcPath)
+    , m_srcDurationMs(durationMs)
+{
+    setWindowTitle(QStringLiteral("导出视频"));
+    setMinimumSize(540, 580);
+
+    m_hasCues = SubtitleStore::instance().hasCues(srcPath);
+    m_hasRanges = SilenceStore::instance().hasRanges(srcPath);
+
+    const QFileInfo info(srcPath);
+    QString base = info.completeBaseName();
+    if (base.isEmpty())
+        base = QStringLiteral("output");
+    m_out = info.dir().filePath(base + QStringLiteral("_enhanced.mp4"));
+
+    auto *lay = new QVBoxLayout(this);
+    lay->setContentsMargins(12, 12, 12, 12);
+    lay->setSpacing(8);
+
+    // ---- 源 / 输出 ----
+    auto *form = new QFormLayout;
+    form->addRow(QStringLiteral("源视频"),
+                 new QLabel(QStringLiteral("%1（%2）")
+                                .arg(info.fileName())
+                                .arg(durationMs > 0
+                                         ? QStringLiteral("%1 分 %2 秒")
+                                               .arg(durationMs / 60000)
+                                               .arg((durationMs % 60000) / 1000)
+                                         : QStringLiteral("时长未知")),
+                            this));
+    auto *outRow = new QHBoxLayout;
+    m_outEdit = new QLineEdit(m_out, this);
+    auto *outBrowse = new QPushButton(QStringLiteral("浏览…"), this);
+    outRow->addWidget(m_outEdit, 1);
+    outRow->addWidget(outBrowse);
+    form->addRow(QStringLiteral("输出文件"), outRow);
+    lay->addLayout(form);
+
+    // ---- 范围 ----
+    auto *rangeBox = new QGroupBox(QStringLiteral("导出范围"), this);
+    auto *rlay = new QVBoxLayout(rangeBox);
+    m_allRadio = new QRadioButton(QStringLiteral("整段视频"), rangeBox);
+    m_allRadio->setChecked(true);
+    m_rangeRadio = new QRadioButton(QStringLiteral("自定义起止"), rangeBox);
+    auto *timeRow = new QHBoxLayout;
+    m_startEdit = new QTimeEdit(rangeBox);
+    m_startEdit->setDisplayFormat(QStringLiteral("HH:mm:ss"));
+    m_endEdit = new QTimeEdit(rangeBox);
+    m_endEdit->setDisplayFormat(QStringLiteral("HH:mm:ss"));
+    if (durationMs > 0) {
+        const qint64 secs = durationMs / 1000;
+        m_endEdit->setTime(QTime(secs / 3600 % 24, (secs % 3600) / 60, secs % 60));
+    } else {
+        m_endEdit->setTime(QTime(1, 0, 0));
+    }
+    timeRow->addWidget(new QLabel(QStringLiteral("从"), rangeBox));
+    timeRow->addWidget(m_startEdit);
+    timeRow->addWidget(new QLabel(QStringLiteral("到"), rangeBox));
+    timeRow->addWidget(m_endEdit);
+    timeRow->addStretch();
+    rlay->addWidget(m_allRadio);
+    rlay->addWidget(m_rangeRadio);
+    rlay->addLayout(timeRow);
+    lay->addWidget(rangeBox);
+    m_startEdit->setEnabled(false);
+    m_endEdit->setEnabled(false);
+    connect(m_allRadio, &QRadioButton::toggled, this, [this](bool on) {
+        m_startEdit->setEnabled(!on);
+        m_endEdit->setEnabled(!on);
+    });
+
+    // ---- 处理选项 ----
+    auto *optBox = new QGroupBox(QStringLiteral("处理选项"), this);
+    auto *olay = new QVBoxLayout(optBox);
+    m_enhance = new QCheckBox(QStringLiteral("画质增强（提高饱和度 / 对比度）"), optBox);
+    m_denoise = new QCheckBox(QStringLiteral("降噪（音频降噪，抑制背景噪声）"), optBox);
+    m_skipSilence = new QCheckBox(QStringLiteral("跳过静音段（按静音分析结果裁剪）"), optBox);
+    m_burnSub = new QCheckBox(QStringLiteral("烧录字幕（把已有字幕写进画面）"), optBox);
+    m_enhance->setToolTip(QStringLiteral("与播放器「画质增强」效果一致"));
+    m_denoise->setToolTip(QStringLiteral("使用 ffmpeg afftdn 滤镜处理音轨，画面保持原样；"
+                                         "播放器工具栏的「降噪」同样只处理声音"));
+    if (!m_hasRanges) {
+        m_skipSilence->setEnabled(false);
+        m_skipSilence->setToolTip(QStringLiteral("当前视频还没有静音分析结果，请先在「静音分析」中分析"));
+    }
+    if (!m_hasCues) {
+        m_burnSub->setEnabled(false);
+        m_burnSub->setToolTip(QStringLiteral("当前视频还没有字幕，请先生成或导入字幕"));
+    }
+    olay->addWidget(m_enhance);
+    olay->addWidget(m_denoise);
+    olay->addWidget(m_skipSilence);
+    olay->addWidget(m_burnSub);
+    lay->addWidget(optBox);
+
+    m_hint = new QLabel(
+        QStringLiteral("「跳过静音段」会裁剪掉静音段，改变时间轴；处理依赖本机 ffmpeg。"), this);
+    m_hint->setWordWrap(true);
+    m_hint->setStyleSheet(QStringLiteral("color:#9E9E9E;"));
+    lay->addWidget(m_hint);
+    m_estimate = new QLabel(this);
+    m_estimate->setWordWrap(true);
+    m_estimate->setStyleSheet(QStringLiteral("color:#FFB020;"));
+    lay->addWidget(m_estimate);
+    connect(m_skipSilence, &QCheckBox::toggled, this, &ExportDialog::applyOptionsGuard);
+    connect(m_burnSub, &QCheckBox::toggled, this, &ExportDialog::applyOptionsGuard);
+    // 估算统计随选项/范围实时刷新
+    connect(m_skipSilence, &QCheckBox::toggled, this, &ExportDialog::updateEstimate);
+    connect(m_rangeRadio, &QRadioButton::toggled, this, &ExportDialog::updateEstimate);
+    connect(m_startEdit, &QTimeEdit::timeChanged, this, &ExportDialog::updateEstimate);
+    connect(m_endEdit, &QTimeEdit::timeChanged, this, &ExportDialog::updateEstimate);
+    updateEstimate();
+
+    // ---- 进度与日志 ----
+    m_progress = new QProgressBar(this);
+    m_progress->setRange(0, 100);
+    m_progress->setValue(0);
+    lay->addWidget(m_progress);
+    m_status = new QLabel(QStringLiteral("就绪"), this);
+    lay->addWidget(m_status);
+    m_log = new QPlainTextEdit(this);
+    m_log->setReadOnly(true);
+    m_log->setMaximumHeight(150);
+    m_log->setMaximumBlockCount(200);
+    lay->addWidget(m_log);
+
+    auto *btnRow = new QHBoxLayout;
+    m_run = new QPushButton(QStringLiteral("开始导出"), this);
+    m_cancel = new QPushButton(QStringLiteral("取消"), this);
+    m_cancel->setEnabled(false);
+    btnRow->addStretch();
+    btnRow->addWidget(m_cancel);
+    btnRow->addWidget(m_run);
+    lay->addLayout(btnRow);
+
+    connect(outBrowse, &QPushButton::clicked, this, [this]() {
+        const QString f = QFileDialog::getSaveFileName(
+            this, QStringLiteral("导出到"), m_outEdit->text(),
+            QStringLiteral("MP4 视频 (*.mp4);;MKV 视频 (*.mkv);;所有文件 (*)"));
+        if (!f.isEmpty())
+            m_outEdit->setText(f);
+    });
+    connect(m_run, &QPushButton::clicked, this, [this]() {
+        m_out = m_outEdit->text().trimmed();
+        if (m_out.isEmpty()) {
+            m_status->setText(QStringLiteral("请先选择输出文件"));
+            return;
+        }
+        if (sameFile(m_out, m_src)) {
+            m_status->setText(QStringLiteral("输出文件不能与源视频相同，否则会覆盖原文件"));
+            return;
+        }
+        // 目标文件已存在（可能是另一条视频/旧导出）→ 覆盖前确认，避免 -y 静默覆盖
+        if (QFileInfo::exists(m_out)) {
+            const auto btn = QMessageBox::question(
+                this, QStringLiteral("覆盖确认"),
+                QStringLiteral("输出文件已存在：\n%1\n\n覆盖该文件吗？")
+                    .arg(QDir::toNativeSeparators(m_out)),
+                QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+            if (btn != QMessageBox::Yes) {
+                m_status->setText(QStringLiteral("已取消（目标文件已存在）"));
+                return;
+            }
+        }
+        // 输出目录存在且可写的前置检查（避免 ffmpeg 启动后才报错）
+        const QDir outDir(QFileInfo(m_out).absolutePath());
+        if (!outDir.exists()) {
+            m_status->setText(QStringLiteral("输出目录不存在：%1")
+                                  .arg(QDir::toNativeSeparators(outDir.absolutePath())));
+            return;
+        }
+        const QString probe = outDir.filePath(QStringLiteral(".ssv_write_probe"));
+        {
+            QFile pf(probe);
+            if (!pf.open(QIODevice::WriteOnly)) {
+                m_status->setText(QStringLiteral("输出目录不可写：%1")
+                                      .arg(QDir::toNativeSeparators(outDir.absolutePath())));
+                return;
+            }
+        }
+        QFile::remove(probe);
+        m_log->clear();
+        buildPlans();
+        if (m_plans.isEmpty())
+            return;
+        m_run->setEnabled(false);
+        m_cancel->setEnabled(true);
+        m_progress->setValue(0);
+        m_doneMs = 0;
+        m_cancelled = false;
+        m_finished = false;
+        startNext();
+    });
+    connect(m_cancel, &QPushButton::clicked, this, [this]() {
+        m_cancelled = true;
+        if (m_proc)
+            m_proc->kill();
+        m_cancel->setEnabled(false);
+        m_status->setText(QStringLiteral("正在取消…"));
+    });
+}
+
+bool ExportDialog::ensureFfmpeg(QString *outPath) const
+{
+    QString ff = AppSettings::ffmpegPath();
+    if (ff.isEmpty())
+        ff = SilenceDetector::findFfmpeg();
+    if (ff.isEmpty()) {
+        m_status->setText(QStringLiteral("未找到 ffmpeg，请在「设置」中配置路径"));
+        Logger::instance().error(QStringLiteral("导出失败：未找到 ffmpeg"));
+        return false;
+    }
+    *outPath = ff;
+    return true;
+}
+
+bool ExportDialog::ensureTmpDir()
+{
+    cleanupTmp();
+    // 统一转正斜杠：QDir::temp().filePath() 在 Windows 会拼出反斜杠混排路径，
+    // concat demuxer 里反斜杠是转义字符，会导致 list 里找不到段文件而误走重编码回退
+    m_tmpDir = QDir::fromNativeSeparators(
+        QDir::temp().filePath(QStringLiteral("smartstudy_export_%1")
+                                  .arg(QString::number(QDateTime::currentMSecsSinceEpoch()))));
+    return QDir().mkpath(m_tmpDir);
+}
+
+void ExportDialog::cleanupTmp()
+{
+    if (!m_tmpDir.isEmpty()) {
+        QDir(m_tmpDir).removeRecursively();
+        m_tmpDir.clear();
+        m_mergeTmp.clear();
+    }
+}
+
+void ExportDialog::updateEstimate()
+{
+    if (!m_estimate)
+        return;
+    m_estimate->clear();
+    if (!m_skipSilence->isChecked() || !m_hasRanges)
+        return;
+    const bool custom = m_rangeRadio->isChecked();
+    const qint64 start = custom ? m_startEdit->time().msecsSinceStartOfDay() : 0;
+    qint64 end = m_srcDurationMs;
+    if (custom) {
+        end = m_endEdit->time().msecsSinceStartOfDay();
+        if (m_srcDurationMs > 0)
+            end = qMin(end, m_srcDurationMs);
+    }
+    if (end <= start)
+        return;
+
+    const QVector<SilenceRange> ranges = SilenceStore::instance().ranges(m_src);
+    const QList<KeepSeg> keeps = keepSegments(ranges, start, end, 150, 200);
+    qint64 keptMs = 0;
+    for (const KeepSeg &k : keeps)
+        keptMs += k.e - k.s;
+    qint64 saved = (end - start) - keptMs;
+    if (saved < 0)
+        saved = 0;
+    int cutCount = 0;
+    for (const SilenceRange &r : ranges)
+        if (qMin(r.end, end) - qMax(r.start, start) >= 400)
+            ++cutCount;
+    m_estimate->setText(QStringLiteral("预计裁剪 %1 段静音，节省约 %2 分 %3 秒")
+                            .arg(cutCount)
+                            .arg(saved / 60000)
+                            .arg((saved % 60000) / 1000));
+}
+
+void ExportDialog::applyOptionsGuard()
+{
+    if (m_skipSilence->isChecked() && m_burnSub->isChecked()) {
+        m_hint->setText(
+            QStringLiteral("已同时勾选「跳过静音段」与「烧录字幕」：烧录的字幕将按保留段自动重映射到新时间轴。"));
+    } else {
+        m_hint->setText(
+            QStringLiteral("「跳过静音段」会裁剪掉静音段，改变时间轴；处理依赖本机 ffmpeg。"));
+    }
+}
+
+QString ExportDialog::makeSubtitleFile(qint64 startShiftMs) const
+{
+    const QVector<Subtitle::Cue> all = SubtitleStore::instance().cues(m_src);
+    // 导出片段用了 -ss 输入寻址，输出时间轴从 0 开始；
+    // 烧录字幕必须同步平移，否则截取范围内的字幕会错位（显示成原始绝对时间）
+    QVector<Subtitle::Cue> cues;
+    cues.reserve(all.size());
+    for (const Subtitle::Cue &c : all) {
+        if (c.end <= startShiftMs)
+            continue; // 完全落在截取点之前
+        Subtitle::Cue n = c;
+        n.start = qMax<qint64>(0, c.start - startShiftMs);
+        n.end = qMax<qint64>(1, c.end - startShiftMs);
+        cues.append(n);
+    }
+    if (cues.isEmpty())
+        return QString();
+    const QString path = m_tmpDir + QStringLiteral("/subs.srt");
+    QFile f(path);
+    if (f.open(QIODevice::WriteOnly)) {
+        f.write(Subtitle::toSrt(cues));
+        return path;
+    }
+    return QString();
+}
+
+void ExportDialog::buildPlans()
+{
+    m_plans.clear();
+    m_step = 0;
+    m_hasFallback = false;
+    m_fallbackUsed = false;
+    m_fallbackPlan = Plan();
+
+    QString ff;
+    if (!ensureFfmpeg(&ff))
+        return;
+
+    const bool custom = m_rangeRadio->isChecked();
+    const qint64 startMs = custom ? m_startEdit->time().msecsSinceStartOfDay() : 0;
+    qint64 endMs = m_srcDurationMs > 0 ? m_srcDurationMs : qint64(1) << 62;
+    if (custom) {
+        endMs = m_endEdit->time().msecsSinceStartOfDay();
+        if (endMs <= startMs) {
+            m_status->setText(QStringLiteral("结束时间需晚于开始时间"));
+            return;
+        }
+        if (m_srcDurationMs > 0) {
+            endMs = qMin(endMs, m_srcDurationMs);
+            if (startMs >= m_srcDurationMs) {
+                m_status->setText(QStringLiteral("开始时间超出视频时长"));
+                return;
+            }
+        }
+    }
+
+    const bool remove = m_skipSilence->isChecked() && m_hasRanges;
+    const bool burn = m_burnSub->isChecked() && m_hasCues;
+    if ((remove || burn) && !ensureTmpDir())
+        return;
+
+    // 保留段在滤镜构造前统一算好：烧录字幕重映射与阶段一裁剪共用同一份
+    QList<KeepSeg> keeps;
+    if (remove) {
+        const QVector<SilenceRange> ranges = SilenceStore::instance().ranges(m_src);
+        keeps = keepSegments(ranges, startMs, endMs, 150, 200);
+        if (keeps.isEmpty()) {
+            m_status->setText(QStringLiteral("所选范围内没有可保留的画面，无法导出"));
+            cleanupTmp();
+            return;
+        }
+        qint64 keptMs = 0;
+        for (const KeepSeg &k : keeps)
+            keptMs += k.e - k.s;
+        const qint64 saved = qMax<qint64>(0, (endMs - startMs) - keptMs);
+        int cutCount = 0;
+        for (const SilenceRange &r : ranges)
+            if (qMin(r.end, endMs) - qMax(r.start, startMs) >= 400)
+                ++cutCount;
+        m_log->appendPlainText(QStringLiteral("将裁剪 %1 段静音，预计节省 %2 分 %3 秒")
+                                   .arg(cutCount)
+                                   .arg(saved / 60000)
+                                   .arg((saved % 60000) / 1000));
+    }
+
+    // 滤镜分两条链：vf 处理画面（画质增强/烧录字幕），af 处理声音（降噪 afftdn）
+    QStringList vf;
+    QStringList af;
+    if (m_enhance->isChecked())
+        vf << QStringLiteral("eq=contrast=1.12:saturation=1.32");
+    if (m_denoise->isChecked())
+        af << QStringLiteral("afftdn=nr=12:nf=-30:tn=1");
+    if (burn) {
+        // 去静音时字幕按保留段重映射到合并输出（0 起始）；否则按自定义范围平移
+        const QString srt = remove ? makeTrimmedSubtitleFile(m_src, keeps, m_tmpDir)
+                                   : makeSubtitleFile(custom ? startMs : 0);
+        if (!srt.isEmpty())
+            vf << QStringLiteral("subtitles=%1").arg(escapeFilterPath(srt));
+    }
+
+    QString mergeSrc = m_src;
+
+    if (remove) {
+        // ---- 阶段一：按静音区间逐个 -ss/-t 复制保留段到 .ts，再拼接（不重压缩） ----
+        QStringList listLines;
+        qint64 keepsMs = 0;
+        for (int i = 0; i < keeps.size(); ++i) {
+            const KeepSeg &k = keeps.at(i);
+            const qint64 dur = k.e - k.s;
+            keepsMs += dur;
+            const QString segPath = QStringLiteral("%1/seg_%2.ts").arg(m_tmpDir).arg(i);
+            Plan p;
+            p.args = {QStringLiteral("-y"),
+                       QStringLiteral("-ss"), QString::number(k.s / 1000.0, 'f', 3),
+                       QStringLiteral("-i"), m_src,
+                       QStringLiteral("-t"), QString::number(dur / 1000.0, 'f', 3),
+                       QStringLiteral("-c"), QStringLiteral("copy"),
+                       QStringLiteral("-avoid_negative_ts"), QStringLiteral("make_zero"),
+                       segPath};
+            p.label = QStringLiteral("截取保留段 %1/%2").arg(i + 1).arg(keeps.size());
+            p.weightMs = dur; // 用于进度合计
+            m_plans.append(p);
+            listLines << QStringLiteral("file '%1'").arg(segPath);
+        }
+        m_mergeTmp = m_tmpDir + QStringLiteral("/merged.ts");
+        Plan concat;
+        concat.args = {QStringLiteral("-y"), QStringLiteral("-f"), QStringLiteral("concat"),
+                       QStringLiteral("-safe"), QStringLiteral("0"),
+                       QStringLiteral("-i"), m_tmpDir + QStringLiteral("/list.txt"),
+                       QStringLiteral("-c"), QStringLiteral("copy"), m_mergeTmp};
+        concat.label = QStringLiteral("拼接保留段");
+        concat.weightMs = 0;
+        m_plans.append(concat);
+        {
+            QFile lf(m_tmpDir + QStringLiteral("/list.txt"));
+            if (lf.open(QIODevice::WriteOnly))
+                lf.write(listLines.join('\n').toUtf8());
+        }
+        mergeSrc = m_mergeTmp;
+
+        // 回退方案：关键帧对齐的快速截段若失败（如源编码进不了 MPEG-TS），
+        // 用 filter_complex 在一次重编码里精确截段拼接（切点逐帧准确）
+        QStringList chains;
+        QStringList concatInputs;
+        for (int i = 0; i < keeps.size(); ++i) {
+            const KeepSeg &k = keeps.at(i);
+            chains << QStringLiteral("[0:v]trim=start=%1:end=%2,setpts=PTS-STARTPTS[v%3];"
+                                     "[0:a]atrim=start=%1:end=%2,asetpts=PTS-STARTPTS[a%3]")
+                          .arg(k.s / 1000.0, 0, 'f', 3)
+                          .arg(k.e / 1000.0, 0, 'f', 3)
+                          .arg(i);
+            concatInputs << QStringLiteral("[v%1][a%1]").arg(i);
+        }
+        chains << QStringLiteral("%1concat=n=%2:v=1:a=1[vc][ac]")
+                      .arg(concatInputs.join(QString()))
+                      .arg(keeps.size());
+        QString mapV = QStringLiteral("[vc]");
+        QString mapA = QStringLiteral("[ac]");
+        if (!vf.isEmpty()) {
+            chains << QStringLiteral("[vc]%1[outv]").arg(vf.join(QLatin1Char(',')));
+            mapV = QStringLiteral("[outv]");
+        }
+        if (!af.isEmpty()) {
+            chains << QStringLiteral("[ac]%1[outa]").arg(af.join(QLatin1Char(',')));
+            mapA = QStringLiteral("[outa]");
+        }
+        const QString graphPath = m_tmpDir + QStringLiteral("/graph.txt");
+        QFile gf(graphPath);
+        if (gf.open(QIODevice::WriteOnly))
+            gf.write(chains.join(QStringLiteral(";")).toUtf8());
+        QStringList fb{QStringLiteral("-y"), QStringLiteral("-i"), m_src,
+                       QStringLiteral("-filter_complex_script"), graphPath,
+                       QStringLiteral("-map"), mapV, QStringLiteral("-map"), mapA,
+                       QStringLiteral("-c:v"), QStringLiteral("libx264"),
+                       QStringLiteral("-preset"), QStringLiteral("veryfast"),
+                       QStringLiteral("-crf"), QStringLiteral("20"),
+                       QStringLiteral("-pix_fmt"), QStringLiteral("yuv420p"),
+                       QStringLiteral("-c:a"), QStringLiteral("aac"),
+                       QStringLiteral("-b:a"), QStringLiteral("192k"),
+                       QStringLiteral("-movflags"), QStringLiteral("+faststart"), m_out};
+        m_fallbackPlan.args = fb;
+        m_fallbackPlan.label = QStringLiteral("兼容模式：重编码并精确切除静音");
+        m_fallbackPlan.weightMs = keepsMs;
+        m_hasFallback = true;
+    }
+
+    // ---- 阶段二：最终写出 ----
+    // 视频滤镜非空才重编码视频；只有音频滤镜时视频流直接复制（快且无损）。
+    // 注意 -vf 绝不能带空串：ffmpeg 会报 "No filters specified"（自定义时间段必失败的老 bug）。
+    const bool needsRangeCut = custom && !remove;
+    const bool plainCopy = vf.isEmpty() && af.isEmpty() && !needsRangeCut;
+
+    auto encodeArgs = [this, &vf, &af, startMs, endMs](const QString &src, bool withRange,
+                                                       bool forceReencode) -> QStringList {
+        QStringList a{QStringLiteral("-y")};
+        if (withRange) {
+            a << QStringLiteral("-ss") << QString::number(startMs / 1000.0, 'f', 3)
+              << QStringLiteral("-i") << src
+              << QStringLiteral("-t") << QString::number((endMs - startMs) / 1000.0, 'f', 3);
+        } else {
+            a << QStringLiteral("-i") << src;
+        }
+        if (!vf.isEmpty())
+            a << QStringLiteral("-vf") << vf.join(QLatin1Char(','));
+        if (!af.isEmpty())
+            a << QStringLiteral("-af") << af.join(QLatin1Char(','));
+        const bool encodeVideo = forceReencode || !vf.isEmpty();
+        if (encodeVideo) {
+            a << QStringLiteral("-c:v") << QStringLiteral("libx264")
+              << QStringLiteral("-preset") << QStringLiteral("veryfast")
+              << QStringLiteral("-crf") << QStringLiteral("20")
+              << QStringLiteral("-pix_fmt") << QStringLiteral("yuv420p");
+        } else {
+            a << QStringLiteral("-c:v") << QStringLiteral("copy");
+        }
+        const bool encodeAudio = forceReencode || !af.isEmpty();
+        if (encodeAudio) {
+            a << QStringLiteral("-c:a") << QStringLiteral("aac")
+              << QStringLiteral("-b:a") << QStringLiteral("192k");
+        } else {
+            a << QStringLiteral("-c:a") << QStringLiteral("copy");
+        }
+        a << QStringLiteral("-movflags") << QStringLiteral("+faststart") << m_out;
+        return a;
+    };
+
+    Plan fin;
+    if (plainCopy) {
+        fin.args = {QStringLiteral("-y"), QStringLiteral("-i"), mergeSrc,
+                    QStringLiteral("-c"), QStringLiteral("copy"),
+                    QStringLiteral("-movflags"), QStringLiteral("+faststart"), m_out};
+        fin.label = remove ? QStringLiteral("写出去除静音后的视频") : QStringLiteral("复制输出");
+        // 直接复制可能因源编码与 MP4 不兼容而失败（如 WMV/部分 AVI/特殊音轨）→ 重编码兜底
+        m_fallbackPlan.args = encodeArgs(m_src, false, true);
+        m_fallbackPlan.label = QStringLiteral("兼容模式：重新编码输出");
+        m_fallbackPlan.weightMs = m_srcDurationMs;
+        m_hasFallback = true;
+    } else {
+        fin.args = encodeArgs(mergeSrc, needsRangeCut, false);
+        if (remove)
+            fin.label = QStringLiteral("写出去除静音后的视频");
+        else if (needsRangeCut && vf.isEmpty() && !af.isEmpty())
+            fin.label = QStringLiteral("音频处理输出（画面流复制）");
+        else
+            fin.label = vf.isEmpty() ? QStringLiteral("音频处理输出") : QStringLiteral("编码输出");
+    }
+    // 进度：去静音路径已由各截取段累计，最终写出不再重复计算；否则按输出媒体时长估算
+    fin.weightMs = remove ? 0 : (needsRangeCut ? endMs - startMs : m_srcDurationMs);
+    m_plans.append(fin);
+
+    // 范围裁剪但画面流走复制：-ss 输入寻址只能对齐到最近关键帧，开头会带 ≤GOP 的出入——透明化告知
+    if (needsRangeCut && vf.isEmpty()) {
+        const QString tip = QStringLiteral(
+            "提示：自定义范围在画面流复制模式下，起点将按最近关键帧对齐"
+            "（可能比所选时间提前约 0.5~2 秒）。如需严格精确，请勾选「画质增强」或「烧录字幕」（将重编码画面）。");
+        m_log->appendPlainText(tip);
+        Logger::instance().info(tip);
+    }
+
+    m_totalMs = 0;
+    for (const Plan &p : m_plans)
+        m_totalMs += p.weightMs;
+
+    if (!vf.isEmpty())
+        m_log->appendPlainText(QStringLiteral("视频滤镜：%1").arg(vf.join(QLatin1Char(','))));
+    if (!af.isEmpty())
+        m_log->appendPlainText(QStringLiteral("音频滤镜：%1").arg(af.join(QLatin1Char(','))));
+}
+
+void ExportDialog::startNext()
+{
+    if (m_cancelled || m_finished)
+        return;
+    if (m_step >= m_plans.size()) {
+        finishSuccess();
+        return;
+    }
+    QString ff = AppSettings::ffmpegPath();
+    if (ff.isEmpty())
+        ff = SilenceDetector::findFfmpeg();
+
+    const Plan &p = m_plans.at(m_step);
+    m_status->setText(p.label);
+    m_log->appendPlainText(p.label);
+    m_errBuf.clear();
+
+    // 注意 prepend 是"后插的排前面"：依次 prepend(-progress/pipe:1/-hide_banner) 会得到
+    // "pipe:1 -progress" 的错序，ffmpeg 把 pipe:1 当输入文件而报错——必须按正确顺序拼接
+    QStringList args;
+    args << QStringLiteral("-hide_banner")
+         << QStringLiteral("-progress") << QStringLiteral("pipe:1")
+         << p.args;
+
+    if (m_proc) {
+        m_proc->deleteLater();
+        m_proc = nullptr;
+    }
+    m_proc = new QProcess(this);
+    m_proc->setProcessChannelMode(QProcess::SeparateChannels);
+    connect(m_proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
+            [this](int code, QProcess::ExitStatus) { onFinished(code); });
+    connect(m_proc, &QProcess::readyReadStandardOutput, this, [this]() {
+        const QByteArray data = m_proc->readAllStandardOutput();
+        const QRegularExpression re(QStringLiteral("out_time_us=(-?\\d+)"));
+        QRegularExpressionMatchIterator it = re.globalMatch(QString::fromUtf8(data));
+        qint64 last = -1;
+        while (it.hasNext())
+            last = it.next().captured(1).toLongLong();
+        if (last < 0 || m_step >= m_plans.size())
+            return;
+        const qint64 curMs = last / 1000;
+        if (m_totalMs > 0) {
+            const qint64 passed = m_doneMs + curMs;
+            m_progress->setValue(int(passed * 100.0 / m_totalMs + 0.5));
+        }
+        const qint64 w = m_plans.at(m_step).weightMs;
+        if (w > 0) {
+            m_status->setText(QStringLiteral("%1 … %2%")
+                                  .arg(m_plans.at(m_step).label)
+                                  .arg(qMin<int>(100, int(curMs * 100.0 / w + 0.5))));
+        }
+    });
+    connect(m_proc, &QProcess::readyReadStandardError, this, [this]() {
+        m_errBuf.append(m_proc->readAllStandardError());
+        if (m_errBuf.size() > 64 * 1024)
+            m_errBuf.remove(0, m_errBuf.size() - 64 * 1024);
+    });
+
+    m_proc->start(ff, args);
+    ProcessRegistry::add(m_proc);
+}
+
+void ExportDialog::onFinished(int code)
+{
+    if (m_cancelled || m_finished) {
+        if (m_cancelled) {
+            m_status->setText(QStringLiteral("已取消"));
+            m_log->appendPlainText(QStringLiteral("导出已取消"));
+        }
+        cleanupTmp();
+        m_run->setEnabled(true);
+        m_cancel->setEnabled(false);
+        return;
+    }
+    if (code != 0) {
+        // 主路径（流复制/快速截段）失败：自动转兼容模式重编码一次，很多源编码问题可自愈
+        if (m_hasFallback && !m_fallbackUsed) {
+            m_fallbackUsed = true;
+            const QString err = QString::fromUtf8(m_errBuf).trimmed();
+            m_log->appendPlainText(
+                QStringLiteral("上一步失败（退出码 %1），自动改用兼容模式（重新编码）重试…").arg(code));
+            Logger::instance().warn(QStringLiteral("导出主路径失败，转重编码回退：%1")
+                                        .arg(err.right(200)));
+            m_plans.clear();
+            m_plans.append(m_fallbackPlan);
+            m_step = 0;
+            m_doneMs = 0;
+            m_totalMs = qMax<qint64>(1, m_fallbackPlan.weightMs);
+            m_progress->setValue(0);
+            startNext();
+            return;
+        }
+        m_finished = true;
+        const QString err = QString::fromUtf8(m_errBuf).trimmed();
+        m_status->setText(QStringLiteral("导出失败（退出码 %1）").arg(code));
+        m_log->appendPlainText(err.isEmpty() ? QStringLiteral("ffmpeg 无错误输出")
+                                              : err.right(800));
+        Logger::instance().error(QStringLiteral("导出失败：%1").arg(err.right(300)));
+        cleanupTmp();
+        m_run->setEnabled(true);
+        m_cancel->setEnabled(false);
+        return;
+    }
+    if (m_step < m_plans.size())
+        m_doneMs += m_plans.at(m_step).weightMs;
+    ++m_step;
+    startNext();
+}
+
+void ExportDialog::finishSuccess()
+{
+    m_finished = true;
+    cleanupTmp();
+    m_progress->setValue(100);
+    m_status->setText(QStringLiteral("导出完成"));
+    m_log->appendPlainText(QStringLiteral("已导出：%1").arg(m_out));
+    Logger::instance().info(QStringLiteral("导出完成：%1").arg(m_out));
+    m_run->setEnabled(true);
+    m_cancel->setEnabled(false);
+}

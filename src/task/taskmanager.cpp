@@ -1,0 +1,661 @@
+#include "taskmanager.h"
+
+#include "aiclipdetector.h"
+#include "clipdetector.h"
+#include "clipstore.h"
+#include "cliplabeler.h"
+#include "logger.h"
+#include "silencedetector.h"
+#include "subtitlestore.h"
+#include "summarygenerator.h"
+#include "whisperengine.h"
+
+#include <QElapsedTimer>
+#include <QFileInfo>
+#include <QProcess>
+#include <QRegularExpression>
+#include <QtConcurrent>
+
+TaskManager::TaskManager(QObject *parent)
+    : QObject(parent)
+{
+}
+
+int TaskManager::totalCount() const
+{
+    int n = 0;
+    for (const TaskItem &t : m_tasks)
+        if (!t.live && (t.state == TaskState::queued() || t.state == TaskState::running()))
+            ++n;
+    return n;
+}
+
+int TaskManager::liveTaskId(const QString &path) const
+{
+    for (const TaskItem &t : m_tasks)
+        if (t.live && t.path == path)
+            return t.id;
+    return -1;
+}
+
+int TaskManager::taskIndex(int id) const
+{
+    for (int i = 0; i < m_tasks.size(); ++i)
+        if (m_tasks.at(i).id == id)
+            return i;
+    return -1;
+}
+
+void TaskManager::addTasks(const QStringList &paths, TaskOp op, const QString &arg)
+{
+    int added = 0;
+    int skipped = 0;
+    const QString queued = TaskState::queued();
+    const QString running = TaskState::running();
+    for (const QString &p : paths) {
+        if (p.isEmpty())
+            continue;
+        // 去重：同一(路径+操作)若已在排队/执行中，或已经成功过(含已完成行)，都不再重复加入，
+        // 避免重复占用 CPU；仅“失败/取消”允许重试（清空已完成后可再生成）。
+        // 例外：内容总结（子幕可能被 LLM 校对等继续修正）只防重复排队/执行，已完成可再点重跑。
+        bool pending = false;
+        for (const TaskItem &t : m_tasks) {
+            const bool finishedOk = (op != TaskOp::Summary && t.state == TaskState::ok());
+            if (t.path == p && t.op == op
+                && (t.state == queued || t.state == running || finishedOk)) {
+                pending = true;
+                break;
+            }
+        }
+        if (pending) {
+            ++skipped;
+            continue;
+        }
+        TaskItem item;
+        item.id = m_nextId++;
+        item.path = p;
+        item.op = op;
+        item.state = queued;
+        item.arg = arg;
+        m_tasks.append(item);
+        ++added;
+    }
+    if (added == 0) {
+        if (skipped > 0)
+            Logger::instance().info(
+                QStringLiteral("无新任务：%1 已有同项在排队/执行").arg(taskOpName(op)));
+        return;
+    }
+    emit tasksChanged();
+    Logger::instance().info(
+        QStringLiteral("加入 %1 个批量任务：%2").arg(added).arg(taskOpName(op)));
+    if (!isRunning())
+        start();
+}
+
+int TaskManager::addLiveTask(const QString &path, const QString &info)
+{
+    const int existing = liveTaskId(path);
+    if (existing >= 0) {
+        setStatus(existing, TaskState::running(), info);
+        return existing;
+    }
+    TaskItem item;
+    item.id = m_nextId++;
+    item.path = path;
+    item.op = TaskOp::Subtitle;
+    item.state = TaskState::running();
+    item.info = info;
+    item.live = true;
+    m_tasks.append(item);
+    emit tasksChanged();
+    return item.id;
+}
+
+void TaskManager::updateTask(int id, const QString &state, const QString &info)
+{
+    setStatus(id, state, info);
+}
+
+void TaskManager::start()
+{
+    if (isRunning() || m_tasks.isEmpty())
+        return;
+    m_cancelled = false;
+    processNext();
+}
+
+void TaskManager::cancel()
+{
+    if (!isRunning())
+        return;
+    Logger::instance().info(QStringLiteral("用户请求取消批量任务"));
+    m_cancelled = true;
+    // 静音检测可直接中止子进程，字幕/断点等待其当前结果返回后统一收尾；总结/打标签/识别直接杀 llama
+    if (m_detector)
+        m_detector->cancel();
+    if (m_summaryGen)
+        m_summaryGen->stop();
+    if (m_labeler)
+        m_labeler->stop();
+    if (m_clipDetector)
+        m_clipDetector->stop();
+}
+
+// 退出/关闭时无条件中止所有在跑子进程与留队任务（closeEvent 调用）
+void TaskManager::stopAll()
+{
+    m_cancelled = true;
+    if (m_detector)
+        m_detector->cancel();
+    if (m_summaryGen)
+        m_summaryGen->stop();
+    if (m_labeler)
+        m_labeler->stop();
+    if (m_clipDetector)
+        m_clipDetector->stop();
+    abortRest();
+}
+
+void TaskManager::removeTasks(const QList<int> &ids)
+{
+    bool changed = false;
+    for (int id : ids) {
+        const int idx = taskIndex(id);
+        if (idx < 0)
+            continue;
+        TaskItem &item = m_tasks[idx];
+        const QString p = item.path;
+        const bool wasLive = item.live;
+        if (item.state == TaskState::running()) {
+            // 进行中的批量任务（字幕/断点/静音）不可移除；
+            // 监视型实时字幕、总结、AI打关键词、AI断点识别 可移除（LLM 类需先停对应进程）
+            if (!wasLive && item.op != TaskOp::Summary && item.op != TaskOp::ClipLabel
+                && item.op != TaskOp::AiDetect)
+                continue;
+            if (!wasLive && item.op == TaskOp::Summary && m_summaryGen)
+                m_summaryGen->stop();
+            if (!wasLive && item.op == TaskOp::ClipLabel && m_labeler) {
+                m_labeler->stop();
+                m_clipStartSnapshot.clear();
+            }
+            if (!wasLive && item.op == TaskOp::AiDetect && m_clipDetector)
+                m_clipDetector->stop();
+            if (m_runningId == id)
+                m_runningId = -1; // 被移除的进行中任务：清掉调度游标，让 processNext 继续
+        }
+        m_tasks.removeAt(idx);
+        if (wasLive)
+            emit liveTaskRemoved(p);
+        changed = true;
+    }
+    if (changed) {
+        emit tasksChanged();
+        processNext(); // 可能因移除 live/总结任务而解锁了「等字幕」的总结任务
+    }
+}
+
+void TaskManager::clearFinished()
+{
+    bool changed = false;
+    for (int i = m_tasks.size() - 1; i >= 0; --i) {
+        const QString &s = m_tasks.at(i).state;
+        if (s == TaskState::ok() || s == TaskState::fail() || s == TaskState::cancelled()) {
+            m_tasks.removeAt(i);
+            changed = true;
+        }
+    }
+    if (changed)
+        emit tasksChanged();
+}
+
+bool TaskManager::hasPendingSubtitleFor(const QString &path) const
+{
+    // 该视频仍有排队/执行中的字幕生成（含当前片实时识别的 live 行）→ 总结必须先等它
+    for (const TaskItem &t : m_tasks)
+        if (t.path == path && t.op == TaskOp::Subtitle
+            && (t.state == TaskState::queued() || t.state == TaskState::running()))
+            return true;
+    return false;
+}
+
+void TaskManager::processNext()
+{
+    // 已请求取消：不再执行剩余任务
+    if (m_cancelled) {
+        abortRest();
+        return;
+    }
+    // 被“等字幕完整”卡住的总结任务：说明补一句等待提示（界面可见，不结束队列）
+    for (const TaskItem &t : m_tasks)
+        if (t.state == TaskState::queued() && t.op == TaskOp::Summary
+            && hasPendingSubtitleFor(t.path))
+            setStatus(t.id, TaskState::queued(),
+                      QStringLiteral("等待该视频字幕识别完整…"));
+    int runnableId = -1;
+    bool anyQueued = false;
+    for (const TaskItem &t : m_tasks) {
+        if (t.state != TaskState::queued())
+            continue;
+        anyQueued = true;
+        if (t.live)
+            continue;
+        if (t.op == TaskOp::Summary && hasPendingSubtitleFor(t.path))
+            continue; // 字幕未完整：留在队列等
+        runnableId = t.id;
+        break;
+    }
+    if (runnableId >= 0) {
+        runTask(runnableId);
+        return;
+    }
+    if (anyQueued) {
+        // 还有排队任务但全被阻塞（等字幕）：不结束队列，等字幕完成事件再唤醒
+        m_runningId = -1;
+        emit runningChanged(false);
+        return;
+    }
+    // 队列真正结束
+    emit runningChanged(false);
+    emit queueFinished(m_cancelled);
+    m_runningId = -1;
+    Logger::instance().info(
+        QStringLiteral("批量任务队列结束，共完成 %1 项").arg(m_done));
+}
+
+void TaskManager::runTask(int id)
+{
+    const int idx = taskIndex(id);
+    if (idx < 0)
+        return;
+    TaskItem &item = m_tasks[idx];
+    setRunningItem(id);
+    item.state = TaskState::running();
+    item.info.clear();
+    emit taskChanged(id);
+    emit runningChanged(true);
+    emit logMessage(QStringLiteral("开始 %1：%2")
+                        .arg(taskOpName(item.op))
+                        .arg(QFileInfo(item.path).fileName()));
+
+    switch (item.op) {
+    case TaskOp::Subtitle:
+        beginSubtitle(item);
+        break;
+    case TaskOp::Clip:
+        beginClip(item);
+        break;
+    case TaskOp::Silence:
+        beginSilence(item);
+        break;
+    case TaskOp::Summary:
+        beginSummary(item);
+        break;
+    case TaskOp::ClipLabel:
+        beginClipLabel(item);
+        break;
+    case TaskOp::AiDetect:
+        beginAiDetect(item);
+        break;
+    }
+}
+
+void TaskManager::beginSubtitle(const TaskItem &item)
+{
+    const int id = item.id;
+    const QString path = item.path;
+    // 重活放入后台线程：ffmpeg 探测时长 + 引擎生成，结束后把结果传回 GUI 线程
+    const auto future = QtConcurrent::run([this, id, path]() {
+        const qint64 dur = fetchDurationMs(path);
+        if (dur <= 0) {
+            QMetaObject::invokeMethod(
+                this,
+                [this, id, path]() {
+                    finishTask(id, false,
+                               QStringLiteral("获取视频时长失败（需要本机 ffmpeg）"));
+                },
+                Qt::QueuedConnection);
+            return;
+        }
+        WhisperEngine *engine = createWhisperEngine();
+        // 流水线：识别一条就往 GUI 推一次(节流)，播放画面"边识别边叠加"，
+        // 后台识别进度天然跑在播放进度之前，观感即字幕先于语音到达
+        QVector<Subtitle::Cue> partial;
+        QElapsedTimer pushClock;
+        pushClock.start();
+        qint64 lastPush = 0;
+        const QVector<Subtitle::Cue> cues = engine->run(
+            path, dur, [this, id](int pct, const QString &step) {
+                QMetaObject::invokeMethod(
+                    this,
+                    [this, id, pct, step]() {
+                        setStatus(id, TaskState::running(),
+                                  QStringLiteral("%1 %2%").arg(step).arg(pct));
+                    },
+                    Qt::QueuedConnection);
+            },
+            [this, id, path, &partial, &pushClock, &lastPush](const Subtitle::Cue &cue) {
+                partial << cue;
+                const qint64 now = pushClock.elapsed();
+                if (now - lastPush < 400) // 节流：最多 400ms 推一次，避免刷爆 GUI 事件队列
+                    return;
+                lastPush = now;
+                emitSubtitlePartial(path, partial);
+            });
+        delete engine;
+        const int n = cues.size();
+        QMetaObject::invokeMethod(
+            this,
+            [this, id, path, cues, n]() {
+                if (n > 0)
+                    SubtitleStore::instance().setCues(path, cues);
+                finishTask(id, n > 0,
+                           n > 0 ? QStringLiteral("已生成 %1 条字幕").arg(n)
+                                 : QStringLiteral("引擎未返回结果，任务失败"));
+            },
+            Qt::QueuedConnection);
+    });
+    Q_UNUSED(future);
+}
+
+void TaskManager::emitSubtitlePartial(const QString &path, QVector<Subtitle::Cue> cues)
+{
+    QMetaObject::invokeMethod(
+        this,
+        [this, path, cues]() {
+            SubtitleStore::instance().setCues(path, cues);
+            emit subtitlePartial(path);
+        },
+        Qt::QueuedConnection);
+}
+
+void TaskManager::beginSilence(const TaskItem &item)
+{
+    const int id = item.id;
+    const QString path = item.path;
+    const QString ff = SilenceDetector::findFfmpeg();
+    if (ff.isEmpty()) {
+        finishTask(id, false, QStringLiteral("未找到 ffmpeg"));
+        return;
+    }
+    if (!m_detector) {
+        m_detector = new SilenceDetector(this);
+        connect(m_detector, &SilenceDetector::finished, this,
+                [this](const QString &p, const QVector<SilenceRange> &ranges,
+                       bool cancelled, const QString &error) {
+                    const int rid = m_runningId;
+                    if (cancelled) {
+                        setStatus(rid, TaskState::cancelled(), QStringLiteral("用户取消"));
+                        m_cancelled = true;
+                        finishTask(rid, false, QStringLiteral("已取消"));
+                        return;
+                    }
+                    if (!error.isEmpty()) {
+                        finishTask(rid, false, error);
+                        return;
+                    }
+                    SilenceStore::instance().setRanges(p, ranges);
+                    finishTask(rid, true,
+                               ranges.isEmpty()
+                                   ? QStringLiteral("未检测到明显静音段")
+                                   : QStringLiteral("检测到 %1 段静音").arg(ranges.size()));
+                });
+    }
+    m_detector->start(path, ff);
+}
+
+void TaskManager::beginClip(const TaskItem &item)
+{
+    const int id = item.id;
+    const QString path = item.path;
+    if (!SubtitleStore::instance().hasCues(path)) {
+        finishTask(id, false, QStringLiteral("该视频没有字幕，无法做段落断点检测"));
+        return;
+    }
+    // 段落断点只依赖字幕文本，纯计算，放入后台线程避免卡界面
+    const QVector<Subtitle::Cue> cues = SubtitleStore::instance().cues(path);
+    const auto future = QtConcurrent::run([this, id, path, cues]() {
+        const QVector<Clip> clips = detectKeywordClips(path, cues, {});
+        const int n = clips.size();
+        QMetaObject::invokeMethod(
+            this,
+            [this, id, path, clips, n]() {
+                if (n > 0)
+                    ClipStore::instance().addClips(path, clips);
+                finishTask(id, true,
+                           n > 0 ? QStringLiteral("新增 %1 个断点").arg(n)
+                                 : QStringLiteral("未发现明显段落间隔"));
+            },
+            Qt::QueuedConnection);
+    });
+    Q_UNUSED(future);
+}
+
+void TaskManager::beginSummary(const TaskItem &item)
+{
+    const int id = item.id;
+    const QString path = item.path;
+    if (!m_summaryGen) {
+        // 单个实例串行复用：同一时刻至多一个总结 llama 进程
+        m_summaryGen = new SummaryGenerator(this);
+        connect(m_summaryGen, &SummaryGenerator::stateChanged, this,
+                [this](const QString &info) {
+                    setStatus(m_runningId, TaskState::running(), info);
+                });
+        connect(m_summaryGen, &SummaryGenerator::finished, this,
+                [this](const QString &, const QString &markdown) {
+                    const int rid = m_runningId;
+                    finishTask(rid, true, QStringLiteral("已生成总结"), markdown);
+                });
+        connect(m_summaryGen, &SummaryGenerator::failed, this,
+                [this](const QString &, const QString &reason) {
+                    finishTask(m_runningId, false, reason);
+                });
+    }
+    const QVector<Subtitle::Cue> cues = SubtitleStore::instance().cues(path);
+    if (cues.isEmpty()) {
+        finishTask(id, false, QStringLiteral("该视频还没有字幕，无法生成总结"));
+        return;
+    }
+    setStatus(id, TaskState::running(), QStringLiteral("生成总结…"));
+    m_summaryGen->generateAsync(path, cues);
+}
+
+void TaskManager::beginClipLabel(const TaskItem &item)
+{
+    const int id = item.id;
+    const QString path = item.path;
+    if (!m_labeler) {
+        m_labeler = new ClipLabeler(this);
+        connect(m_labeler, &ClipLabeler::stateChanged, this,
+                [this](const QString &info) {
+                    setStatus(m_runningId, TaskState::running(), info);
+                });
+        connect(m_labeler, &ClipLabeler::finished, this,
+                [this](const QString &p, const QVector<QString> &labels) {
+                    const int rid = m_runningId;
+                    QVector<Clip> cur = ClipStore::instance().clips(p);
+                    int labeled = 0;
+                    for (Clip &c : cur) {
+                        for (int i = 0; i < m_clipStartSnapshot.size(); ++i) {
+                            if (c.start == m_clipStartSnapshot.at(i) && i < labels.size()
+                                && !labels.at(i).isEmpty()) {
+                                c.label = labels.at(i);
+                                ++labeled;
+                                break;
+                            }
+                        }
+                    }
+                    m_clipStartSnapshot.clear();
+                    if (labeled > 0)
+                        ClipStore::instance().setClips(p, cur);
+                    finishTask(rid, true, QStringLiteral("已为 %1 个断点打关键词").arg(labeled));
+                });
+        connect(m_labeler, &ClipLabeler::failed, this,
+                [this](const QString &, const QString &reason) {
+                    m_clipStartSnapshot.clear();
+                    finishTask(m_runningId, false, reason);
+                });
+    }
+    const QVector<Clip> clips = ClipStore::instance().clips(path);
+    if (clips.isEmpty()) {
+        finishTask(id, false, QStringLiteral("该视频还没有断点"));
+        return;
+    }
+    QVector<Subtitle::Cue> cues = SubtitleStore::instance().cues(path);
+    if (cues.isEmpty()) {
+        finishTask(id, false, QStringLiteral("没有字幕，无法 AI 打关键词"));
+        return;
+    }
+    std::sort(cues.begin(), cues.end(),
+              [](const Subtitle::Cue &a, const Subtitle::Cue &b) { return a.start < b.start; });
+
+    QVector<QPair<qint64, qint64>> ranges;
+    QVector<QString> texts;
+    m_clipStartSnapshot.clear();
+    for (const Clip &c : clips) {
+        const qint64 e = c.end > c.start ? c.end : c.start;
+        QString seg;
+        for (const Subtitle::Cue &cue : cues) {
+            if (cue.end <= c.start)
+                continue;
+            if (cue.start > e)
+                break;
+            if (!seg.isEmpty())
+                seg += QLatin1Char(' ');
+            seg += cue.text;
+            if (seg.size() > 150) {
+                seg = seg.left(150) + QStringLiteral("…");
+                break;
+            }
+        }
+        const QString t = seg.trimmed();
+        if (t.isEmpty())
+            continue; // 无字幕覆盖的断点不打
+        ranges << qMakePair(c.start, c.end);
+        texts << t;
+        m_clipStartSnapshot << c.start;
+    }
+    if (texts.isEmpty()) {
+        finishTask(id, false, QStringLiteral("断点均无字幕覆盖，无法打关键词"));
+        return;
+    }
+    setStatus(id, TaskState::running(), QStringLiteral("AI 打关键词…"));
+    m_labeler->labelAsync(path, ranges, texts);
+}
+
+void TaskManager::beginAiDetect(const TaskItem &item)
+{
+    const int id = item.id;
+    const QString path = item.path;
+    if (!m_clipDetector) {
+        m_clipDetector = new AiClipDetector(this);
+        connect(m_clipDetector, &AiClipDetector::stateChanged, this,
+                [this](const QString &info) {
+                    setStatus(m_runningId, TaskState::running(), info);
+                });
+        connect(m_clipDetector, &AiClipDetector::finished, this,
+                [this](const QString &p, const QVector<QPair<qint64, QString>> &boundaries) {
+                    const int rid = m_runningId;
+                    QVector<Clip> clips;
+                    clips.reserve(boundaries.size());
+                    for (const auto &b : boundaries) {
+                        Clip c;
+                        c.start = b.first;
+                        c.end = 0;
+                        c.type = Clip::Ai;
+                        c.label = b.second;
+                        clips << c;
+                    }
+                    if (!clips.isEmpty())
+                        ClipStore::instance().addClips(p, clips);
+                    finishTask(rid, true,
+                               QStringLiteral("AI 识别出 %1 个断点").arg(clips.size()));
+                });
+        connect(m_clipDetector, &AiClipDetector::failed, this,
+                [this](const QString &, const QString &reason) {
+                    finishTask(m_runningId, false, reason);
+                });
+    }
+    if (!SubtitleStore::instance().hasCues(path)) {
+        finishTask(id, false, QStringLiteral("该视频没有字幕，无法 AI 识别断点"));
+        return;
+    }
+    setStatus(id, TaskState::running(), QStringLiteral("AI 断点识别…"));
+    m_clipDetector->detectAsync(path, SubtitleStore::instance().cues(path), item.arg);
+}
+
+void TaskManager::finishTask(int id, bool ok, const QString &message,
+                             const QString &resultText)
+{
+    const int idx = taskIndex(id);
+    if (idx < 0)
+        return;
+    TaskItem &item = m_tasks[idx];
+    item.state = ok ? TaskState::ok() : TaskState::fail();
+    item.info = message;
+    ++m_done;
+    emit taskChanged(id);
+    emit logMessage(QStringLiteral("%1 · %2：%3")
+                        .arg(taskOpName(item.op))
+                        .arg(QFileInfo(item.path).fileName())
+                        .arg(message));
+    emit taskCompleted(id, item.path, item.op, ok, message, resultText);
+    item.resultText.clear();
+    m_runningId = -1;
+    processNext();
+}
+
+void TaskManager::abortRest()
+{
+    for (TaskItem &t : m_tasks) {
+        if (t.state == TaskState::queued()) {
+            t.state = TaskState::cancelled();
+            t.info = QStringLiteral("队列已取消");
+        }
+    }
+    m_runningId = -1;
+    emit tasksChanged();
+    emit runningChanged(false);
+    emit queueFinished(true);
+    Logger::instance().warn(QStringLiteral("批量任务已取消，剩余任务跳过"));
+}
+
+void TaskManager::setStatus(int id, const QString &state, const QString &info)
+{
+    const int idx = taskIndex(id);
+    if (idx < 0)
+        return;
+    TaskItem &t = m_tasks[idx];
+    if (t.state == state && t.info == info)
+        return; // 未变化不刷信号，避免死循环
+    t.state = state;
+    t.info = info;
+    emit taskChanged(id);
+}
+
+void TaskManager::setRunningItem(int id)
+{
+    m_runningId = id;
+    emit runningChanged(true);
+}
+
+qint64 TaskManager::fetchDurationMs(const QString &path)
+{
+    const QString ff = SilenceDetector::findFfmpeg();
+    if (ff.isEmpty())
+        return 0;
+    QProcess proc;
+    proc.start(ff, {QStringLiteral("-hide_banner"), QStringLiteral("-i"), path});
+    if (!proc.waitForFinished(10000))
+        return 0;
+    const QString err = QString::fromLocal8Bit(proc.readAllStandardError());
+    // ffmpeg -i 无输出参数时会打印媒体信息到 stderr 后退出，含 Duration: hh:mm:ss.xx
+    const QRegularExpression re(QStringLiteral("Duration:\\s*(\\d+):(\\d+):(\\d+(?:\\.\\d+)?)"));
+    const QRegularExpressionMatch m = re.match(err);
+    if (!m.hasMatch())
+        return 0;
+    return m.captured(1).toLongLong() * 3600000
+           + m.captured(2).toLongLong() * 60000
+           + static_cast<qint64>(m.captured(3).toDouble() * 1000.0);
+}

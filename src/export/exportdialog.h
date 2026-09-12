@@ -1,0 +1,86 @@
+// ===== 导出视频对话框（M7）：把当前视频按需处理导出为独立文件。
+//        选项：输出路径 / 范围(整段或自定义) / 画质增强 / 降噪 / 跳过静音段(裁剪) / 烧录字幕。
+//        处理通过本机 ffmpeg 完成，支持“跳过静音段”需要先有该视频的静音分析结果。
+#ifndef EXPORTDIALOG_H
+#define EXPORTDIALOG_H
+
+#include <QByteArray>
+#include <QDialog>
+#include <QList>
+#include <QStringList>
+
+class QCheckBox;
+class QLabel;
+class QLineEdit;
+class QPlainTextEdit;
+class QProcess;
+class QProgressBar;
+class QPushButton;
+class QRadioButton;
+class QTimeEdit;
+
+class ExportDialog : public QDialog
+{
+    Q_OBJECT
+public:
+    // durationMs 为 0 表示未知（用于整段导出时的进度估算）
+    ExportDialog(const QString &srcPath, qint64 durationMs, QWidget *parent = nullptr);
+
+private:
+    struct Plan
+    {
+        QStringList args;   // ffmpeg 参数（不含可执行文件本身）
+        QString label;      // 界面提示
+        qint64 weightMs = 0; // 该步输出媒体时长，未知为 0
+    };
+
+    bool ensureFfmpeg(QString *outPath) const;
+    bool ensureTmpDir();
+    void cleanupTmp();
+    void buildPlans();
+    void startNext();
+    void onFinished(int code);
+    void applyOptionsGuard();
+    void updateEstimate(); // 勾选去静音/范围变化时刷新“预计裁剪”统计
+    QString makeSubtitleFile(qint64 startShiftMs) const; // startShiftMs>0 时把字幕时间轴平移到截取片段内
+    void finishSuccess();
+
+    QString m_src;
+    QString m_out;
+    qint64 m_srcDurationMs = 0;
+    bool m_hasCues = false;
+    bool m_hasRanges = false;
+
+    QLineEdit *m_outEdit = nullptr;
+    QRadioButton *m_allRadio = nullptr;
+    QRadioButton *m_rangeRadio = nullptr;
+    QTimeEdit *m_startEdit = nullptr;
+    QTimeEdit *m_endEdit = nullptr;
+    QCheckBox *m_enhance = nullptr;
+    QCheckBox *m_denoise = nullptr;
+    QCheckBox *m_skipSilence = nullptr;
+    QCheckBox *m_burnSub = nullptr;
+    QLabel *m_hint = nullptr;
+    QLabel *m_estimate = nullptr; // 预计裁剪统计（勾选去静音且范围变化时刷新）
+    QPlainTextEdit *m_log = nullptr;
+    QProgressBar *m_progress = nullptr;
+    QLabel *m_status = nullptr;
+    QPushButton *m_run = nullptr;
+    QPushButton *m_cancel = nullptr;
+
+    QList<Plan> m_plans;
+    int m_step = 0;
+    Plan m_fallbackPlan;        // 主路径失败后的兼容模式（强制重编码，含精确截段）
+    bool m_hasFallback = false;
+    bool m_fallbackUsed = false;
+    qint64 m_doneMs = 0;
+    qint64 m_totalMs = 0;
+    QString m_tmpDir;
+    QString m_mergeTmp;
+    QProcess *m_proc = nullptr;
+    QByteArray m_errBuf;
+    bool m_cancelled = false;
+    bool m_finished = false;
+};
+
+#endif // EXPORTDIALOG_H
