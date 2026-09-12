@@ -591,10 +591,10 @@ protected:
             stepSkip(1);
             return;
         case Qt::Key_Up:
-            m_onVolume(qMin(100, m_vol->value() + 10));
+            m_onVolume(qMin(100, m_vol->value() + 1)); // 步长 1：0~100 逐级微调
             return;
         case Qt::Key_Down:
-            m_onVolume(qMax(0, m_vol->value() - 10));
+            m_onVolume(qMax(0, m_vol->value() - 1));
             return;
         default:
             break;
@@ -1165,6 +1165,10 @@ void VideoPlayerWidget::setVolume(int percent)
         QSignalBlocker blocker(m_volumeSlider);
         m_volumeSlider->setValue(qBound(0, percent, 100));
     }
+    // 主入口的音量变化（含全屏 ↑/↓ 回调）需回写全屏音量条，
+    // 否则全屏按键每次都从旧的滑条值起步，音量会在第一次按键后卡住
+    if (m_fullscreenStage)
+        static_cast<FullscreenStage *>(m_fullscreenStage)->setVolume(qBound(0, percent, 100));
 }
 
 void VideoPlayerWidget::seekToMs(qint64 ms)
@@ -1196,11 +1200,19 @@ void VideoPlayerWidget::applySkipStepUi()
 // 普通窗口 ←/→ 快退快进（全屏由 FullscreenStage 自己的键盘处理）
 void VideoPlayerWidget::keyPressEvent(QKeyEvent *event)
 {
-    if (!m_fullscreenStage && event->modifiers() == Qt::NoModifier
-        && (event->key() == Qt::Key_Left || event->key() == Qt::Key_Right)) {
-        seekByStep(event->key() == Qt::Key_Right ? 1 : -1);
-        event->accept();
-        return;
+    if (!m_fullscreenStage && event->modifiers() == Qt::NoModifier) {
+        if (event->key() == Qt::Key_Left || event->key() == Qt::Key_Right) {
+            seekByStep(event->key() == Qt::Key_Right ? 1 : -1);
+            event->accept();
+            return;
+        }
+        // 普通窗口 ↑/↓ 调音量（步长 1，范围 0~100），与全屏行为一致
+        if (event->key() == Qt::Key_Up || event->key() == Qt::Key_Down) {
+            const int cur = m_volumeSlider ? m_volumeSlider->value() : 70;
+            setVolume(event->key() == Qt::Key_Up ? cur + 1 : cur - 1);
+            event->accept();
+            return;
+        }
     }
     QWidget::keyPressEvent(event);
 }
