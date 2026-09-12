@@ -8,6 +8,7 @@
 #include <QString>
 #include <QWidget>
 
+class QCheckBox;
 class QLabel;
 class QPushButton;
 class QTextBrowser;
@@ -28,7 +29,7 @@ public:
     void presentError(const QString &reason);
 
 signals:
-    void generateRequested(const QString &path); // 点「生成总结」→ 主窗口入任务队列
+    void generateRequested(const QString &path, bool withFrames); // 点「生成总结」→ 主窗口入任务队列（withFrames=附断点画面）
     void seekRequested(qint64 ms);
 
 private:
@@ -42,6 +43,7 @@ private:
     QTextBrowser *m_view = nullptr;
     QLabel *m_status = nullptr;
     QPushButton *m_genBtn = nullptr;
+    QCheckBox *m_framesChk = nullptr;   // 结合断点画面（用户自设断点处截图）
     QPushButton *m_copyBtn = nullptr;
     QPushButton *m_exportBtn = nullptr;
     QString m_path;

@@ -177,6 +177,12 @@ QString llmApiModel()
     return s.value(QStringLiteral("llm/apiModel")).toString().trimmed();
 }
 
+QString llmApiVisionModel()
+{
+    QSettings s;
+    return s.value(QStringLiteral("llm/apiVisionModel")).toString().trimmed();
+}
+
 QString denoiseMode()
 {
     QSettings s;
@@ -659,12 +665,17 @@ QWidget *SettingsDialog::makeApiPage()
     m_apiKey = new QLineEdit(AppSettings::llmApiKey(), w);
     m_apiKey->setEchoMode(QLineEdit::Password);
     m_apiKey->setPlaceholderText(
-        QStringLiteral("粘贴 API Key（智谱注册即得免费 Key）；留空自动改用本地模型"));
+        QStringLiteral("粘贴 API Key（智谱注册即得免费 Key）；未配置时生成总结会提示"));
     form->addRow(QStringLiteral("API Key"), m_apiKey);
 
     m_apiModel = new QLineEdit(AppSettings::llmApiModel(), w);
     m_apiModel->setPlaceholderText(QStringLiteral("默认 glm-4-flash（免费）；可换任意在线模型名"));
     form->addRow(QStringLiteral("模型名"), m_apiModel);
+
+    m_apiVisionModel = new QLineEdit(AppSettings::llmApiVisionModel(), w);
+    m_apiVisionModel->setPlaceholderText(
+        QStringLiteral("默认 glm-4v-flash（免费图像理解）；结合断点画面总结时使用"));
+    form->addRow(QStringLiteral("视觉模型名"), m_apiVisionModel);
 
     auto *tip = new QLabel(
         QStringLiteral("内容总结默认走云端免费 API（智谱 GLM-4-Flash，open.bigmodel.cn 注册即得"
@@ -730,6 +741,8 @@ void SettingsDialog::save()
     s.setValue(QStringLiteral("llm/apiKey"), m_apiKey ? m_apiKey->text().trimmed() : QString());
     s.setValue(QStringLiteral("llm/apiModel"),
                m_apiModel ? m_apiModel->text().trimmed() : QString());
+    s.setValue(QStringLiteral("llm/apiVisionModel"),
+               m_apiVisionModel ? m_apiVisionModel->text().trimmed() : QString());
     s.setValue(QStringLiteral("denoise/mode"),
                m_denoiseMode && m_denoiseMode->currentIndex() == 1 ? QStringLiteral("ai")
                                                                    : QStringLiteral("standard"));

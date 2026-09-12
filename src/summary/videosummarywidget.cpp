@@ -1,9 +1,11 @@
 #include "videosummarywidget.h"
 
+#include "clipstore.h"
 #include "logger.h"
 #include "subtitlestore.h"
 
 #include <QApplication>
+#include <QCheckBox>
 #include <QClipboard>
 #include <QFile>
 #include <QFileDialog>
@@ -63,6 +65,11 @@ void VideoSummaryWidget::buildUi()
     btnRow->addStretch();
     lay->addLayout(btnRow);
 
+    // 结合断点画面：勾选后总结会抓取用户自设断点处的画面帧，交给视觉模型一起总结
+    m_framesChk = new QCheckBox(QStringLiteral("结合断点画面（需先在断点管理中手动添加断点）"), this);
+    m_framesChk->setChecked(true);
+    lay->addWidget(m_framesChk);
+
     m_status = new QLabel(this);
     m_status->setWordWrap(true);
     m_status->setStyleSheet(QStringLiteral("color:#aaa;"));
@@ -77,7 +84,21 @@ void VideoSummaryWidget::buildUi()
     // 点按钮 → 交给主窗口排进任务队列（等该视频字幕识别完整后再执行）
     connect(m_genBtn, &QPushButton::clicked, this, [this]() {
         if (!m_path.isEmpty())
-            emit generateRequested(m_path);
+            emit generateRequested(m_path, m_framesChk->isChecked());
+    });
+    // 断点变化时刷新画面开关可用性（无用户自设断点则该项不可用）
+    connect(&ClipStore::instance(), &ClipStore::clipsChanged, this, [this](const QString &p) {
+        if (p != m_path)
+            return;
+        int manual = 0;
+        const auto clips = ClipStore::instance().clips(m_path);
+        for (const Clip &c : clips)
+            if (c.type == Clip::Manual)
+                ++manual;
+        m_framesChk->setEnabled(manual > 0);
+        m_framesChk->setToolTip(manual > 0
+                                    ? QStringLiteral("将抓取 %1 个断点处的画面一起总结").arg(manual)
+                                    : QStringLiteral("当前视频没有用户自设断点"));
     });
     connect(m_copyBtn, &QPushButton::clicked, this, [this]() {
         if (!m_plainCache.isEmpty())
@@ -129,6 +150,18 @@ void VideoSummaryWidget::setVideo(const QString &path, qint64 durationMs)
     m_exportBtn->setEnabled(false);
     m_genBtn->setEnabled(true);
     updateCoverage();
+    // 刷新“结合断点画面”可用性（切换视频时无 clipsChanged 触发）
+    {
+        int manual = 0;
+        const auto clips = ClipStore::instance().clips(m_path);
+        for (const Clip &c : clips)
+            if (c.type == Clip::Manual)
+                ++manual;
+        m_framesChk->setEnabled(manual > 0);
+        m_framesChk->setToolTip(manual > 0
+                                    ? QStringLiteral("将抓取 %1 个断点处的画面一起总结").arg(manual)
+                                    : QStringLiteral("当前视频没有用户自设断点，请先在播放时点“＋在当前时刻添加断点”"));
+    }
 }
 
 void VideoSummaryWidget::setGenerating(bool busy, const QString &info)

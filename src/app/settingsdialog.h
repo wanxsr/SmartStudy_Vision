@@ -45,6 +45,7 @@ QString llmProvider();             // LLM 提供方: "local"(默认, llama-cli) 
 QString llmApiBase();              // OpenAI 兼容 API 地址(base_url, 如 https://api.xxx/v1)
 QString llmApiKey();               // API Key
 QString llmApiModel();             // 在线模型名
+QString llmApiVisionModel();       // 视觉模型名(默认 glm-4v-flash，免费图像理解)
 QString denoiseMode();             // 音频降噪算法: "standard"(默认, afftdn) / "ai"(arnndn)
 QString denoiseStrength();         // 降噪强度: "light"/"medium"(默认)/"strong"
 QString denoiseModelPath();        // rnnoise 模型路径(空=自动在 tools/rnnoise 找)
@@ -94,6 +95,7 @@ private:
     QLineEdit *m_apiBase = nullptr;       // 在线 API base_url
     QLineEdit *m_apiKey = nullptr;        // 在线 API Key
     QLineEdit *m_apiModel = nullptr;      // 在线模型名
+    QLineEdit *m_apiVisionModel = nullptr; // 视觉模型名（断点画面总结用）
     QComboBox *m_weightCombo = nullptr;    // 字重
     QCheckBox *m_outlineChk = nullptr;     // 描边
     QSpinBox *m_bgOpacitySpin = nullptr;   // 底条不透明度

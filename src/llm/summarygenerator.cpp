@@ -4,6 +4,7 @@
 #include "logger.h"
 #include "settingsdialog.h"
 
+#include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -13,6 +14,7 @@
 #include <QNetworkRequest>
 #include <QProcess>
 #include <QUrl>
+#include <algorithm>
 #include <QtConcurrent>
 
 namespace {
@@ -86,6 +88,53 @@ QString buildFinalPrompt(const QStringList &bulletItems)
         "1) 一句话概述主题\n"
         "2) 按时间顺序分节列出要点(每节带大致时间)\n"
         "3) 给学习者的总结建议(2-3 条)\n\n%1").arg(body);
+}
+
+// 图文总结提示词：断点画面清单 + 字幕文本（全文 ≤6000 字直接用；
+// 超长则只取每张画面 ±90 秒的附近字幕，避免超出视觉模型上下文）
+QString buildVisionPrompt(const QVector<Subtitle::Cue> &cues,
+                          const QVector<QPair<qint64, QString>> &frames)
+{
+    qint64 total = 0;
+    for (const Subtitle::Cue &c : cues)
+        total += c.text.size();
+
+    QString transcript;
+    if (total <= 6000) {
+        transcript = chunkTranscript(cues);
+    } else {
+        QVector<Subtitle::Cue> picked;
+        for (const auto &f : frames)
+            for (const Subtitle::Cue &c : cues)
+                if (c.start >= f.first - 90000 && c.start <= f.first + 90000)
+                    picked << c;
+        std::sort(picked.begin(), picked.end(),
+                  [](const Subtitle::Cue &a, const Subtitle::Cue &b) { return a.start < b.start; });
+        picked.erase(std::unique(picked.begin(), picked.end(),
+                                 [](const Subtitle::Cue &a, const Subtitle::Cue &b) {
+                                     return a.start == b.start;
+                                 }),
+                     picked.end());
+        transcript = chunkTranscript(picked);
+        if (transcript.size() > 6000)
+            transcript = transcript.left(6000);
+    }
+
+    QString frameLines;
+    for (int i = 0; i < frames.size(); ++i)
+        frameLines += QStringLiteral("画面%1 [%2]\n")
+                          .arg(i + 1)
+                          .arg(hms(frames.at(i).first / 1000));
+
+    return QStringLiteral(
+        "你是课堂视频学习笔记助手。下面提供：①本视频的字幕文本；②按用户标记的重点断点"
+        "截取的画面（按出现顺序编号，每张代表一个重点片段开始附近的画面）。\n"
+        "请综合画面与字幕，输出结构化中文学习笔记，直接输出：\n"
+        "1) 一句话概述本视频主题\n"
+        "2) 按时间顺序列出要点；若某要点与画面 N 的内容相关，请在句末标注 [画面N]\n"
+        "3) 对每张画面写一句「这个时刻为什么重要」\n"
+        "4) 给学习者的总结建议(2-3 条)\n\n"
+        "断点画面清单：\n%1\n\n字幕文本（[时:分:秒] 内容）：\n%2").arg(frameLines, transcript);
 }
 
 // 用户填的可能是 base（…/v1 / …/v4）或完整端点，统一补全为 chat/completions
@@ -177,7 +226,8 @@ void SummaryGenerator::stop()
 }
 
 void SummaryGenerator::generateAsync(const QString &videoPath,
-                                     const QVector<Subtitle::Cue> &cues)
+                                     const QVector<Subtitle::Cue> &cues,
+                                     const QVector<QPair<qint64, QString>> &frames)
 {
     if (cues.isEmpty() || videoPath.isEmpty())
         return;
@@ -212,6 +262,25 @@ void SummaryGenerator::generateAsync(const QString &videoPath,
     const int gen = ++m_generation;
     m_proc.reset();
     m_reply = nullptr;
+
+    // 图文总结模式（在线视觉模型）：断点画面 + 字幕一次请求。
+    // 仅本地模式无视觉能力 → 退回纯文本并说明。
+    if (!frames.isEmpty() && m_useOnline) {
+        m_pendingFrames = frames;
+        emit stateChanged(QStringLiteral("结合断点画面生成总结…"));
+        runPrompt(gen, videoPath, buildVisionPrompt(cues, frames), 2048,
+                  [this, gen, videoPath](const QString &out) {
+                      finish(gen, videoPath, {out});
+                  },
+                  [this, gen, videoPath](const QString &reason) {
+                      finishFail(gen, videoPath, reason);
+                  });
+        return;
+    }
+    m_pendingFrames.clear();
+    if (!frames.isEmpty())
+        Logger::instance().info(QStringLiteral(
+            "内容总结：当前为仅本地模式，断点画面已忽略（纯文本总结）"));
 
     qint64 total = 0;
     for (const Subtitle::Cue &c : cues)
@@ -363,13 +432,41 @@ void SummaryGenerator::runOnlinePrompt(int gen, const QString &prompt, int maxNe
     const QString key = AppSettings::llmApiKey();
 
     QJsonObject body;
-    body.insert(QStringLiteral("model"), onlineModel());
+    // 有断点画面 → 切视觉模型（设置可配，默认 glm-4v-flash，免费）；纯文本 → 常规模型
+    const bool vision = !m_pendingFrames.isEmpty();
+    body.insert(QStringLiteral("model"),
+                vision ? (AppSettings::llmApiVisionModel().isEmpty()
+                              ? QStringLiteral("glm-4v-flash")
+                              : AppSettings::llmApiVisionModel())
+                       : onlineModel());
     body.insert(QStringLiteral("temperature"), 0.3);
     body.insert(QStringLiteral("max_tokens"), maxNewTokens);
     body.insert(QStringLiteral("stream"), false);
-    body.insert(QStringLiteral("messages"),
-                QJsonArray{QJsonObject{{QStringLiteral("role"), QStringLiteral("user")},
-                                       {QStringLiteral("content"), prompt}}});
+    if (vision) {
+        // 多模态消息：文本 + 逐帧 base64 图片（OpenAI 兼容 content 数组格式）
+        QJsonArray content;
+        content.append(QJsonObject{{QStringLiteral("type"), QStringLiteral("text")},
+                                   {QStringLiteral("text"), prompt}});
+        for (const auto &f : m_pendingFrames) {
+            QFile img(f.second);
+            if (!img.open(QIODevice::ReadOnly))
+                continue;
+            content.append(
+                QJsonObject{{QStringLiteral("type"), QStringLiteral("image_url")},
+                            {QStringLiteral("image_url"),
+                             QJsonObject{{QStringLiteral("url"),
+                                          QStringLiteral("data:image/jpeg;base64,%1")
+                                              .arg(QString::fromUtf8(
+                                                  img.readAll().toBase64()))}}}});
+        }
+        body.insert(QStringLiteral("messages"),
+                    QJsonArray{QJsonObject{{QStringLiteral("role"), QStringLiteral("user")},
+                                           {QStringLiteral("content"), content}}});
+    } else {
+        body.insert(QStringLiteral("messages"),
+                    QJsonArray{QJsonObject{{QStringLiteral("role"), QStringLiteral("user")},
+                                           {QStringLiteral("content"), prompt}}});
+    }
 
     QNetworkRequest req{QUrl(chatEndpoint())};
     req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));

@@ -9,6 +9,7 @@
 #include "subtitletypes.h"
 
 #include <QObject>
+#include <QPair>
 #include <QStringList>
 #include <QVector>
 #include <atomic>
@@ -28,8 +29,10 @@ public:
 
     // 在线（已配 Key）或本地（llama-cli + GGUF 齐备）任一就绪即可用
     bool available() const;
-    // 生成该视频字幕的结构化总结（异步，结果经 finished 信号返回）
-    void generateAsync(const QString &videoPath, const QVector<Subtitle::Cue> &cues);
+    // 生成该视频字幕的结构化总结（异步，结果经 finished 信号返回）。
+    // frames 非空 → 图文总结模式：断点画面帧 + 字幕一起交给在线视觉模型（如 glm-4v-flash）。
+    void generateAsync(const QString &videoPath, const QVector<Subtitle::Cue> &cues,
+                       const QVector<QPair<qint64, QString>> &frames = {});
     // 终止在跑的请求/进程并作废在途结果
     void stop();
 
@@ -72,6 +75,7 @@ private:
 
     QStringList m_chunkQueue; // map 待跑提示词
     QStringList m_mapOut;     // map 阶段结果（要点列表）
+    QVector<QPair<qint64, QString>> m_pendingFrames; // 本次生成的断点画面（视觉模式，{时间ms, jpg路径}）
 };
 
 #endif // SUMMARYGENERATOR_H

@@ -19,9 +19,63 @@
 #ifdef Q_OS_WIN
 #include <windows.h>
 #endif
+#include <QCryptographicHash>
+#include <QDir>
 #include <QFileInfo>
 #include <QProcess>
 #include <QRegularExpression>
+
+namespace {
+
+// 用户自设断点抓帧：每断点取 start+0.5s 一帧（缩放至 720 宽，JPEG）；
+// 断点多于 8 个时按时间均匀取样。返回 {断点时间ms, 帧图路径}，失败的帧跳过。
+QVector<QPair<qint64, QString>> captureBreakpointFrames(const QString &ff,
+                                                        const QString &video,
+                                                        const QVector<Clip> &clips)
+{
+    QVector<QPair<qint64, QString>> frames;
+    if (clips.isEmpty() || ff.isEmpty())
+        return frames;
+
+    QVector<Clip> sorted = clips;
+    std::sort(sorted.begin(), sorted.end(),
+              [](const Clip &a, const Clip &b) { return a.start < b.start; });
+    QVector<int> pickIdx;
+    const int total = sorted.size();
+    if (total <= 8) {
+        for (int i = 0; i < total; ++i)
+            pickIdx << i;
+    } else {
+        for (int k = 0; k < 8; ++k) // 均匀取样，覆盖首尾
+            pickIdx << qRound(k * double(total - 1) / 7.0);
+    }
+
+    const QString dirName = QString::fromUtf8(
+        QCryptographicHash::hash(video.toUtf8(), QCryptographicHash::Md5).toHex().left(12));
+    const QString dir = QDir::temp().filePath(QStringLiteral("ssv_sum_frames_%1").arg(dirName));
+    QDir().mkpath(dir);
+
+    int n = 0;
+    for (int idx : pickIdx) {
+        const qint64 atMs = qMax<qint64>(0, sorted.at(idx).start + 500);
+        const QString jpg = QDir(dir).filePath(QStringLiteral("frame_%1.jpg").arg(n));
+        QProcess p;
+        p.start(ff, {QStringLiteral("-y"), QStringLiteral("-hide_banner"),
+                     QStringLiteral("-loglevel"), QStringLiteral("error"),
+                     QStringLiteral("-ss"), QString::number(atMs / 1000.0, 'f', 3),
+                     QStringLiteral("-i"), video,
+                     QStringLiteral("-frames:v"), QStringLiteral("1"),
+                     QStringLiteral("-vf"), QStringLiteral("scale=720:-2"),
+                     QStringLiteral("-q:v"), QStringLiteral("4"),
+                     jpg});
+        if (p.waitForFinished(20000) && p.exitCode() == 0 && QFileInfo::exists(jpg))
+            frames.append({sorted.at(idx).start, jpg});
+        ++n;
+    }
+    return frames;
+}
+
+} // namespace
 #include <QtConcurrent>
 
 TaskManager::TaskManager(QObject *parent)
@@ -526,6 +580,35 @@ void TaskManager::beginSummary(const TaskItem &item)
     const QVector<Subtitle::Cue> cues = SubtitleStore::instance().cues(path);
     if (cues.isEmpty()) {
         finishTask(id, false, QStringLiteral("该视频还没有字幕，无法生成总结"));
+        return;
+    }
+    // 结合断点画面：抓取用户自设断点处的帧，交给视觉模型一起总结（在线视觉模型，如 glm-4v-flash）
+    if (item.arg == QStringLiteral("frames")) {
+        const QString ff = SilenceDetector::findFfmpeg();
+        const QVector<Clip> clips = ClipStore::instance().clips(path);
+        QVector<Clip> manual;
+        for (const Clip &c : clips)
+            if (c.type == Clip::Manual)
+                manual.append(c);
+        if (manual.isEmpty() || ff.isEmpty()) {
+            // 无断点/无 ffmpeg：退回纯文本总结
+            setStatus(id, TaskState::running(), QStringLiteral("生成总结…"));
+            m_summaryGen->generateAsync(path, cues);
+            return;
+        }
+        setStatus(id, TaskState::running(), QStringLiteral("截取断点画面…"));
+        const auto future = QtConcurrent::run([this, id, path, ff, manual, cues]() {
+            const auto frames = captureBreakpointFrames(ff, path, manual);
+            QMetaObject::invokeMethod(
+                this,
+                [this, id, path, cues, frames]() {
+                    if (m_runningId != id)
+                        return; // 已被取消：抓帧结果丢弃
+                    m_summaryGen->generateAsync(path, cues, frames);
+                },
+                Qt::QueuedConnection);
+        });
+        Q_UNUSED(future);
         return;
     }
     setStatus(id, TaskState::running(), QStringLiteral("生成总结…"));
