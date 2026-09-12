@@ -52,7 +52,7 @@ TaskQueuePanel::TaskQueuePanel(TaskManager *manager, QWidget *parent)
     lay->setContentsMargins(6, 6, 6, 6);
     lay->setSpacing(6);
 
-    // 操作类型 + 加队入口
+    // 操作类型 + 提示 + 加队入口（提示文字在中间自动伸缩，按钮与下拉框同宽风格）
     auto *row1 = new QHBoxLayout;
     m_opCombo = new QComboBox(this);
     m_opCombo->addItems({QStringLiteral("生成字幕"), QStringLiteral("检测断点(段落)"),
@@ -62,9 +62,14 @@ TaskQueuePanel::TaskQueuePanel(TaskManager *manager, QWidget *parent)
     m_opCombo->setMaximumWidth(150);
     auto *btnAddSel = new QPushButton(QStringLiteral("+所选课程"), this);
     btnAddSel->setToolTip(QStringLiteral("把课程列表中已选中的视频加入队列（正在播放的视频除外）"));
+    btnAddSel->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed); // 与下拉框一致：按内容宽
     auto *btnAddCur = new QPushButton(QStringLiteral("+当前视频"), this);
     btnAddCur->setToolTip(QStringLiteral("对当前播放的视频直接执行：生成字幕=实时识别，不进任务队列"));
+    btnAddCur->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+    m_hint = new QLabel(this);
+    m_hint->setStyleSheet(QStringLiteral("color:#9E9E9E;"));
     row1->addWidget(m_opCombo);
+    row1->addWidget(m_hint, 1); // 提示占据中间剩余空间
     row1->addWidget(btnAddSel);
     row1->addWidget(btnAddCur);
     lay->addLayout(row1);
@@ -136,10 +141,6 @@ TaskQueuePanel::TaskQueuePanel(TaskManager *manager, QWidget *parent)
                     m_mgr->cancel();
                 }
             });
-
-    m_hint = new QLabel(this);
-    m_hint->setStyleSheet(QStringLiteral("color:#9E9E9E;"));
-    lay->addWidget(m_hint);
 
     // 加队入口
     connect(btnAddSel, &QPushButton::clicked, this, [this]() {
