@@ -50,11 +50,14 @@ bool sameFile(const QString &a, const QString &b)
     return aa.compare(ab, Qt::CaseInsensitive) == 0;
 }
 
-// ffmpeg filter 参数里的文件名需要转义：反斜杠换正斜杠，并把盘符冒号前加反斜杠
+// ffmpeg filter 参数里的文件名需要转义：反斜杠换正斜杠，盘符冒号做**双层**转义——
+// filtergraph 解析层先消费一层 '\:'，剩下的裸冒号会被 subtitles 滤镜自己的选项解析层
+// 再切一次（实测 filename 变成 "C"、路径尾部被当成 original_size 报错），
+// 因此必须写 '\\:'（实测单层必失败、双层通过）。
 QString escapeFilterPath(QString path)
 {
     path.replace(QLatin1Char('\\'), QLatin1Char('/'));
-    return path.replace(QLatin1Char(':'), QStringLiteral("\\:"));
+    return path.replace(QLatin1Char(':'), QStringLiteral("\\\\:"));
 }
 
 // 按静音区间反推要保留的画面段；每段向内缩 marginMs，过短段落并入静音
