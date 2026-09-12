@@ -66,7 +66,8 @@ QString SilenceDetector::findFfmpeg()
     return QString();
 }
 
-void SilenceDetector::start(const QString &videoPath, const QString &ffmpegPath)
+void SilenceDetector::start(const QString &videoPath, const QString &ffmpegPath,
+                            qint64 durationMs)
 {
     if (m_busy)
         return;
@@ -84,6 +85,8 @@ void SilenceDetector::start(const QString &videoPath, const QString &ffmpegPath)
     m_busy = true;
     m_cancel = false;
     m_path = videoPath;
+    m_durationMs = durationMs;
+    m_outBuf.clear();
 
     if (m_proc) {
         m_proc->deleteLater();
@@ -94,14 +97,29 @@ void SilenceDetector::start(const QString &videoPath, const QString &ffmpegPath)
     connect(m_proc, &QProcess::finished, this, [this](int code, QProcess::ExitStatus) {
         onFinished(code);
     });
+    connect(m_proc, &QProcess::readyRead, this, [this]() {
+        m_outBuf += m_proc->readAll();
+        if (m_durationMs <= 0)
+            return;
+        // -progress pipe:1 的 key=value 行；取最后一个 out_time_us 换算百分比
+        static const QRegularExpression re(QStringLiteral("out_time_us=(-?\\d+)"));
+        qint64 last = -1;
+        auto it = re.globalMatch(QString::fromUtf8(m_outBuf));
+        while (it.hasNext())
+            last = it.next().captured(1).toLongLong();
+        if (last >= 0)
+            emit progress(qBound(0, int(last / 1000.0 * 100.0 / m_durationMs + 0.5), 99));
+    });
 
-    // 用 null muxer 只解码音频做检测，不落盘；噪声门限/最短时长来自「设置」
+    // 用 null muxer 只解码音频做检测，不落盘；噪声门限/最短时长来自「设置」。
+    // -progress pipe:1 供任务行显示百分比（key=value 行与 silencedetect 行互不干扰）
     const double noiseDb = AppSettings::silenceNoiseDb();
     const double minSec = AppSettings::silenceMinSeconds();
     const QString detect = QStringLiteral("silencedetect=noise=%1dB:d=%2")
                                .arg(noiseDb, 0, 'f', 0)
                                .arg(minSec, 0, 'f', 2);
     const QStringList args = {QStringLiteral("-hide_banner"),
+                              QStringLiteral("-progress"), QStringLiteral("pipe:1"),
                               QStringLiteral("-i"), videoPath,
                               QStringLiteral("-af"), detect,
                               QStringLiteral("-f"), QStringLiteral("null"),
@@ -125,10 +143,12 @@ void SilenceDetector::onFinished(int exitCode)
     QVector<SilenceRange> ranges;
 
     if (m_proc) {
-        const QString output = QString::fromUtf8(m_proc->readAll());
+        const QString output = QString::fromUtf8(m_outBuf); // readyRead 已累积
+        m_outBuf.clear();
         m_proc->deleteLater();
         m_proc = nullptr;
         m_busy = false;
+        m_durationMs = -1;
 
         if (!cancelled && exitCode == 0) {
             QVector<qint64> starts;

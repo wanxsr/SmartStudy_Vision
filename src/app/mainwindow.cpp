@@ -1579,6 +1579,10 @@ void MainWindow::applySubtitleSettings()
     m_playerWidget->setSubtitleFontFamily(AppSettings::subtitleFontFamily());
     m_playerWidget->setSubtitleTextColor(AppSettings::subtitleTextColor());
     m_playerWidget->setSubtitleFontSize(AppSettings::subtitleFontSize());
+    m_playerWidget->setSubtitleOutline(AppSettings::subtitleOutline());
+    m_playerWidget->setSubtitleBgOpacity(AppSettings::subtitleBgOpacity());
+    m_playerWidget->setSubtitleBottomMargin(AppSettings::subtitleBottomMargin());
+    m_playerWidget->setSubtitleWeight(AppSettings::subtitleWeight());
     m_playerWidget->setSubtitleHighlightColor(AppSettings::subtitleKeywordColor());
     m_playerWidget->setClipMarkerColor(AppSettings::clipMarkerColor());
     // 播放类设置也在这里统一应用（启动与设置保存各调用一次）

@@ -162,12 +162,18 @@ public:
         m_markerColor = color;
         update();
     }
+    // 静音区间色块：让“哪里会被自动跳过/导出切掉”在进度条上一目了然
+    void setSilenceRanges(const QVector<QPair<qint64, qint64>> &ranges)
+    {
+        m_silence = ranges;
+        update();
+    }
 
 protected:
     void paintEvent(QPaintEvent *event) override
     {
         QSlider::paintEvent(event);
-        if (!m_visible || m_markers.isEmpty() || m_dur <= 0)
+        if (m_dur <= 0)
             return;
 
         QStyleOptionSlider opt;
@@ -180,6 +186,23 @@ protected:
         QPainter p(this);
         p.setPen(Qt::NoPen);
         p.setRenderHint(QPainter::Antialiasing, false);
+
+        // 静音区间色块（半透明蓝灰，画在刻度槽上、断点标记之下）
+        if (!m_silence.isEmpty()) {
+            for (const auto &r : m_silence) {
+                const qint64 s = qBound<qint64>(0, r.first, m_dur);
+                const qint64 e = qBound<qint64>(0, r.second, m_dur);
+                if (e <= s)
+                    continue;
+                const int x0 = groove.left() + int(double(s) / m_dur * (groove.width() - 1));
+                const int x1 = groove.left() + int(double(e) / m_dur * (groove.width() - 1));
+                p.fillRect(QRect(x0, groove.top() - 2, qMax(2, x1 - x0), groove.height() + 4),
+                           QColor(100, 140, 255, 70));
+            }
+        }
+
+        if (!m_visible || m_markers.isEmpty())
+            return;
         for (const ClipMarker &mk : m_markers) {
             const qint64 pos = qBound<qint64>(0, mk.startMs, m_dur);
             const int x = groove.left()
@@ -222,6 +245,7 @@ protected:
 
 private:
     QVector<ClipMarker> m_markers;
+    QVector<QPair<qint64, qint64>> m_silence; // 静音区间色块
     QColor m_markerColor = QColor(255, 215, 0, 215); // 断点标记颜色(可设置)
     bool m_visible = true;
     qint64 m_dur = 0;
@@ -232,6 +256,29 @@ inline QString skipLabel(int dir, int sec)
 {
     return (dir > 0 ? QStringLiteral("+%1s") : QStringLiteral("-%1s"))
         .arg(qBound(5, sec, 30));
+}
+
+// 字幕叠层统一样式（普通窗口与全屏 OSD 共用，保证两处观感一致）：
+// 文字色/字号/字族/字重 + 可选描边（多向 text-shadow）+ 可选半透明底条
+inline QString subtitleLabelCss(const QColor &text, int px, const QString &family, int weight,
+                                bool outline, int bgOpacity)
+{
+    QString css = QStringLiteral("color:%1;font-size:%2px;font-weight:%3;")
+                      .arg(text.name())
+                      .arg(px)
+                      .arg(qBound(400, weight, 700));
+    if (!family.isEmpty())
+        css += QStringLiteral("font-family:%1;").arg(family);
+    if (bgOpacity > 0)
+        css += QStringLiteral("background:rgba(0,0,0,%1%);padding:2px 10px;border-radius:4px;")
+                   .arg(qBound(0, bgOpacity, 80));
+    else
+        css += QStringLiteral("background:transparent;padding:0 2px;");
+    if (outline)
+        css += QStringLiteral("text-shadow:0 0 3px #000,0 0 3px #000,"
+                              "1px 1px 2px #000,-1px 1px 2px #000,"
+                              "1px -1px 2px #000,-1px -1px 2px #000;");
+    return css;
 }
 
 // 全屏 OSD 舞台：视频铺满窗口；底部半透明控制条（播放/时间/进度/音量/退出全屏）
@@ -518,17 +565,20 @@ public:
         updateCue(m_posMs);
     }
 
-    void setTextStyle(const QColor &textColor, int px, const QString &family = QString())
+    void setTextStyle(const QColor &textColor, int px, const QString &family = QString(),
+                      int weight = 600, bool outline = false, int bgOpacity = 0)
     {
         m_fontPx = qMax(8, px);
-        QString css = QStringLiteral("color:%1;font-size:%2px;font-weight:600;"
-                                     "background:transparent;padding:0 4px;")
-                          .arg(textColor.name())
-                          .arg(m_fontPx);
-        if (!family.isEmpty())
-            css += QStringLiteral("font-family:%1;").arg(family);
-        m_sub->setStyleSheet(css);
+        m_sub->setStyleSheet(subtitleLabelCss(textColor, m_fontPx, family, weight, outline,
+                                              bgOpacity));
         m_sub->setWordWrap(false); // 行折叠交给手动折行，避免 Qt 断行不可控
+        if (!m_sub->isHidden() && !m_sub->text().isEmpty())
+            repositionSub();
+    }
+
+    void setBottomMargin(int px) // 字幕底部额外边距（跟随设置）
+    {
+        m_bottomMargin = qBound(0, px, 200);
         if (!m_sub->isHidden() && !m_sub->text().isEmpty())
             repositionSub();
     }
@@ -681,7 +731,7 @@ private:
         m_sub->adjustSize();
         // 字幕位置不再绑定控制条：控制条显示时在其上方留 18px；
         // 隐藏时贴画面底部 24px——字幕全程可见，只是随控制条让位
-        int y = m_bar->isHidden() ? height() - m_sub->height() - 24
+        int y = m_bar->isHidden() ? height() - m_sub->height() - (24 + m_bottomMargin)
                                   : m_bar->geometry().top() - m_sub->height() - 18;
         if (y < 8)
             y = 8;
@@ -752,6 +802,7 @@ private:
     qint64 m_posMs = 0;
     qint64 m_activeCueStartMs = -1;
     int m_fontPx = 22;
+    int m_bottomMargin = 0; // 字幕底部额外边距（跟随设置）
     bool m_dragging = false;
 
     QVector<Subtitle::Cue> m_cues;
@@ -1480,6 +1531,8 @@ void VideoPlayerWidget::setSilenceSkipEnabled(bool on)
 void VideoPlayerWidget::setSilenceRegions(const QVector<QPair<qint64, qint64>> &ranges)
 {
     m_silenceRanges = ranges;
+    if (m_seek)
+        static_cast<SeekBar *>(m_seek)->setSilenceRanges(ranges); // 进度条画静音色块
 }
 
 void VideoPlayerWidget::setBadgeText(const QString &text)
@@ -1552,6 +1605,32 @@ void VideoPlayerWidget::setSubtitleTextColor(const QColor &color)
     applySubtitleStyle();
 }
 
+void VideoPlayerWidget::setSubtitleOutline(bool on)
+{
+    m_subOutline = on;
+    applySubtitleStyle();
+}
+
+void VideoPlayerWidget::setSubtitleBgOpacity(int percent)
+{
+    m_subBgOpacity = qBound(0, percent, 80);
+    applySubtitleStyle();
+}
+
+void VideoPlayerWidget::setSubtitleBottomMargin(int px)
+{
+    m_subBottomMargin = qBound(0, px, 200);
+    placeStageOverlays(m_stage); // 贴底位置随边距变化
+    if (m_fullscreenStage)
+        static_cast<FullscreenStage *>(m_fullscreenStage)->setBottomMargin(m_subBottomMargin);
+}
+
+void VideoPlayerWidget::setSubtitleWeight(int weight)
+{
+    m_subWeight = qBound(400, weight, 700);
+    applySubtitleStyle();
+}
+
 void VideoPlayerWidget::setSubtitleFontSize(int px)
 {
     m_subFontPx = qMax(8, px);
@@ -1566,18 +1645,16 @@ void VideoPlayerWidget::setSubtitleFontFamily(const QString &family)
 
 void VideoPlayerWidget::applySubtitleStyle()
 {
-    // 基础色始终用设置里的文字颜色；高亮由"本句是否有关键词"决定，在渲染时按句覆盖
+    // 基础色始终用设置里的文字颜色；高亮由渲染时按句覆盖；描边/底条/字重跟随设置
     const QColor color = m_subTextColor;
-    QString css = QStringLiteral("color:%1;font-size:%2px;font-weight:600;"
-                                 "background:transparent;padding:0 2px;")
-                      .arg(color.name())
-                      .arg(m_subFontPx);
-    if (!m_subFontFamily.isEmpty())
-        css += QStringLiteral("font-family:%1;").arg(m_subFontFamily);
-    m_labelSubtitle->setStyleSheet(css);
-    if (m_fullscreenStage)
-        static_cast<FullscreenStage *>(m_fullscreenStage)
-            ->setTextStyle(color, m_subFontPx, m_subFontFamily);
+    m_labelSubtitle->setStyleSheet(subtitleLabelCss(color, m_subFontPx, m_subFontFamily,
+                                                    m_subWeight, m_subOutline, m_subBgOpacity));
+    if (m_fullscreenStage) {
+        auto *fs = static_cast<FullscreenStage *>(m_fullscreenStage);
+        fs->setTextStyle(color, m_subFontPx, m_subFontFamily, m_subWeight, m_subOutline,
+                         m_subBgOpacity);
+        fs->setBottomMargin(m_subBottomMargin);
+    }
 }
 
 void VideoPlayerWidget::syncFullscreenSubtitleState()
@@ -1672,7 +1749,7 @@ void VideoPlayerWidget::placeStageOverlays(QWidget *stage)
     if (!m_labelSubtitle->isHidden() && !m_labelSubtitle->text().isEmpty()) {
         m_labelSubtitle->adjustSize();
         // 贴画面底部放置(小窗也靠下)；顶部最低贴 4px，避免超高字幕跑出画面
-        const int y = h - m_labelSubtitle->height() - 16;
+        const int y = h - m_labelSubtitle->height() - (16 + m_subBottomMargin);
         m_labelSubtitle->move((w - m_labelSubtitle->width()) / 2, qMax(4, y));
         m_labelSubtitle->raise();
     }

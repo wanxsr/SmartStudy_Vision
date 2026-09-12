@@ -420,7 +420,7 @@ QWidget *SettingsDialog::makeSubtitlePage()
         }
         form->addRow(QStringLiteral("字体"), fc);
         connect(fc, &QComboBox::currentTextChanged, this,
-                [this](const QString &t) { m_fontFamily = t; });
+                [this](const QString &t) { m_fontFamily = t; updateFontPreview(); });
     }
 
     // 字号
@@ -433,12 +433,13 @@ QWidget *SettingsDialog::makeSubtitlePage()
         size->setValue(m_fontSize);
         form->addRow(QStringLiteral("字号"), size);
         connect(size, QOverload<int>::of(&QSpinBox::valueChanged), this,
-                [this](int v) { m_fontSize = v; });
+                [this](int v) { m_fontSize = v; updateFontPreview(); });
     }
 
-    // 一个颜色选择行辅助：label 绑定到成员 QColor
+    // 一个颜色选择行辅助：label 绑定到成员 QColor；onChange 供预览刷新
     auto addColorRow = [this, form, w](const QString &label, QColor &ref,
-                                       const QString &title) {
+                                       const QString &title,
+                                       std::function<void()> onChange = {}) {
         auto *row = new QHBoxLayout;
         auto *swatch = new QLabel(QStringLiteral("■"), w);
         swatch->setFixedSize(40, 22);
@@ -452,25 +453,107 @@ QWidget *SettingsDialog::makeSubtitlePage()
                                       .arg(ref.name()));
         };
         updateSwatch();
-        connect(btn, &QPushButton::clicked, this, [this, &ref, updateSwatch, title]() {
+        connect(btn, &QPushButton::clicked, this, [this, &ref, updateSwatch, title, onChange]() {
             const QColor c = QColorDialog::getColor(ref, this, title);
             if (c.isValid()) {
                 ref = c;
                 updateSwatch();
+                if (onChange)
+                    onChange();
             }
         });
     };
 
     m_textColor = AppSettings::subtitleTextColor();
-    addColorRow(QStringLiteral("字幕颜色"), m_textColor, QStringLiteral("选择字幕颜色"));
+    m_outline = AppSettings::subtitleOutline();
+    m_bgOpacity = AppSettings::subtitleBgOpacity();
+    m_margin = AppSettings::subtitleBottomMargin();
+    m_weight = AppSettings::subtitleWeight();
+
+    // 实时预览：按当前字体/字号/颜色/字重/描边/底条即时渲染（深底模拟播放画面）
+    m_fontPreview = new QLabel(w);
+    m_fontPreview->setMinimumHeight(56);
+    m_fontPreview->setAlignment(Qt::AlignCenter);
+    m_fontPreview->setWordWrap(true);
+    m_fontPreview->setStyleSheet(
+        QStringLiteral("background:#202020;border-radius:4px;padding:8px;"));
+    form->addRow(QStringLiteral("预览"), m_fontPreview);
+    auto refreshPreview = [this]() { updateFontPreview(); };
+
+    addColorRow(QStringLiteral("字幕颜色"), m_textColor, QStringLiteral("选择字幕颜色"),
+                refreshPreview);
     m_keywordColor = AppSettings::subtitleKeywordColor();
-    addColorRow(QStringLiteral("关键词颜色"), m_keywordColor, QStringLiteral("选择关键词高亮颜色"));
+    addColorRow(QStringLiteral("关键词颜色"), m_keywordColor, QStringLiteral("选择关键词高亮颜色"),
+                refreshPreview);
     m_markerColor = AppSettings::clipMarkerColor();
     addColorRow(QStringLiteral("断点颜色"), m_markerColor, QStringLiteral("选择断点标记颜色"));
 
+    // 描边 / 底条 / 边距 / 字重
+    m_outlineChk = new QCheckBox(QStringLiteral("描边（浅色背景下提升可读性）"), w);
+    m_outlineChk->setChecked(m_outline);
+    connect(m_outlineChk, &QCheckBox::toggled, this, [this](bool on) {
+        m_outline = on;
+        updateFontPreview();
+    });
+
+    m_bgOpacitySpin = new QSpinBox(w);
+    m_bgOpacitySpin->setRange(0, 80);
+    m_bgOpacitySpin->setSuffix(QStringLiteral(" %"));
+    m_bgOpacitySpin->setValue(m_bgOpacity);
+    connect(m_bgOpacitySpin, QOverload<int>::of(&QSpinBox::valueChanged), this,
+            [this](int v) {
+                m_bgOpacity = v;
+                updateFontPreview();
+            });
+
+    m_marginSpin = new QSpinBox(w);
+    m_marginSpin->setRange(0, 200);
+    m_marginSpin->setSuffix(QStringLiteral(" px"));
+    m_marginSpin->setValue(m_margin);
+
+    m_weightCombo = new QComboBox(w);
+    m_weightCombo->addItems({QStringLiteral("常规"), QStringLiteral("半粗（默认）"),
+                             QStringLiteral("加粗")});
+    m_weightCombo->setCurrentIndex(m_weight == 400 ? 0 : m_weight == 700 ? 2 : 1);
+    connect(m_weightCombo, &QComboBox::currentIndexChanged, this, [this](int idx) {
+        m_weight = idx == 0 ? 400 : idx == 2 ? 700 : 600;
+        updateFontPreview();
+    });
+
+    form->addRow(QStringLiteral(""), m_outlineChk);
+    form->addRow(QStringLiteral("底条不透明度"), m_bgOpacitySpin);
+    form->addRow(QStringLiteral("字幕底部边距"), m_marginSpin);
+    form->addRow(QStringLiteral("字重"), m_weightCombo);
+
     form->addRow(QStringLiteral(""),
-                 new QLabel(QStringLiteral("字幕为透明背景；断点/关键词颜色作用于进度条标记与字幕强调。"), w));
+                 new QLabel(QStringLiteral("字幕底条默认全透明；描边/底条用于浅色画面下的可读性；"
+                                           "底部边距是额外留白（0=贴底）。"),
+                            w));
+    updateFontPreview();
     return w;
+}
+
+// 字体页实时预览：与播放器同一套样式规则（深底模拟播放画面）
+void SettingsDialog::updateFontPreview()
+{
+    if (!m_fontPreview)
+        return;
+    QString css = QStringLiteral("color:%1;font-size:%2px;font-weight:%3;background:#202020;")
+                      .arg(m_textColor.name())
+                      .arg(m_fontSize)
+                      .arg(m_weight);
+    if (!m_fontFamily.isEmpty())
+        css += QStringLiteral("font-family:'%1';").arg(m_fontFamily);
+    if (m_bgOpacity > 0)
+        css += QStringLiteral("background:rgba(0,0,0,%1%);padding:4px 12px;border-radius:4px;")
+                   .arg(m_bgOpacity);
+    if (m_outline)
+        css += QStringLiteral("text-shadow:0 0 3px #000,0 0 3px #000,"
+                              "1px 1px 2px #000,-1px 1px 2px #000,"
+                              "1px -1px 2px #000,-1px -1px 2px #000;");
+    // 关键词高亮示例：整句关键词色（与播放器的按句高亮一致）
+    m_fontPreview->setStyleSheet(css);
+    m_fontPreview->setText(QStringLiteral("字幕预览示例：今天讲二叉树的遍历 123"));
 }
 
 QWidget *SettingsDialog::makeSilencePage()
@@ -489,15 +572,45 @@ QWidget *SettingsDialog::makeSilencePage()
     minSec->setSingleStep(0.1);
     minSec->setSuffix(QStringLiteral(" 秒"));
     minSec->setValue(AppSettings::silenceMinSeconds());
+
+    // 灵敏度档位：把 dB 门限翻译成人话（档位只改门限值，仍是同一个旋钮）
+    m_sensCombo = new QComboBox(w);
+    m_sensCombo->addItems({QStringLiteral("高（细碎停顿也检出）"),
+                           QStringLiteral("中（默认）"),
+                           QStringLiteral("低（只切明显长静音）")});
+    const int db = qRound(AppSettings::silenceNoiseDb());
+    m_sensCombo->setCurrentIndex(db <= -45 ? 0 : db >= -25 ? 2 : 1);
+    connect(m_sensCombo, &QComboBox::currentIndexChanged, this, [this, noise](int idx) {
+        noise->setValue(idx == 0 ? -45 : idx == 2 ? -25 : -35);
+    });
+    connect(noise, QOverload<int>::of(&QSpinBox::valueChanged), this, [this](int v) {
+        m_noiseDb = v;
+        m_sensCombo->blockSignals(true);
+        m_sensCombo->setCurrentIndex(v <= -45 ? 0 : v >= -25 ? 2 : 1);
+        m_sensCombo->blockSignals(false);
+    });
+
+    // 导出切静音时每段首尾保留的缓冲：太小衔接生硬，太大留杂音
+    m_keepMarginSpin = new QSpinBox(w);
+    m_keepMarginSpin->setRange(100, 500);
+    m_keepMarginSpin->setSingleStep(50);
+    m_keepMarginSpin->setSuffix(QStringLiteral(" ms"));
+    m_keepMarginSpin->setValue(AppSettings::silenceKeepMarginMs());
+    m_keepMargin = m_keepMarginSpin->value();
+    connect(m_keepMarginSpin, QOverload<int>::of(&QSpinBox::valueChanged), this,
+            [this](int v) { m_keepMargin = v; });
+
+    form->addRow(QStringLiteral("检测灵敏度"), m_sensCombo);
     form->addRow(QStringLiteral("判定为静音的噪声门限"), noise);
     form->addRow(QStringLiteral("最短静音时长"), minSec);
+    form->addRow(QStringLiteral("导出切静音保留缓冲"), m_keepMarginSpin);
     form->addRow(QStringLiteral(""),
-                 new QLabel(QStringLiteral("数值越大（越接近 0）判定越宽松；门限过宽会漏检细弱人声后的停顿。"), w));
+                 new QLabel(QStringLiteral("门限数值越大（越接近 0）判定越宽松；导出切静音时每段"
+                                           "首尾各保留缓冲时长，避免语音衔接生硬。"),
+                            w));
 
     m_noiseDb = noise->value();
     m_minSec = minSec->value();
-    connect(noise, QOverload<int>::of(&QSpinBox::valueChanged), this,
-            [this](int v) { m_noiseDb = v; });
     connect(minSec, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this,
             [this](double v) { m_minSec = v; });
     return w;
@@ -611,6 +724,11 @@ void SettingsDialog::save()
                                                                 : QStringLiteral("medium"));
     s.setValue(QStringLiteral("denoise/model"),
                m_denoiseModel ? m_denoiseModel->text().trimmed() : QString());
+    s.setValue(QStringLiteral("subtitle/outline"), m_outline);
+    s.setValue(QStringLiteral("subtitle/bgOpacity"), m_bgOpacity);
+    s.setValue(QStringLiteral("subtitle/bottomMargin"), m_margin);
+    s.setValue(QStringLiteral("subtitle/weight"), m_weight);
+    s.setValue(QStringLiteral("silence/keepMargin"), m_keepMargin);
     s.setValue(QStringLiteral("subtitle/fontFamily"), m_fontFamily);
     s.setValue(QStringLiteral("subtitle/textColor"), m_textColor);
     s.setValue(QStringLiteral("subtitle/fontSize"), m_fontSize);
@@ -620,3 +738,44 @@ void SettingsDialog::save()
     s.setValue(QStringLiteral("silence/minSeconds"), m_minSec);
     emit settingsApplied();
 }
+
+// ---- 字幕样式扩展 / 静音检测附加参数（播放器、导出共用） ----
+namespace AppSettings {
+namespace {
+int clampRange(int v, int lo, int hi)
+{
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+} // namespace
+
+bool subtitleOutline()
+{
+    QSettings s;
+    return s.value(QStringLiteral("subtitle/outline"), false).toBool();
+}
+
+int subtitleBgOpacity()
+{
+    QSettings s;
+    return clampRange(s.value(QStringLiteral("subtitle/bgOpacity"), 0).toInt(), 0, 80);
+}
+
+int subtitleBottomMargin()
+{
+    QSettings s;
+    return clampRange(s.value(QStringLiteral("subtitle/bottomMargin"), 0).toInt(), 0, 200);
+}
+
+int subtitleWeight()
+{
+    QSettings s;
+    return clampRange(s.value(QStringLiteral("subtitle/weight"), 600).toInt(), 400, 700);
+}
+
+int silenceKeepMarginMs()
+{
+    QSettings s;
+    return clampRange(s.value(QStringLiteral("silence/keepMargin"), 150).toInt(), 100, 500);
+}
+
+} // namespace AppSettings

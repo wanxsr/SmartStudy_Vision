@@ -9,6 +9,8 @@
 #include <QList>
 
 class QCheckBox;
+class QLabel;
+class QSpinBox;
 class QComboBox;
 class QLineEdit;
 class QTabWidget;
@@ -30,6 +32,11 @@ QString whisperCliPath();          // whisper-cli 可执行文件路径(空=自�
 QString whisperModelPath();        // ggml 模型文件(.bin)路径(空=未配置)
 bool autoRecognizeSubtitles();     // 导入/打开视频后是否自动识别字幕(默认开)
 int seekStepSeconds();             // ←/→ 快进快退步长(秒, 5~30, 默认 10)
+bool subtitleOutline();            // 字幕描边(默认关)
+int subtitleBgOpacity();           // 字幕底条不透明度 0~80%(默认 0)
+int subtitleBottomMargin();        // 字幕底部额外边距 px 0~200(默认 0)
+int subtitleWeight();              // 字幕字重 400/600/700(默认 600 半粗)
+int silenceKeepMarginMs();         // 导出切静音时每段保留缓冲 ms(默认 150)
 QString llamaCliPath();            // llama-cli 可执行文件(空=自动在 tools/llama 找)
 QString polishModelPath();         // 字幕校对模型 GGUF(空=自动找, 默认 1.5B)
 QString summaryModelPath();        // 智能总结模型 GGUF(空=自动找, 默认 7B 等非 1.5B)
@@ -87,6 +94,19 @@ private:
     QLineEdit *m_apiBase = nullptr;       // 在线 API base_url
     QLineEdit *m_apiKey = nullptr;        // 在线 API Key
     QLineEdit *m_apiModel = nullptr;      // 在线模型名
+    QComboBox *m_weightCombo = nullptr;    // 字重
+    QCheckBox *m_outlineChk = nullptr;     // 描边
+    QSpinBox *m_bgOpacitySpin = nullptr;   // 底条不透明度
+    QSpinBox *m_marginSpin = nullptr;      // 底部边距
+    QLabel *m_fontPreview = nullptr;       // 字体页实时预览
+    QComboBox *m_sensCombo = nullptr;      // 静音检测灵敏度
+    QSpinBox *m_keepMarginSpin = nullptr;  // 导出切静音保留缓冲
+    bool m_outline = false;
+    int m_bgOpacity = 0;
+    int m_margin = 0;
+    int m_weight = 600;
+    int m_keepMargin = 150;
+    void updateFontPreview();
     QComboBox *m_denoiseMode = nullptr;     // 0 标准 afftdn / 1 AI arnndn
     QComboBox *m_denoiseStrength = nullptr; // 0 轻 / 1 中 / 2 强
     QLineEdit *m_denoiseModel = nullptr;    // rnnoise 模型路径

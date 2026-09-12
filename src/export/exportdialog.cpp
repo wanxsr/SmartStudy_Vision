@@ -61,6 +61,55 @@ QString escapeFilterPath(QString path)
     return path.replace(QLatin1Char(':'), QStringLiteral("\\\\:"));
 }
 
+// 把 QColor 转成 ASS 的 &HBBGGRR 颜色（libass ForceStyle 用，红蓝通道互换）
+QString assColor(const QColor &c)
+{
+    return QStringLiteral("&H00%1%2%3")
+        .arg(c.blue(), 2, 16, QLatin1Char('0'))
+        .arg(c.green(), 2, 16, QLatin1Char('0'))
+        .arg(c.red(), 2, 16, QLatin1Char('0'))
+        .toUpper();
+}
+
+// 探测视频分辨率（烧录字幕字号按画面高度换算用）；失败返回 false
+bool probeVideoSize(const QString &ff, const QString &path, int *w, int *h)
+{
+    QProcess p;
+    p.start(ff, {QStringLiteral("-hide_banner"), QStringLiteral("-i"), path});
+    const bool done = p.waitForFinished(8000);
+    const QString err = QString::fromUtf8(p.readAllStandardError());
+    static const QRegularExpression re(
+        QStringLiteral("Stream.*Video:.*?(\\d{2,5})x(\\d{2,5})"));
+    const auto m = re.match(err);
+    const bool ok = done && m.hasMatch();
+    if (ok && w)
+        *w = m.captured(1).toInt();
+    if (ok && h)
+        *h = m.captured(2).toInt();
+    return ok;
+}
+
+// 烧录字幕样式（force_style）：与播放器字幕设置一致（字体/字号/颜色/字重/底边距）。
+// SRT 由 libass 以 PlayResY=288 渲染 → 字号/边距按画面高度等比换算；
+// 无描边无阴影，贴近播放器的透明底观感。
+QString burnStyleSuffix(const QString &ff, const QString &src)
+{
+    int vh = 0, vw = 0;
+    const int refH = probeVideoSize(ff, src, &vw, &vh) && vh > 0 ? vh : 720;
+    const int fontSize = qMax(6, qRound(AppSettings::subtitleFontSize() * 288.0 / refH));
+    const int marginV = qMax(2, qRound(AppSettings::subtitleBottomMargin() * 288.0 / refH) + 2);
+    const QString family = AppSettings::subtitleFontFamily().isEmpty()
+                               ? QStringLiteral("sans-serif")
+                               : AppSettings::subtitleFontFamily();
+    return QStringLiteral(":force_style='FontName=%1,FontSize=%2,PrimaryColour=%3,"
+                          "Bold=%4,Outline=0,Shadow=0,MarginV=%5'")
+        .arg(family)
+        .arg(fontSize)
+        .arg(assColor(AppSettings::subtitleTextColor()))
+        .arg(AppSettings::subtitleWeight() >= 700 ? 1 : 0)
+        .arg(marginV);
+}
+
 // 按静音区间反推要保留的画面段；每段向内缩 marginMs，过短段落并入静音
 QList<KeepSeg> keepSegments(const QVector<SilenceRange> &ranges, qint64 start, qint64 end,
                             qint64 marginMs, qint64 minKeepMs)
@@ -387,7 +436,8 @@ void ExportDialog::updateEstimate()
         return;
 
     const QVector<SilenceRange> ranges = SilenceStore::instance().ranges(m_src);
-    const QList<KeepSeg> keeps = keepSegments(ranges, start, end, 150, 200);
+    const QList<KeepSeg> keeps = keepSegments(
+        ranges, start, end, AppSettings::silenceKeepMarginMs(), 200);
     qint64 keptMs = 0;
     for (const KeepSeg &k : keeps)
         keptMs += k.e - k.s;
@@ -480,7 +530,8 @@ void ExportDialog::buildPlans()
     QList<KeepSeg> keeps;
     if (remove) {
         const QVector<SilenceRange> ranges = SilenceStore::instance().ranges(m_src);
-        keeps = keepSegments(ranges, startMs, endMs, 150, 200);
+        keeps = keepSegments(ranges, startMs, endMs,
+                            AppSettings::silenceKeepMarginMs(), 200);
         if (keeps.isEmpty()) {
             m_status->setText(QStringLiteral("所选范围内没有可保留的画面，无法导出"));
             cleanupTmp();
@@ -512,7 +563,8 @@ void ExportDialog::buildPlans()
         const QString srt = remove ? makeTrimmedSubtitleFile(m_src, keeps, m_tmpDir)
                                    : makeSubtitleFile(custom ? startMs : 0);
         if (!srt.isEmpty())
-            vf << QStringLiteral("subtitles=%1").arg(escapeFilterPath(srt));
+            vf << QStringLiteral("subtitles=%1%2")
+                      .arg(escapeFilterPath(srt), burnStyleSuffix(ff, m_src)); // 样式与播放一致
     }
 
     QString mergeSrc = m_src;

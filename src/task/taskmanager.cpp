@@ -429,6 +429,13 @@ void TaskManager::beginSilence(const TaskItem &item)
     }
     if (!m_detector) {
         m_detector = new SilenceDetector(this);
+        connect(m_detector, &SilenceDetector::progress, this, [this](int pct) {
+            const int rid = runningIdIfOp(TaskOp::Silence);
+            if (rid < 0)
+                return;
+            setStatus(rid, TaskState::running(),
+                      QStringLiteral("分析静音… %1%").arg(pct));
+        });
         connect(m_detector, &SilenceDetector::finished, this,
                 [this](const QString &p, const QVector<SilenceRange> &ranges,
                        bool cancelled, const QString &error) {
@@ -459,7 +466,7 @@ void TaskManager::beginSilence(const TaskItem &item)
                                    : QStringLiteral("检测到 %1 段静音").arg(ranges.size()));
                 });
     }
-    m_detector->start(path, ff);
+    m_detector->start(path, ff, fetchDurationMs(path)); // 时长供进度换算
 }
 
 void TaskManager::beginClip(const TaskItem &item)

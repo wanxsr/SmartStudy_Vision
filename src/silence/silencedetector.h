@@ -26,12 +26,15 @@ public:
     static QString findFfmpeg();
 
 public slots:
-    void start(const QString &videoPath, const QString &ffmpegPath = QString());
+    // durationMs 用于进度百分比（≤0 则不报进度）
+    void start(const QString &videoPath, const QString &ffmpegPath = QString(),
+               qint64 durationMs = -1);
     void cancel();
 
 signals:
     void finished(const QString &videoPath, const QVector<SilenceRange> &ranges,
                   bool cancelled, const QString &error);
+    void progress(int percent); // 检测进度 0~99（时长未知时不发）
 
 private:
     void onFinished(int exitCode);
@@ -39,6 +42,8 @@ private:
     QString m_path;
     bool m_busy = false;
     bool m_cancel = false;
+    qint64 m_durationMs = -1;   // 总时长（进度换算）
+    QByteArray m_outBuf;        // 累积输出（silencedetect 行 + progress 行）
 };
 
 #endif // SILENCEDETECTOR_H

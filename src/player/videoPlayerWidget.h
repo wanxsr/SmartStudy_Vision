@@ -74,6 +74,10 @@ public:
     void setSubtitleHighlightColor(const QColor &color); // 只改高亮色(不改变开关)
     void setSubtitleTextColor(const QColor &color); // 字幕文字颜色(透明背景)
     void setSubtitleFontSize(int px);               // 字幕字号
+    void setSubtitleOutline(bool on);               // 字幕描边
+    void setSubtitleBgOpacity(int percent);         // 字幕底条不透明度 0~80
+    void setSubtitleBottomMargin(int px);           // 字幕底部额外边距
+    void setSubtitleWeight(int weight);             // 字幕字重
     void setSubtitleFontFamily(const QString &family); // 字幕字体(空=系统默认)
     void setSubtitleComboIndex(int index);
     bool hasSubtitles() const { return !m_cues.isEmpty(); }
@@ -197,6 +201,10 @@ private:
     QColor m_highlightColor = QColor(QStringLiteral("#FFD700"));
     QColor m_subTextColor = Qt::white; // 字幕文字颜色(透明背景)
     int m_subFontPx = 22;              // 字幕字号
+    bool m_subOutline = false;         // 字幕描边
+    int m_subBgOpacity = 0;            // 字幕底条不透明度 0~80
+    int m_subBottomMargin = 0;         // 字幕底部额外边距
+    int m_subWeight = 600;             // 字幕字重
     QString m_subFontFamily;           // 字幕字体族(空=默认)
     qint64 m_activeCueStartMs = -1;
 
