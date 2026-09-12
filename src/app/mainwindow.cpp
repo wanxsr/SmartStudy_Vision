@@ -447,7 +447,6 @@ void MainWindow::buildToolBar()
     };
     addToggle(QStringLiteral("toggle.enhance"), QStringLiteral("画质增强"));
     addToggle(QStringLiteral("toggle.denoise"), QStringLiteral("降噪"));
-    addToggle(QStringLiteral("toggle.smartSilence"), QStringLiteral("智能去静音"));
 
     toolBar->addSeparator();
 
@@ -872,11 +871,7 @@ void MainWindow::wireSilenceSignals()
         m_playerWidget->setDenoiseEnabled(on);
         updateStatusBadge();
     });
-    connect(action(QStringLiteral("toggle.smartSilence")), &QAction::toggled, this,
-            [this](bool on) {
-                m_silencePanel->setAutoSkip(on);
-                onSilenceSkipToggle(on);
-            });
+    // 「智能去静音」工具栏开关已删除：自动跳过静音统一由「静音分析」页的开关控制
     // 工具菜单：静音分析（对当前视频）
     connect(action(QStringLiteral("tool.silence")), &QAction::triggered, this, [this]() {
         const QString p = m_playerWidget->currentFilePath();
@@ -1267,10 +1262,6 @@ void MainWindow::onSilenceSkipToggle(bool on)
 void MainWindow::revertSmartSilenceToggle()
 {
     m_silencePanel->setAutoSkip(false);
-    if (auto *act = action(QStringLiteral("toggle.smartSilence"))) {
-        QSignalBlocker b(act);
-        act->setChecked(false);
-    }
 }
 
 void MainWindow::updateStatusBadge()
@@ -1280,8 +1271,6 @@ void MainWindow::updateStatusBadge()
         parts << QStringLiteral("画质增强");
     if (action(QStringLiteral("toggle.denoise")) && action(QStringLiteral("toggle.denoise"))->isChecked())
         parts << QStringLiteral("降噪");
-    if (action(QStringLiteral("toggle.smartSilence")) && action(QStringLiteral("toggle.smartSilence"))->isChecked())
-        parts << QStringLiteral("智能去静音");
     m_playerWidget->setBadgeText(parts.join(QStringLiteral(" · ")));
 }
 
@@ -1838,10 +1827,6 @@ void MainWindow::purgeVideoData(const QString &path)
         m_playerWidget->clearSubtitles();
         m_playerWidget->setClipMarkers({});
         m_playerWidget->setSilenceSkipEnabled(false);
-        if (auto *act = action(QStringLiteral("toggle.smartSilence"))) {
-            QSignalBlocker b(act);
-            act->setChecked(false);
-        }
         m_silencePanel->setAutoSkip(false);
         updateStatusBadge();
     }

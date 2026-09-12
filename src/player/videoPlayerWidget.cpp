@@ -1510,7 +1510,9 @@ void VideoPlayerWidget::startDenoiseBuild(const QString &logicalPath)
 #endif
     });
     // 视频流直接复制（快且无损），只对音轨做降噪后转 AAC；滤镜链由 DenoisePreset 统一构造
-    // （标准 afftdn / AI arnndn + 强度档位 + 带宽前置），与导出共用同一份配置
+    // （标准 afftdn / AI arnndn + 强度档位 + 带宽前置），与导出共用同一份配置。
+    // 输出扩展名是 .part（写完原子改名），ffmpeg 认不出该扩展名 → 必须显式 -f matroska，
+    // 否则报 "Unable to choose an output format"（降噪开启失败的根因，实测复现）
     proc->start(ff, {QStringLiteral("-y"), QStringLiteral("-hide_banner"),
                      QStringLiteral("-loglevel"), QStringLiteral("error"),
                      QStringLiteral("-i"), logicalPath,
@@ -1518,6 +1520,7 @@ void VideoPlayerWidget::startDenoiseBuild(const QString &logicalPath)
                      QStringLiteral("-af"), DenoisePreset::buildDenoiseChain(),
                      QStringLiteral("-c:a"), QStringLiteral("aac"),
                      QStringLiteral("-b:a"), QStringLiteral("160k"),
+                     QStringLiteral("-f"), QStringLiteral("matroska"),
                      part});
     ProcessRegistry::add(proc);
     emit statusMessage(QStringLiteral("正在生成降噪音频，完成后自动切换…"));
