@@ -96,10 +96,8 @@ void ClipLabeler::stop()
     ++m_generation;
     m_queue.clear();
     m_busy = false;
-    if (auto p = m_proc) {
-        p->kill();
-        p->waitForFinished(3000);
-    }
+    // 不要在 GUI 线程碰 worker 正在 waitForReadyRead 的 QProcess（跨线程竞态，实测 ntdll 0xc000000d 崩溃）：
+    // 代次已 ++，worker 循环检测到后会自行 kill 并退出；此处只需释放成员引用
     m_proc.reset();
 }
 

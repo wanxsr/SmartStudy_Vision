@@ -160,7 +160,7 @@ bool SummaryGenerator::available() const
 
 void SummaryGenerator::stop()
 {
-    ++m_generation;
+    ++m_generation; // 工作线程循环每 200ms 检查代次，发现变化会自行 kill 进程并退出
     m_chunkQueue.clear();
     m_mapOut.clear();
     m_busy = false;
@@ -169,18 +169,11 @@ void SummaryGenerator::stop()
         m_reply = nullptr;
         r->abort(); // 中止在跑请求；finished 回调里代次校验会丢弃结果
     }
-    if (auto p = m_proc) {
-        if (p->state() == QProcess::Running) {
-            const auto sp = p;
-            QtConcurrent::run([sp]() {
-                if (sp->state() == QProcess::Running) {
-                    sp->kill();
-                    sp->waitForFinished(3000);
-                }
-            });
-        }
+    // 注意：本地 llama 进程绝不从本线程碰（state/kill 都不行）——
+    // 工作线程正阻塞在同一 QProcess 的 waitForReadyRead 上，跨线程操作会打坏句柄
+    //（实测 ntdll 0xc000000d 崩溃）。m_proc.reset() 只是减引用，worker 的 shared_ptr 仍保活。
+    if (m_proc)
         m_proc.reset();
-    }
 }
 
 void SummaryGenerator::generateAsync(const QString &videoPath,
