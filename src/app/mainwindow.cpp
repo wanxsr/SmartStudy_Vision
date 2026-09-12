@@ -951,16 +951,19 @@ void MainWindow::enqueueCurrentVideo(TaskOp op)
         showStatusMessage(QStringLiteral("当前没有打开的播放视频"), 5000);
         return;
     }
-    // 队列不处理正在播放的视频：生成字幕改走实时识别；断点/静音引导到对应单视频入口
+    // 识别字幕对当前片走实时识别（不走队列）；断点/静音等操作一律入队统一执行
     if (op == TaskOp::Subtitle) {
         startSubtitleGeneration(path);
         return;
     }
-    showStatusMessage(
-        QStringLiteral("正在播放的视频不进任务队列：检测断点/分析静音请在底部对应面板对当前视频执行"),
-        6000);
-    Logger::instance().info(QStringLiteral("已阻止当前播放视频入队（%1）：队列只处理非当前视频")
-                                .arg(QFileInfo(path).fileName()));
+    if (m_taskMgr) {
+        m_taskMgr->addTasks({path}, op);
+        if (const int qi = m_bottomTabs->indexOf(m_taskQueuePanel); qi >= 0)
+            m_bottomTabs->setCurrentIndex(qi);
+        showStatusMessage(QStringLiteral("已加入队列：%1（%2）")
+                              .arg(taskOpName(op), QFileInfo(path).fileName()),
+                          4000);
+    }
 }
 
 void MainWindow::onBatchTaskCompleted(int id, const QString &path, TaskOp op, bool ok,
@@ -985,22 +988,47 @@ void MainWindow::onBatchTaskCompleted(int id, const QString &path, TaskOp op, bo
         Logger::instance().warn(
             QStringLiteral("批量%1失败：%2 — %3").arg(taskOpName(op)).arg(name).arg(message));
         showStatusMessage(QStringLiteral("批量%1失败：%2").arg(taskOpName(op)).arg(name), 5000);
+        // 静音分析失败/被取消：撤回“完成后自动开启跳过”的挂起状态
+        if (op == TaskOp::Silence && m_autoSkipPending) {
+            m_autoSkipPending = false;
+            revertSmartSilenceToggle();
+        }
         return;
     }
     // 字幕/断点/静音写的是各自的存储；若是当前播放的视频，字幕还需手动同步到视图
     const bool isCurrent = path == m_playerWidget->currentFilePath();
     if (op == TaskOp::Subtitle && isCurrent)
         syncSubtitlesFor(path);
-    // 后台整片字幕生成完成 = "识别完毕" → 触发整片 LLM 校对（当前片走实时识别完成那条）；
-    // 同时在识别完成时就固化成稿（校对完成后会再次固化修订版）。
-    // 已从课程移除的视频：结果整体丢弃，不让迟到的任务“复活”任何数据。
+    // 后台整片识别完成 = “识别完毕” → 固化成稿；AI 优化由配对的「优化字幕」队列任务接棒，
+    // 不再在此触发 polishSubtitles（当前片的实时识别走 LiveSubtitleController 那条线）
     if (ok && op == TaskOp::Subtitle) {
         if (m_courseList->hasPath(path))
             persistSubtitles(path);
         else
             SubtitleStore::instance().removeCues(path);
-        if (!isCurrent)
-            polishSubtitles(path); // 内部有课程归属守卫
+    }
+    // 优化字幕完成：校对文本已由 TextPolisher 写回存储 → 固化 + 刷新视图
+    if (ok && op == TaskOp::Polish) {
+        persistSubtitles(path);
+        if (isCurrent)
+            syncSubtitlesFor(path);
+    }
+    // 静音分析完成：联动“因开启自动去静音而触发的分析”，结果就绪后自动启用跳过
+    if (ok && op == TaskOp::Silence && m_autoSkipPending) {
+        m_autoSkipPending = false;
+        const QVector<SilenceRange> rs = SilenceStore::instance().ranges(path);
+        if (isCurrent && !rs.isEmpty()) {
+            m_playerWidget->setSilenceSkipEnabled(true);
+            updatePlayerSilenceRegions(path);
+            showStatusMessage(QStringLiteral("静音分析完成，已自动开启跳过：%1 段").arg(rs.size()),
+                              6000);
+        } else {
+            // 未检出静音，或完成前已切换视频：退回关闭
+            revertSmartSilenceToggle();
+            showStatusMessage(rs.isEmpty() ? QStringLiteral("未检测到明显静音段，自动去静音未开启")
+                                           : QStringLiteral("当前播放的视频已变化，自动去静音未开启"),
+                              5000);
+        }
     }
     // 自动补标签：批量"检测断点(段落)"完成后，场景断点自动跑一遍 AI 打主题标签
     if (ok && op == TaskOp::Clip && aiLabelAvailable())
@@ -1103,91 +1131,20 @@ void MainWindow::startSilenceDetection(const QString &path)
         showStatusMessage(QStringLiteral("请先打开一个视频再分析静音"));
         return;
     }
-    if (m_silenceBusy) {
-        showStatusMessage(QStringLiteral("已有静音分析任务进行中"));
-        return;
-    }
     const QString ff = SilenceDetector::findFfmpeg();
     if (ff.isEmpty()) {
         showStatusMessage(QStringLiteral("未找到 ffmpeg，请在设置中配置 ffmpeg 路径"), 6000);
         Logger::instance().error(QStringLiteral("静音分析需要 ffmpeg，但未找到"));
         return;
     }
-    if (!m_silenceDetector) {
-        m_silenceDetector = new SilenceDetector(this);
-        connect(m_silenceDetector, &SilenceDetector::finished, this,
-                &MainWindow::onSilenceDetectionFinished);
+    // 一律走任务队列（同一时刻至多一个任务，可拖拽调优先级、可单独取消）
+    if (m_taskMgr) {
+        m_taskMgr->addTasks({path}, TaskOp::Silence);
+        if (const int qi = m_bottomTabs->indexOf(m_taskQueuePanel); qi >= 0)
+            m_bottomTabs->setCurrentIndex(qi);
+        Logger::instance().info(QStringLiteral("静音分析入队：%1")
+                                    .arg(QFileInfo(path).fileName()));
     }
-    m_silenceBusy = true;
-    m_silencePanel->setAnalyzing(true);
-    Logger::instance().info(QStringLiteral("开始静音分析：%1").arg(QFileInfo(path).fileName()));
-    statusBar()->showMessage(QStringLiteral("正在分析静音段…"), 0);
-    m_silenceDetector->start(path, ff);
-    updateStatusBadge();
-}
-
-void MainWindow::onSilenceDetectionFinished(const QString &path,
-                                            const QVector<SilenceRange> &ranges,
-                                            bool cancelled, const QString &error)
-{
-    m_silenceBusy = false;
-    m_silencePanel->setAnalyzing(false);
-    updateStatusBadge();
-
-    if (cancelled) {
-        if (m_autoSkipPending) {
-            m_autoSkipPending = false;
-            revertSmartSilenceToggle();
-        }
-        showStatusMessage(QStringLiteral("静音分析已取消"));
-        return;
-    }
-    if (!error.isEmpty()) {
-        if (m_autoSkipPending) {
-            m_autoSkipPending = false;
-            revertSmartSilenceToggle();
-        }
-        showStatusMessage(QStringLiteral("静音分析失败：%1").arg(error), 6000);
-        Logger::instance().error(QStringLiteral("静音分析失败：%1").arg(error));
-        return;
-    }
-    SilenceStore::instance().setRanges(path, ranges);
-    qint64 total = 0;
-    for (const SilenceRange &r : ranges)
-        total += r.duration();
-    // 因开启“自动去静音”而触发的自动分析：结果就绪后立即启用跳过
-    if (m_autoSkipPending) {
-        m_autoSkipPending = false;
-        if (path == m_playerWidget->currentFilePath() && !ranges.isEmpty()) {
-            m_playerWidget->setSilenceSkipEnabled(true);
-            updatePlayerSilenceRegions(path);
-            showStatusMessage(QStringLiteral("静音分析完成，已自动开启跳过：%1 段，约 %2 秒")
-                                  .arg(ranges.size())
-                                  .arg(static_cast<double>(total) / 1000.0, 0, 'f', 1),
-                              6000);
-            Logger::instance().info(QStringLiteral("自动去静音已启用（%1）")
-                                        .arg(QFileInfo(path).fileName()));
-            return;
-        }
-        // 未检出静音，或分析结束前已切换了视频：无法对当前视频启用，退回关闭
-        revertSmartSilenceToggle();
-        showStatusMessage(ranges.isEmpty()
-                              ? QStringLiteral("未检测到明显静音段，自动去静音未开启")
-                              : QStringLiteral("当前播放的视频已变化，自动去静音未开启"),
-                          5000);
-    } else if (ranges.isEmpty()) {
-        showStatusMessage(QStringLiteral("未检测到明显的静音段"), 5000);
-    } else {
-        showStatusMessage(QStringLiteral("静音分析完成：%1 段，合计约 %2 秒")
-                              .arg(ranges.size())
-                              .arg(static_cast<double>(total) / 1000.0, 0, 'f', 1),
-                          6000);
-    }
-    Logger::instance().info(
-        QStringLiteral("静音分析完成（%1）：%2 段，合计 %3 秒")
-            .arg(QFileInfo(path).fileName())
-            .arg(ranges.size())
-            .arg(static_cast<double>(total) / 1000.0, 0, 'f', 1));
 }
 
 void MainWindow::onSilenceSkipToggle(bool on)
@@ -1221,11 +1178,22 @@ void MainWindow::onSilenceSkipToggle(bool on)
         updateStatusBadge();
         return;
     }
-    if (m_silenceBusy) { // 已有一次分析在跑，复用它结束后的结果
-        m_autoSkipPending = true;
-        showStatusMessage(QStringLiteral("静音分析进行中，完成后将自动开启跳过"), 5000);
-        updateStatusBadge();
-        return;
+    // 已有静音分析任务排队/执行中：复用它结束后的结果
+    if (m_taskMgr) {
+        bool pending = false;
+        for (const TaskItem &t : m_taskMgr->tasks()) {
+            if (t.path == path && t.op == TaskOp::Silence
+                && (t.state == TaskState::queued() || t.state == TaskState::running())) {
+                pending = true;
+                break;
+            }
+        }
+        if (pending) {
+            m_autoSkipPending = true;
+            showStatusMessage(QStringLiteral("静音分析进行中，完成后将自动开启跳过"), 5000);
+            updateStatusBadge();
+            return;
+        }
     }
     m_autoSkipPending = true;
     startSilenceDetection(path);
@@ -1250,8 +1218,6 @@ void MainWindow::updateStatusBadge()
         parts << QStringLiteral("降噪");
     if (action(QStringLiteral("toggle.smartSilence")) && action(QStringLiteral("toggle.smartSilence"))->isChecked())
         parts << QStringLiteral("智能去静音");
-    if (m_silenceBusy)
-        parts << QStringLiteral("静音分析中");
     m_playerWidget->setBadgeText(parts.join(QStringLiteral(" · ")));
 }
 
@@ -1388,24 +1354,15 @@ void MainWindow::runClipKeywords(const QString &path, const QString &keywordText
                           4000);
         return;
     }
-    // 回退：本地模型不可用时，走原有 字面关键词匹配 / 段落空档切分
-    const QVector<Subtitle::Cue> cues = SubtitleStore::instance().cues(path);
-    const QVector<Clip> clips = detectKeywordClips(path, cues, {keywordText});
-    if (clips.isEmpty()) {
-        const QString hint = keywordText.trimmed().isEmpty()
-            ? QStringLiteral("未找到明显的段落间隔")
-            : QStringLiteral("没有字幕句包含所输入的关键词");
-        showStatusMessage(hint, 4000);
-        Logger::instance().info(hint);
-        return;
+    // 回退：本地模型不可用时也一律走任务队列（字面关键词匹配 / 段落空档切分）
+    if (m_taskMgr) {
+        m_taskMgr->addTasks({path}, TaskOp::Clip, keywordText);
+        if (const int qi = m_bottomTabs->indexOf(m_taskQueuePanel); qi >= 0)
+            m_bottomTabs->setCurrentIndex(qi);
+        showStatusMessage(QStringLiteral("已加入队列：检测断点"), 4000);
+        Logger::instance().info(QStringLiteral("断点检测入队（字面关键词/段落模式）：%1")
+                                    .arg(QFileInfo(path).fileName()));
     }
-    ClipStore::instance().addClips(path, clips);
-    Logger::instance().info(QStringLiteral("关键词/段落检测完成，新增 %1 个断点：%2")
-                                .arg(clips.size())
-                                .arg(QFileInfo(path).fileName()));
-    showStatusMessage(QStringLiteral("已按关键词/段落新增 %1 个断点").arg(clips.size()), 6000);
-    m_bottomTabs->setCurrentIndex(1);
-    m_rightTabs->setCurrentIndex(1);
 }
 
 void MainWindow::detectClipKeywords(const QString &keywordText)

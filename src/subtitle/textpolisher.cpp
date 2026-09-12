@@ -216,5 +216,6 @@ void TextPolisher::finishJob(int gen, const Job &job, const QVector<QString> &li
                                     .arg(job.cues.size())
                                     .arg(lines.size()));
     }
+    emit chunkFinished(job.path); // 本块流程结束（成功/失败都通知，供按块计数的调用方推进）
     processQueue(); // 继续下一个窗口
 }

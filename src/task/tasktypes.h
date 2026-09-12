@@ -19,14 +19,18 @@ enum class TaskOp
     ClipLabel, // AI 断点打关键词
     // AiDetect 为“识别型”任务（AI 断点识别）：按用户关键词(或默认主题)由本地 LLM
     // 分析整片字幕产出带标签的段落断点（TaskItem.arg 携带用户关键词，空=默认切分）
-    AiDetect // AI 断点识别
+    AiDetect, // AI 断点识别
+    // Polish 为“优化型”任务（AI 优化字幕）：本地 1.5B 模型对整片已识别字幕纠错补标点。
+    // 与「生成字幕」成对出现：入队生成字幕时同时排一条优化任务（等待识别完成后执行），
+    // 识别完成 → 优化自动上马；识别被取消 → 配对的优化任务一并移除
+    Polish // 优化字幕（AI 校对）
 };
 
 inline QString taskOpName(TaskOp op)
 {
     switch (op) {
     case TaskOp::Subtitle:
-        return QStringLiteral("生成字幕");
+        return QStringLiteral("识别字幕");
     case TaskOp::Clip:
         return QStringLiteral("检测断点");
     case TaskOp::Silence:
@@ -37,6 +41,8 @@ inline QString taskOpName(TaskOp op)
         return QStringLiteral("AI打关键词");
     case TaskOp::AiDetect:
         return QStringLiteral("AI断点识别");
+    case TaskOp::Polish:
+        return QStringLiteral("优化字幕");
     }
     return QString();
 }
@@ -44,7 +50,8 @@ inline QString taskOpName(TaskOp op)
 // 该任务是否是有意义的“批量工作”（决定互斥/总数/自动执行参与）
 inline bool isBatchOp(TaskOp op)
 {
-    return op == TaskOp::Subtitle || op == TaskOp::Clip || op == TaskOp::Silence;
+    return op == TaskOp::Subtitle || op == TaskOp::Clip || op == TaskOp::Silence
+           || op == TaskOp::Polish;
 }
 
 // 任务状态（中文直接用于界面展示）

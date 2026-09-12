@@ -4,6 +4,8 @@
 
 #include <QColor>
 #include <QComboBox>
+#include <QDropEvent>
+#include <algorithm>
 #include <QEvent>
 #include <QFileInfo>
 #include <QFontMetrics>
@@ -55,7 +57,7 @@ TaskQueuePanel::TaskQueuePanel(TaskManager *manager, QWidget *parent)
     // 操作类型 + 提示 + 加队入口（提示文字在中间自动伸缩，按钮与下拉框同宽风格）
     auto *row1 = new QHBoxLayout;
     m_opCombo = new QComboBox(this);
-    m_opCombo->addItems({QStringLiteral("生成字幕"), QStringLiteral("检测断点(段落)"),
+    m_opCombo->addItems({QStringLiteral("识别字幕"), QStringLiteral("检测断点(段落)"),
                          QStringLiteral("分析静音")});
     m_opCombo->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed); // 不再整行拉伸
     m_opCombo->setSizeAdjustPolicy(QComboBox::AdjustToContents);
@@ -86,6 +88,15 @@ TaskQueuePanel::TaskQueuePanel(TaskManager *manager, QWidget *parent)
     m_table->setAlternatingRowColors(true);
     m_table->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff); // 比例列铺满，不出现右侧空滚动区
     m_table->installEventFilter(this); // 尺寸变化时按比例重排列宽
+    // 拖拽排序：拖动排队中的任务行到目标位置调整优先级（Drop 事件在 eventFilter 里接管）
+    m_table->setDragEnabled(true);
+    m_table->setAcceptDrops(true);
+    m_table->viewport()->setAcceptDrops(true);
+    m_table->setDragDropOverwriteMode(false);
+    m_table->setDropIndicatorShown(true);
+    m_table->setDragDropMode(QAbstractItemView::DragDrop);
+    m_table->setDefaultDropAction(Qt::MoveAction);
+    m_table->viewport()->installEventFilter(this);
     lay->addWidget(m_table, 1);
 
     // 尺寸连续变化后收尾再排一次，保证列宽/折行即时铺满、不残留右侧空白
@@ -112,33 +123,30 @@ TaskQueuePanel::TaskQueuePanel(TaskManager *manager, QWidget *parent)
                     }
                 }
                 QMenu menu(this);
-                QAction *removeAct =
-                    menu.addAction(QStringLiteral("移除所选任务"));
-                removeAct->setEnabled(selCount > 0);
+                QAction *cancelSelAct =
+                    menu.addAction(QStringLiteral("取消所选任务（进行中的立即终止）"));
+                cancelSelAct->setEnabled(selCount > 0);
                 QAction *clearAct = menu.addAction(QStringLiteral("清空已完成"));
                 clearAct->setEnabled(anyFinished);
                 menu.addSeparator();
                 QAction *startAct = menu.addAction(QStringLiteral("开始执行"));
                 startAct->setEnabled(!running && anyQueued);
-                QAction *cancelAct = menu.addAction(QStringLiteral("取消执行"));
-                cancelAct->setEnabled(running);
                 const QAction *chosen = menu.exec(m_table->viewport()->mapToGlobal(pos));
                 if (!chosen)
                     return;
-                if (chosen == removeAct) {
+                if (chosen == cancelSelAct) {
                     QList<int> ids;
                     const auto rows = m_table->selectionModel()->selectedRows();
                     for (const QModelIndex &ix : rows) {
                         if (QTableWidgetItem *it = m_table->item(ix.row(), 0))
                             ids << it->data(Qt::UserRole).toInt();
                     }
-                    m_mgr->removeTasks(ids);
+                    for (int id : ids)
+                        m_mgr->cancelTask(id); // 排队=移除；正在执行=杀进度后继续队列
                 } else if (chosen == clearAct) {
                     m_mgr->clearFinished();
                 } else if (chosen == startAct) {
                     m_mgr->start();
-                } else if (chosen == cancelAct) {
-                    m_mgr->cancel();
                 }
             });
 
@@ -251,6 +259,38 @@ bool TaskQueuePanel::eventFilter(QObject *obj, QEvent *event)
         if (m_relayoutTimer)
             m_relayoutTimer->start(50); // 布局落定后再收尾一次，避免残留空白
         return false;
+    }
+    // 视口拖放：接管 Drop，把选中任务移动到落点行，实现拖拽调优先级
+    if (obj == m_table->viewport()) {
+        if (event->type() == QEvent::DragEnter || event->type() == QEvent::DragMove) {
+            event->accept();
+            return true;
+        }
+        if (event->type() == QEvent::Drop) {
+            auto *de = static_cast<QDropEvent *>(event);
+            const QPoint pos = de->position().toPoint();
+            QTableWidgetItem *item = m_table->itemAt(pos);
+            int targetRow = m_table->rowCount(); // 空白处 → 移到末尾
+            if (item) {
+                targetRow = item->row();
+                const QRect r = m_table->visualItemRect(item);
+                if (pos.y() > r.center().y())
+                    ++targetRow; // 落点在该行下半部 → 插到它之后
+            }
+            QList<int> ids;
+            const auto rows = m_table->selectionModel()->selectedRows();
+            QList<int> sortedRows;
+            for (const QModelIndex &ix : rows)
+                sortedRows << ix.row();
+            std::sort(sortedRows.begin(), sortedRows.end());
+            for (int r : sortedRows) {
+                if (QTableWidgetItem *it = m_table->item(r, 0))
+                    ids << it->data(Qt::UserRole).toInt();
+            }
+            if (!ids.isEmpty())
+                m_mgr->moveTasks(ids, targetRow);
+            return true; // 吞掉默认移动行为，由 TaskManager 统一重排
+        }
     }
     return QWidget::eventFilter(obj, event);
 }

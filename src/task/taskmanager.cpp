@@ -4,10 +4,13 @@
 #include "clipdetector.h"
 #include "clipstore.h"
 #include "cliplabeler.h"
+#include "llmutils.h"
 #include "logger.h"
+#include "settingsdialog.h"
 #include "silencedetector.h"
 #include "subtitlestore.h"
 #include "summarygenerator.h"
+#include "textpolisher.h"
 #include "whisperengine.h"
 
 #include <QElapsedTimer>
@@ -79,6 +82,17 @@ void TaskManager::addTasks(const QStringList &paths, TaskOp op, const QString &a
         item.arg = arg;
         m_tasks.append(item);
         ++added;
+        // 成对任务：加入「识别字幕」时同时排一条「优化字幕」(AI 校对)，识别完成才执行。
+        // 优化不可用(未开自动校对/缺 1.5B 模型)或已有配对任务时不重复排。
+        if (op == TaskOp::Subtitle && polishAvailable() && !hasQueuedPolishFor(p)) {
+            TaskItem polish;
+            polish.id = m_nextId++;
+            polish.path = p;
+            polish.op = TaskOp::Polish;
+            polish.state = queued;
+            polish.info = QStringLiteral("等待识别完成…");
+            m_tasks.append(polish);
+        }
     }
     if (added == 0) {
         if (skipped > 0)
@@ -226,9 +240,10 @@ void TaskManager::processNext()
         abortRest();
         return;
     }
-    // 被“等字幕完整”卡住的总结任务：说明补一句等待提示（界面可见，不结束队列）
+    // 被“等字幕完整”卡住的总结/优化任务：说明补一句等待提示（界面可见，不结束队列）
     for (const TaskItem &t : m_tasks)
-        if (t.state == TaskState::queued() && t.op == TaskOp::Summary
+        if (t.state == TaskState::queued()
+            && (t.op == TaskOp::Summary || t.op == TaskOp::Polish)
             && hasPendingSubtitleFor(t.path))
             setStatus(t.id, TaskState::queued(),
                       QStringLiteral("等待该视频字幕识别完整…"));
@@ -240,7 +255,8 @@ void TaskManager::processNext()
         anyQueued = true;
         if (t.live)
             continue;
-        if (t.op == TaskOp::Summary && hasPendingSubtitleFor(t.path))
+        if ((t.op == TaskOp::Summary || t.op == TaskOp::Polish)
+            && hasPendingSubtitleFor(t.path))
             continue; // 字幕未完整：留在队列等
         runnableId = t.id;
         break;
@@ -297,6 +313,9 @@ void TaskManager::runTask(int id)
     case TaskOp::AiDetect:
         beginAiDetect(item);
         break;
+    case TaskOp::Polish:
+        beginPolish(item);
+        break;
     }
 }
 
@@ -304,8 +323,11 @@ void TaskManager::beginSubtitle(const TaskItem &item)
 {
     const int id = item.id;
     const QString path = item.path;
+    // 引擎实例先建好并挂到成员：cancelTask 需要能对在跑的识别发取消请求（杀进度）
+    m_subEngine = createWhisperEngine();
+    m_subCancelRequested.store(false); // 引擎 runRange 入口会重置自身标志，取消与否须在此另记一份
     // 重活放入后台线程：ffmpeg 探测时长 + 引擎生成，结束后把结果传回 GUI 线程
-    const auto future = QtConcurrent::run([this, id, path]() {
+    const auto future = QtConcurrent::run([this, id, path, engine = m_subEngine]() {
         const qint64 dur = fetchDurationMs(path);
         if (dur <= 0) {
             QMetaObject::invokeMethod(
@@ -317,7 +339,6 @@ void TaskManager::beginSubtitle(const TaskItem &item)
                 Qt::QueuedConnection);
             return;
         }
-        WhisperEngine *engine = createWhisperEngine();
         // 流水线：识别一条就往 GUI 推一次(节流)，播放画面"边识别边叠加"，
         // 后台识别进度天然跑在播放进度之前，观感即字幕先于语音到达
         QVector<Subtitle::Cue> partial;
@@ -342,11 +363,24 @@ void TaskManager::beginSubtitle(const TaskItem &item)
                 lastPush = now;
                 emitSubtitlePartial(path, partial);
             });
-        delete engine;
-        const int n = cues.size();
+        // 取消：run 中途被 requestCancel 打断 → 丢弃全部进度（含已流式写入的部分条目），
+        // 并移除配对的「优化字幕」任务（它不该去优化半截字幕）
+        const bool cancelled = m_subCancelRequested || engine->cancelRequested();
+        if (cancelled)
+            partial.clear();
         QMetaObject::invokeMethod(
             this,
-            [this, id, path, cues, n]() {
+            [this, id, path, engine, cues, cancelled]() {
+                if (m_subEngine == engine)
+                    m_subEngine = nullptr;
+                delete engine;
+                if (cancelled) {
+                    SubtitleStore::instance().removeCues(path);
+                    removePolishSiblings(path);
+                    finishCancelled(id, QStringLiteral("用户取消，已丢弃识别进度"));
+                    return;
+                }
+                const int n = cues.size();
                 if (n > 0)
                     SubtitleStore::instance().setCues(path, cues);
                 finishTask(id, n > 0,
@@ -384,10 +418,19 @@ void TaskManager::beginSilence(const TaskItem &item)
                 [this](const QString &p, const QVector<SilenceRange> &ranges,
                        bool cancelled, const QString &error) {
                     const int rid = m_runningId;
+                    // 守卫：回调只认“正在运行的静音任务”（取消后迟到的信号不误伤下一任务）
+                    if (rid < 0 || taskIndex(rid) < 0
+                        || m_tasks.at(taskIndex(rid)).op != TaskOp::Silence)
+                        return;
                     if (cancelled) {
-                        setStatus(rid, TaskState::cancelled(), QStringLiteral("用户取消"));
-                        m_cancelled = true;
-                        finishTask(rid, false, QStringLiteral("已取消"));
+                        if (m_taskCancelActive) {
+                            m_taskCancelActive = false;
+                            finishCancelled(rid, QStringLiteral("用户取消，已终止分析"));
+                        } else {
+                            // 整队取消：标记后走 processNext → abortRest 收尾
+                            m_cancelled = true;
+                            finishCancelled(rid, QStringLiteral("已取消"));
+                        }
                         return;
                     }
                     if (!error.isEmpty()) {
@@ -414,8 +457,9 @@ void TaskManager::beginClip(const TaskItem &item)
     }
     // 段落断点只依赖字幕文本，纯计算，放入后台线程避免卡界面
     const QVector<Subtitle::Cue> cues = SubtitleStore::instance().cues(path);
-    const auto future = QtConcurrent::run([this, id, path, cues]() {
-        const QVector<Clip> clips = detectKeywordClips(path, cues, {});
+    const QStringList keywords = QStringList{item.arg}; // 空串=按段落空档自动切分
+    const auto future = QtConcurrent::run([this, id, path, cues, keywords]() {
+        const QVector<Clip> clips = detectKeywordClips(path, cues, keywords);
         const int n = clips.size();
         QMetaObject::invokeMethod(
             this,
@@ -440,16 +484,21 @@ void TaskManager::beginSummary(const TaskItem &item)
         m_summaryGen = new SummaryGenerator(this);
         connect(m_summaryGen, &SummaryGenerator::stateChanged, this,
                 [this](const QString &info) {
-                    setStatus(m_runningId, TaskState::running(), info);
+                    setStatus(runningIdIfOp(TaskOp::Summary), TaskState::running(), info);
                 });
         connect(m_summaryGen, &SummaryGenerator::finished, this,
                 [this](const QString &, const QString &markdown) {
-                    const int rid = m_runningId;
+                    const int rid = runningIdIfOp(TaskOp::Summary);
+                    if (rid < 0)
+                        return; // 已被取消/收尾：迟到信号忽略
                     finishTask(rid, true, QStringLiteral("已生成总结"), markdown);
                 });
         connect(m_summaryGen, &SummaryGenerator::failed, this,
                 [this](const QString &, const QString &reason) {
-                    finishTask(m_runningId, false, reason);
+                    const int rid = runningIdIfOp(TaskOp::Summary);
+                    if (rid < 0)
+                        return;
+                    finishTask(rid, false, reason);
                 });
     }
     const QVector<Subtitle::Cue> cues = SubtitleStore::instance().cues(path);
@@ -469,11 +518,15 @@ void TaskManager::beginClipLabel(const TaskItem &item)
         m_labeler = new ClipLabeler(this);
         connect(m_labeler, &ClipLabeler::stateChanged, this,
                 [this](const QString &info) {
-                    setStatus(m_runningId, TaskState::running(), info);
+                    setStatus(runningIdIfOp(TaskOp::ClipLabel), TaskState::running(), info);
                 });
         connect(m_labeler, &ClipLabeler::finished, this,
                 [this](const QString &p, const QVector<QString> &labels) {
-                    const int rid = m_runningId;
+                    const int rid = runningIdIfOp(TaskOp::ClipLabel);
+                    if (rid < 0) {
+                        m_clipStartSnapshot.clear();
+                        return; // 已被取消/收尾：迟到信号忽略
+                    }
                     QVector<Clip> cur = ClipStore::instance().clips(p);
                     int labeled = 0;
                     for (Clip &c : cur) {
@@ -494,7 +547,10 @@ void TaskManager::beginClipLabel(const TaskItem &item)
         connect(m_labeler, &ClipLabeler::failed, this,
                 [this](const QString &, const QString &reason) {
                     m_clipStartSnapshot.clear();
-                    finishTask(m_runningId, false, reason);
+                    const int rid = runningIdIfOp(TaskOp::ClipLabel);
+                    if (rid < 0)
+                        return;
+                    finishTask(rid, false, reason);
                 });
     }
     const QVector<Clip> clips = ClipStore::instance().clips(path);
@@ -552,11 +608,13 @@ void TaskManager::beginAiDetect(const TaskItem &item)
         m_clipDetector = new AiClipDetector(this);
         connect(m_clipDetector, &AiClipDetector::stateChanged, this,
                 [this](const QString &info) {
-                    setStatus(m_runningId, TaskState::running(), info);
+                    setStatus(runningIdIfOp(TaskOp::AiDetect), TaskState::running(), info);
                 });
         connect(m_clipDetector, &AiClipDetector::finished, this,
                 [this](const QString &p, const QVector<QPair<qint64, QString>> &boundaries) {
-                    const int rid = m_runningId;
+                    const int rid = runningIdIfOp(TaskOp::AiDetect);
+                    if (rid < 0)
+                        return; // 已被取消/收尾：迟到信号忽略
                     QVector<Clip> clips;
                     clips.reserve(boundaries.size());
                     for (const auto &b : boundaries) {
@@ -574,7 +632,10 @@ void TaskManager::beginAiDetect(const TaskItem &item)
                 });
         connect(m_clipDetector, &AiClipDetector::failed, this,
                 [this](const QString &, const QString &reason) {
-                    finishTask(m_runningId, false, reason);
+                    const int rid = runningIdIfOp(TaskOp::AiDetect);
+                    if (rid < 0)
+                        return;
+                    finishTask(rid, false, reason);
                 });
     }
     if (!SubtitleStore::instance().hasCues(path)) {
@@ -585,8 +646,227 @@ void TaskManager::beginAiDetect(const TaskItem &item)
     m_clipDetector->detectAsync(path, SubtitleStore::instance().cues(path), item.arg);
 }
 
+// ---- 优化字幕（AI 校对）成对任务 ----
+
+bool TaskManager::polishAvailable() const
+{
+    return AppSettings::autoPolishSubtitles() && LlmUtils::locateLlamaCli().isEmpty() == false
+           && QFileInfo::exists(LlmUtils::locateLlamaCli())
+           && LlmUtils::locateGguf(AppSettings::polishModelPath(),
+                                   QStringList{QStringLiteral("1.5b")})
+                  .isEmpty() == false;
+}
+
+bool TaskManager::hasQueuedPolishFor(const QString &path) const
+{
+    for (const TaskItem &t : m_tasks)
+        if (t.path == path && t.op == TaskOp::Polish
+            && (t.state == TaskState::queued() || t.state == TaskState::running()))
+            return true;
+    return false;
+}
+
+void TaskManager::beginPolish(const TaskItem &item)
+{
+    const int id = item.id;
+    const QString path = item.path;
+    const QVector<Subtitle::Cue> cues = SubtitleStore::instance().cues(path);
+    if (cues.isEmpty()) {
+        finishTask(id, false, QStringLiteral("没有可优化的字幕"));
+        return;
+    }
+    if (!m_polisher) {
+        m_polisher = new TextPolisher(this);
+        // 每块流程结束推进一次；被 stop/cancelFor 作废的块不发信号，由取消路径直接收尾
+        connect(m_polisher, &TextPolisher::chunkFinished, this, [this](const QString &p) {
+            if (m_polishTaskId < 0 || m_polishTaskId != m_runningId)
+                return; // 已取消/已收尾/已切到别的任务：迟到信号忽略
+            runPolishNext();
+        });
+    }
+    if (!m_polisher->available()) {
+        finishTask(id, false, QStringLiteral("AI 优化不可用（缺 llama-cli 或 1.5B 模型）"));
+        return;
+    }
+    // 整片分块（30 条/块，与实时校对口径一致），逐块串行执行
+    constexpr int kChunk = 30;
+    m_polishQueue.clear();
+    for (int i = 0; i < cues.size(); i += kChunk)
+        m_polishQueue.append(cues.mid(i, kChunk));
+    m_polishTaskId = id;
+    m_polishCueCount = cues.size();
+    m_polishBlockDone = 0;
+    m_polishBlockTotal = m_polishQueue.size();
+    runPolishNext(); // 状态文案由 runPolishNext 按块刷新
+}
+
+void TaskManager::runPolishNext()
+{
+    if (m_polishQueue.isEmpty()) {
+        const int id = m_polishTaskId;
+        m_polishTaskId = -1;
+        finishTask(id, true, QStringLiteral("已优化 %1 条字幕").arg(m_polishCueCount));
+        return;
+    }
+    const QVector<Subtitle::Cue> chunk = m_polishQueue.takeFirst();
+    ++m_polishBlockDone;
+    if (m_runningId >= 0) {
+        const int idx = taskIndex(m_runningId);
+        if (idx >= 0 && m_tasks.at(idx).op == TaskOp::Polish)
+            setStatus(m_runningId, TaskState::running(),
+                      QStringLiteral("AI 优化字幕(块 %1/%2)…")
+                          .arg(m_polishBlockDone)
+                          .arg(m_polishBlockTotal));
+    }
+    const int pid = m_polishTaskId;
+    const int pidx = pid >= 0 ? taskIndex(pid) : -1;
+    if (pidx >= 0)
+        m_polisher->polishAsync(m_tasks.at(pidx).path, chunk);
+}
+
+// ---- 单任务取消：杀进度 ----
+
+void TaskManager::cancelTask(int id)
+{
+    const int idx = taskIndex(id);
+    if (idx < 0)
+        return;
+    const TaskItem item = m_tasks.at(idx);
+    if (item.live)
+        return; // 监视行走 removeTasks（主窗口负责停实时识别）
+
+    if (item.state != TaskState::running()) {
+        removeTasks({id}); // 排队中的任务：直接移除
+        return;
+    }
+
+    // 正在执行：按类型杀进度
+    switch (item.op) {
+    case TaskOp::Subtitle:
+        // 引擎在窗口间检查取消标志并停止后续窗口；run 返回后由 beginSubtitle 的
+        // 收尾逻辑统一丢弃进度、清配对优化任务并 finishCancelled
+        m_subCancelRequested.store(true); // 引擎入口会重置自身标志，故另记一份
+        if (m_subEngine)
+            m_subEngine->requestCancel();
+        setStatus(id, TaskState::running(), QStringLiteral("正在终止识别…"));
+        return;
+    case TaskOp::Silence:
+        m_taskCancelActive = true;
+        if (m_detector)
+            m_detector->cancel();
+        return; // detector finished(cancelled) 回调里 finishCancelled
+    case TaskOp::Summary:
+        if (m_summaryGen)
+            m_summaryGen->stop();
+        finishCancelled(id, QStringLiteral("用户取消"));
+        return;
+    case TaskOp::ClipLabel:
+        if (m_labeler)
+            m_labeler->stop();
+        m_clipStartSnapshot.clear();
+        finishCancelled(id, QStringLiteral("用户取消"));
+        return;
+    case TaskOp::AiDetect:
+        if (m_clipDetector)
+            m_clipDetector->stop();
+        finishCancelled(id, QStringLiteral("用户取消"));
+        return;
+    case TaskOp::Polish:
+        m_polishTaskId = -1;
+        m_polishQueue.clear();
+        if (m_polisher)
+            m_polisher->cancelFor(item.path); // 在跑的 llama 作废、排队块丢弃
+        finishCancelled(id, QStringLiteral("用户取消，已丢弃优化进度"));
+        return;
+    case TaskOp::Clip:
+        // 纯文本计算、秒级完成：无法也无须中途终止，等它自然结束
+        Logger::instance().info(QStringLiteral("断点检测为快速计算，等待其完成（不可终止）"));
+        return;
+    }
+}
+
+void TaskManager::removePolishSiblings(const QString &path)
+{
+    bool changed = false;
+    for (int i = m_tasks.size() - 1; i >= 0; --i) {
+        const TaskItem &t = m_tasks.at(i);
+        if (t.path == path && t.op == TaskOp::Polish && t.state == TaskState::queued()) {
+            m_tasks.removeAt(i);
+            changed = true;
+        }
+    }
+    if (changed)
+        emit tasksChanged();
+}
+
+int TaskManager::runningIdIfOp(TaskOp op) const
+{
+    const int rid = m_runningId;
+    const int idx = rid >= 0 ? taskIndex(rid) : -1;
+    if (idx < 0 || m_tasks.at(idx).op != op)
+        return -1;
+    return rid;
+}
+
+void TaskManager::finishCancelled(int id, const QString &message)
+{
+    const int idx = taskIndex(id);
+    if (idx < 0)
+        return;
+    TaskItem &item = m_tasks[idx];
+    item.state = TaskState::cancelled();
+    item.info = message;
+    ++m_done;
+    emit taskChanged(id);
+    emit logMessage(QStringLiteral("%1 · %2：%3")
+                        .arg(taskOpName(item.op))
+                        .arg(QFileInfo(item.path).fileName())
+                        .arg(message));
+    emit taskCompleted(id, item.path, item.op, false, message, QString());
+    m_runningId = -1;
+    processNext();
+}
+
+// ---- 拖拽排序 ----
+
+void TaskManager::moveTasks(const QList<int> &ids, int targetRow)
+{
+    // 只允许移动“排队中”的任务（运行中/live 固定不动），保持用户拖拽的相对顺序
+    QList<TaskItem> moved;
+    for (int id : ids) {
+        const int idx = taskIndex(id);
+        if (idx < 0)
+            continue;
+        if (m_tasks.at(idx).state == TaskState::queued() && !m_tasks.at(idx).live)
+            moved.append(m_tasks.at(idx));
+    }
+    if (moved.isEmpty())
+        return;
+    const int movedBeforeTarget = [this, &ids, targetRow]() {
+        int n = 0;
+        for (int r = 0; r < targetRow && r < m_tasks.size(); ++r)
+            if (ids.contains(m_tasks.at(r).id))
+                ++n;
+        return n;
+    }();
+    for (const TaskItem &t : moved) {
+        const int idx = taskIndex(t.id);
+        if (idx >= 0)
+            m_tasks.removeAt(idx);
+    }
+    // 插入点 = 目标行(扣除随移动前移的行数)；不得插到运行中任务之前
+    int insertAt = qBound(0, targetRow - movedBeforeTarget, m_tasks.size());
+    const int runningIdx = taskIndex(m_runningId);
+    if (runningIdx >= 0)
+        insertAt = qMax(insertAt, runningIdx + 1);
+    for (int i = 0; i < moved.size(); ++i)
+        m_tasks.insert(qMin(insertAt + i, m_tasks.size()), moved.at(i));
+    emit tasksChanged();
+    Logger::instance().info(QStringLiteral("已调整 %1 个任务的优先级").arg(moved.size()));
+}
+
 void TaskManager::finishTask(int id, bool ok, const QString &message,
-                             const QString &resultText)
+                    const QString &resultText)
 {
     const int idx = taskIndex(id);
     if (idx < 0)

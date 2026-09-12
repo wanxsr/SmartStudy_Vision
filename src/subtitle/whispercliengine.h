@@ -20,6 +20,7 @@ public:
 
     void requestCancel() override { m_cancel.store(true); }
     void resetCancel() override { m_cancel.store(false); }
+    bool cancelRequested() const override { return m_cancel.load(); }
 
     QVector<Subtitle::Cue> run(const QString &mediaPath, qint64 durationMs,
                                const ProgressFn &progress, const CueFn &onCue) override;

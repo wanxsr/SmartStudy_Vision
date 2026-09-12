@@ -116,8 +116,6 @@ private:
     void startSilenceDetection(const QString &path);
     void onSilenceSkipToggle(bool on);
     void revertSmartSilenceToggle(); // 关闭面板与菜单的“自动去静音”开关
-    void onSilenceDetectionFinished(const QString &path, const QVector<SilenceRange> &ranges,
-                                    bool cancelled, const QString &error);
     void updateStatusBadge();
 
     QWidget *makePlaceholder(const QString &objectName, const QString &text) const;
@@ -142,14 +140,12 @@ private:
     ClipManagerWidget *m_clipMgr = nullptr;
     ClipListPanel *m_clipPanel = nullptr;
     SilencePanelWidget *m_silencePanel = nullptr;
-    SilenceDetector *m_silenceDetector = nullptr;
     TaskManager *m_taskMgr = nullptr;
     TaskQueuePanel *m_taskQueuePanel = nullptr;
     LiveSubtitleController *m_liveSub = nullptr;
     TextPolisher *m_polisher = nullptr;   // 字幕 LLM 校对（整片识别完毕后分块后台）
     VideoSummaryWidget *m_summaryWidget = nullptr; // 内容总结（本地 LLM）
     void polishSubtitles(const QString &path); // 取该视频全片字幕分块交给校对器
-    bool m_silenceBusy = false;
     bool m_autoSkipPending = false; // 开启自动去静音时等待自动分析结果后再启用
     QMenu *m_recentMenu = nullptr;
     QStringList m_recentPaths;

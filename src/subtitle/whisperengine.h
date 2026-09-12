@@ -38,6 +38,8 @@ public:
                                             const CueFn &onCue = {}) = 0;
     virtual void requestCancel() = 0;
     virtual void resetCancel() = 0;
+    // 是否已请求取消（run 返回后仍可查询，供调用方区分“失败”与“被取消”）
+    virtual bool cancelRequested() const = 0;
 
 protected:
     QString m_modelPath;

@@ -30,6 +30,9 @@ public:
 
 signals:
     void polished(const QString &videoPath); // 校对结果已写回存储
+    // 每块校对流程结束（无论成功/行对齐失败都会发；被 stop/cancelFor 作废的不发）。
+    // 供任务队列按块计数推进“优化字幕”任务。
+    void chunkFinished(const QString &videoPath);
 
 private:
     struct Job
