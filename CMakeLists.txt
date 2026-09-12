@@ -78,6 +78,8 @@ set(PROJECT_SOURCES
         src/silence/silencedetector.h
         src/silence/silencewidgets.cpp
         src/silence/silencewidgets.h
+        src/app/fontlibrary.cpp
+        src/app/fontlibrary.h
         src/fx/denoisepreset.cpp
         src/fx/denoisepreset.h
         src/fx/videoenhancer.cpp

@@ -2,6 +2,7 @@
 
 #include "logger.h"
 #include "settingsdialog.h"
+#include "fontlibrary.h"
 #include "silencedetector.h"
 #include "denoisepreset.h"
 #include "silencestore.h"
@@ -61,6 +62,14 @@ QString escapeFilterPath(QString path)
     return path.replace(QLatin1Char(':'), QStringLiteral("\\\\:"));
 }
 
+// 单引号包裹的滤镜参数值用**单层**转义：引号内的 '\\:' 会被拆成"字面反斜杠+分隔符"
+// （实测 fontsdir='D\\:/...' 解析失败），'\:' 才能正确表达字面冒号。
+QString escapeFilterPathQuoted(QString path)
+{
+    path.replace(QLatin1Char('\\'), QLatin1Char('/'));
+    return path.replace(QLatin1Char(':'), QStringLiteral("\\:"));
+}
+
 // 把 QColor 转成 ASS 的 &HBBGGRR 颜色（libass ForceStyle 用，红蓝通道互换）
 QString assColor(const QColor &c)
 {
@@ -101,13 +110,19 @@ QString burnStyleSuffix(const QString &ff, const QString &src)
     const QString family = AppSettings::subtitleFontFamily().isEmpty()
                                ? QStringLiteral("sans-serif")
                                : AppSettings::subtitleFontFamily();
-    return QStringLiteral(":force_style='FontName=%1,FontSize=%2,PrimaryColour=%3,"
-                          "Bold=%4,Outline=0,Shadow=0,MarginV=%5'")
-        .arg(family)
-        .arg(fontSize)
-        .arg(assColor(AppSettings::subtitleTextColor()))
-        .arg(AppSettings::subtitleWeight() >= 700 ? 1 : 0)
-        .arg(marginV);
+    QString suffix = QStringLiteral(":force_style='FontName=%1,FontSize=%2,PrimaryColour=%3,"
+                                    "Bold=%4,Outline=0,Shadow=0,MarginV=%5'")
+                         .arg(family)
+                         .arg(fontSize)
+                         .arg(assColor(AppSettings::subtitleTextColor()))
+                         .arg(AppSettings::subtitleWeight() >= 600 ? 1 : 0)
+                         .arg(marginV);
+    // 内置字体只在 Qt 进程内注册，libass（ffmpeg 子进程）看不见——用 fontsdir
+    // 把 tools/fonts 目录喂给它，按 FontName 匹配，确保烧录字体与设置一致
+    const QString fdir = FontLibrary::fontDir();
+    if (!fdir.isEmpty())
+        suffix += QStringLiteral(":fontsdir='%1'").arg(escapeFilterPathQuoted(fdir));
+    return suffix;
 }
 
 // 按静音区间反推要保留的画面段；每段向内缩 marginMs，过短段落并入静音

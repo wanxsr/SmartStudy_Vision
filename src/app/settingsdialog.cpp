@@ -1,5 +1,7 @@
 #include "settingsdialog.h"
 
+#include "fontlibrary.h"
+
 #include <QCheckBox>
 #include <QColorDialog>
 #include <QComboBox>
@@ -41,7 +43,13 @@ int subtitleFontSize()
 QString subtitleFontFamily()
 {
     QSettings s;
-    return s.value(QStringLiteral("subtitle/fontFamily")).toString();
+    QString v = s.value(QStringLiteral("subtitle/fontFamily")).toString().trimmed();
+    // 旧白名单里的系统版权字体（微软雅黑等）烧录进导出视频分发有侵权风险 → 迁移到内置免费字体
+    if (FontLibrary::isRiskyLegacy(v))
+        v.clear();
+    if (v.isEmpty())
+        v = FontLibrary::defaultFamily();
+    return v;
 }
 
 QColor subtitleKeywordColor()
@@ -400,27 +408,31 @@ QWidget *SettingsDialog::makeSubtitlePage()
     auto *form = new QFormLayout(w);
     form->setContentsMargins(16, 16, 16, 16);
 
-    // 字体（字族）：只提供系统自带/免费可商用的常用字体，避免误选商用字体带来版权问题
+    // 字体（字族）：只保留**免费可商用**字体——系统预装的微软雅黑/宋体/黑体等为
+    // 方正/微软版权字体，烧录进导出视频分发有侵权风险，已整体移除。
+    // 内置 Noto Sans CJK SC（思源黑体同源，OFL 授权）随程序分发，开箱即用；
+    // 本机另装有思源/霞鹜/阿里普惠等免费字体时也会自动列出。
     m_fontFamily = AppSettings::subtitleFontFamily();
     {
         auto *fc = new QComboBox(w);
-        const QStringList whitelist{
-            QStringLiteral("微软雅黑"), QStringLiteral("黑体"),
-            QStringLiteral("宋体"),     QStringLiteral("楷体"),
-            QStringLiteral("仿宋"),     QStringLiteral("Arial"),
-            QStringLiteral("Segoe UI")};
+        QStringList whitelist = FontLibrary::safeFamilies();
+        if (whitelist.isEmpty())
+            whitelist << QStringLiteral("系统默认"); // 无内置字体时的兜底显示
         fc->addItems(whitelist);
         if (!m_fontFamily.isEmpty()) {
             if (whitelist.contains(m_fontFamily)) {
                 fc->setCurrentText(m_fontFamily);
             } else {
-                // 兼容旧配置：当前值不在白名单时临时加进列表，改动后即切换到白名单字体
+                // 兼容显示：当前值不在安全名单时临时加进列表，选中其他项后即切换
                 fc->insertItem(0, m_fontFamily);
             }
         }
         form->addRow(QStringLiteral("字体"), fc);
         connect(fc, &QComboBox::currentTextChanged, this,
-                [this](const QString &t) { m_fontFamily = t; updateFontPreview(); });
+                [this](const QString &t) {
+                    m_fontFamily = t == QStringLiteral("系统默认") ? QString() : t;
+                    updateFontPreview();
+                });
     }
 
     // 字号
@@ -512,11 +524,12 @@ QWidget *SettingsDialog::makeSubtitlePage()
     m_marginSpin->setValue(m_margin);
 
     m_weightCombo = new QComboBox(w);
-    m_weightCombo->addItems({QStringLiteral("常规"), QStringLiteral("半粗（默认）"),
-                             QStringLiteral("加粗")});
-    m_weightCombo->setCurrentIndex(m_weight == 400 ? 0 : m_weight == 700 ? 2 : 1);
+    // 中文字体没有独立的 600 字重（600/700 渲染相同），只提供常规/加粗两档
+    m_weightCombo->addItems({QStringLiteral("常规"),
+                             QStringLiteral("加粗（默认）")});
+    m_weightCombo->setCurrentIndex(m_weight >= 600 ? 1 : 0);
     connect(m_weightCombo, &QComboBox::currentIndexChanged, this, [this](int idx) {
-        m_weight = idx == 0 ? 400 : idx == 2 ? 700 : 600;
+        m_weight = idx == 1 ? 700 : 400;
         updateFontPreview();
     });
 
@@ -527,7 +540,10 @@ QWidget *SettingsDialog::makeSubtitlePage()
 
     form->addRow(QStringLiteral(""),
                  new QLabel(QStringLiteral("字幕底条默认全透明；描边/底条用于浅色画面下的可读性；"
-                                           "底部边距是额外留白（0=贴底）。"),
+                                           "底部边距是额外留白（0=贴底）。\n"
+                                           "字体列表仅含免费可商用字体（内置思源黑体系 + 本机已装的"
+                                           "免费字体），导出烧录字幕同样使用所选字体，无版权风险；"
+                                           "微软雅黑/宋体等系统字体因商用授权限制已移除。"),
                             w));
     updateFontPreview();
     return w;
@@ -769,7 +785,11 @@ int subtitleBottomMargin()
 int subtitleWeight()
 {
     QSettings s;
-    return clampRange(s.value(QStringLiteral("subtitle/weight"), 600).toInt(), 400, 700);
+    // 中文字体没有独立的 600 字重，600 与 700 渲染相同 → 旧默认值 600 归一为加粗（保持原观感）
+    int v = s.value(QStringLiteral("subtitle/weight"), 600).toInt();
+    if (v >= 600)
+        v = 700;
+    return clampRange(v, 400, 700);
 }
 
 int silenceKeepMarginMs()
