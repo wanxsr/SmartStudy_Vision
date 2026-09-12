@@ -825,8 +825,10 @@ void MainWindow::wireSubtitleSignals()
             [this](const QString &path) {
                 if (path.isEmpty() || !m_taskMgr)
                     return;
-                m_taskMgr->addTasks({path}, TaskOp::Summary);
+                // 先置“排队中”再入队：队列空闲时任务可能在 addTasks 内同步开跑并立刻
+                // 失败（如未配 Key），失败回调会展示错误——若之后才设“排队中”会覆盖错误
                 m_summaryWidget->setGenerating(true, QStringLiteral("排队中…"));
+                m_taskMgr->addTasks({path}, TaskOp::Summary);
                 if (const int qi = m_bottomTabs->indexOf(m_taskQueuePanel); qi >= 0)
                     m_bottomTabs->setCurrentIndex(qi); // 切到任务队列页，直观看到执行进度
             });
