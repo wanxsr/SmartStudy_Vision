@@ -179,8 +179,10 @@ void guidedChannel(const cv::Mat &I8, cv::Mat &out8, FxWorkspace &ws, int idx, i
     cv::resize(ws.aHalf8, ws.aFull8, I8.size(), 0, 0, cv::INTER_LINEAR);
     cv::resize(ws.bHalf8, ws.bFull8, I8.size(), 0, 0, cv::INTER_LINEAR);
 
-    // q = (a8*I + 128)/255 + b8（8U 整数近似，舍入补偿 128）
-    cv::multiply(ws.aFull8, I8, ws.m16, 1.0, CV_16S);
+    // q = (a8*I + 128)/255 + b8（8U 整数近似，舍入补偿 128）。
+    // 乘积必须用 32S 承载：a8*I8 最大 255×255=65025 超出 int16 上限，16S 会环绕成负数、
+    // 经 convertScaleAbs 取绝对值后强边缘亮侧被翻成近黑（白底课件文字边缘出暗斑）
+    cv::multiply(ws.aFull8, I8, ws.m16, 1.0, CV_32S);
     cv::convertScaleAbs(ws.m16, ws.q8, 1.0 / 255.0, 0.5);
     cv::add(ws.q8, ws.bFull8, out8, cv::noArray(), CV_8U);
 }
@@ -342,11 +344,14 @@ QImage apply(const QImage &src, const Options &opt)
     return img;
 }
 
-// 参数 → 等价 FFmpeg 滤镜串。映射与上面各段实现一一对应：
-//   vivid → eq=contrast/saturation（与 vivid 段的 100~125 / 100~150 同式）
-//   denoise → hqdn3d（引导滤波的近似；导出逐帧处理无时域参考，时域分量自然失效）
-//   tone → eq=gamma（与 tone 段的 γ 1.0~0.65 同式；CLAHE 无精确对应，不映射）
-//   sharpen → unsharp=5:5:amount（与 sharpen 段的 0.2~0.8 同式）
+// 参数 → FFmpeg 滤镜串（导出联动）。注意：这是**近似**映射，与播放端实现存在已知差异——
+//   vivid → eq=contrast/saturation：无播放端的软肩压缩（导出白底可推到 255 死白），
+//           且 eq 的 saturation 是 YUV 色度缩放、并非均值灰 lerp 的同式；
+//   denoise → hqdn3d：导出管线是流式的，**时域参数照常生效**（运动区会时域拖影），
+//           且无播放端的运动自适应与 alpha 混合，全量应用；
+//   tone → eq=gamma：暗部 lift 的近似（按 L=60 处提亮量反解 γ≈1−0.45s），CLAHE 无精确对应，不映射；
+//   sharpen → unsharp=5:5:amount：无播放端的 |diff|≤3 噪声门、色度不锐化（chroma_amount=0）、
+//           5×5 与播放端 7×7 高斯核频带不同。
 QString toFfmpegChain(const Options &opt)
 {
     const auto num = [](double v) { return QString::number(v, 'f', 2); };

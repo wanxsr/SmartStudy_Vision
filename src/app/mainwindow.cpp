@@ -79,6 +79,7 @@
 #include <QScrollBar>
 #include <QStatusBar>
 #include <QSplitter>
+#include <QPointer>
 #include <QTabBar>
 #include <QTabWidget>
 #include <QTreeWidget>
@@ -207,7 +208,12 @@ void MainWindow::closeEvent(QCloseEvent *event)
     if (m_knowledgeMerged && m_assistant) {
         m_assistant->detachKnowledge();
         m_knowledgeMerged = false;
+        if (m_hub)
+            m_hub->setParent(this); // detach 把所有权交还：收养回来，避免退出期泄漏
     }
+    // 作废在途的对话嵌帧抓帧（池线程捕获 this；不加此行，退出后线程仍会读成员并
+    // invokeMethod 打在半析构对象上——上一轮只中止了三条网络链路，漏了这条线程链路）
+    ++m_assistFrameGen;
     // 中止助手的在途请求：闲聊流式/意图解析/答疑的回调都捕获了 this，
     // 退出后若网络响应才到，会打在半析构的主窗口上（退出期崩溃）
     if (m_assistChatReply) {
@@ -1031,7 +1037,9 @@ void MainWindow::wireSubtitleSignals()
     connect(m_playerWidget, &VideoPlayerWidget::mediaLoaded, this,
             [this](const QString &path, qint64 dur) {
                 if (path.isEmpty())
-                    return;
+                return;
+                // 换视频作废在途的对话嵌帧抓帧（旧帧不再补进新对话上下文）
+                ++m_assistFrameGen;
                 // 视频绑定统一走 hub（转发 总览/卡片/知识点 三个子视图；知识点面板
                 // 依赖此绑定，否则「新增知识点」永远禁用）
                 m_hub->setVideo(path, dur);
@@ -2869,8 +2877,11 @@ void MainWindow::dispatchAssistantCommand(const AgentCommand &cmd)
         return;
     }
     if (action == QLatin1String("generate_doc")) {
-        enqueueKnowledgeDoc(path);
-        reply(QStringLiteral("正在检查缺失的知识材料并按需生成，完成后「知识文档」页自动更新。"));
+        // 无 Key/材料齐全/缺标签等"未入队"情形如实回进对话，不虚承诺"完成后自动更新"
+        const QString outcome = enqueueKnowledgeDoc(path);
+        reply(outcome.isEmpty()
+                  ? QStringLiteral("正在检查缺失的知识材料并按需生成，完成后「知识文档」页自动更新。")
+                  : outcome);
         return;
     }
     if (action == QLatin1String("frame")) {
@@ -2910,6 +2921,7 @@ void MainWindow::dispatchAssistantCommand(const AgentCommand &cmd)
     }
     if (action == QLatin1String("maintain")) {
         executeAssistantMaintain(cmd);
+        updateAssistantVideoHeader(); // 维护改了卡片/知识点计数：即时刷新助手顶部状态行
         return;
     }
 
@@ -2943,6 +2955,8 @@ void MainWindow::dispatchAssistantCommand(const AgentCommand &cmd)
         m_assistant->beginAgentMessage();
         m_assistant->setBusy(true, QStringLiteral("思考中…"));
         const int gen = ++m_assistChatGen;
+        // 提问时锁定视频：回答流式期间切走，完成回调的"切走不嵌帧"守卫才有真值可比
+        const QString chatVideo = m_playerWidget->currentFilePath();
         const QString prompt = QStringLiteral(
             "你是桌面应用「知映」的 AI 助手。知映是一款视频学习播放器，具备：字幕识别与编辑、"
             "内容总结、知识卡片、知识点、思维导图、术语网、AI 自动标签、答疑、字幕搜索、"
@@ -2953,14 +2967,14 @@ void MainWindow::dispatchAssistantCommand(const AgentCommand &cmd)
         params.maxNewTokens = 512;
         m_assistChatReply = LlmUtils::postChat(
             prompt, params,
-            [this, gen](const QString &full) {
+            [this, gen, chatVideo](const QString &full) {
                 if (gen != m_assistChatGen || !m_assistant)
                     return;
                 m_assistChatReply = nullptr;
                 m_assistant->finishAgentMessage(true, AssistantDialog::linkifyTimestamps(full));
                 m_assistant->setBusy(false, QString());
-                // 回答引用了时间点 → 自动嵌对应画面帧
-                attachAnswerFrames(m_playerWidget->currentFilePath(), full);
+                // 回答引用了时间点 → 自动嵌对应画面帧（按提问时的视频，切走即不嵌）
+                attachAnswerFrames(chatVideo, full);
             },
             [this, gen](const QString &err) {
                 if (gen != m_assistChatGen || !m_assistant)
@@ -3069,15 +3083,15 @@ void MainWindow::dispatchAssistantCommand(const AgentCommand &cmd)
 // 「生成/更新知识文档」：检查该视频缺失的知识材料并按需入队（已有材料不重跑）。
 // 总结→知识点→导图的自动链在任务完成后接力，因此总结缺失时只入队总结；
 // 已有总结而知识点/导图缺失时直接补。
-void MainWindow::enqueueKnowledgeDoc(const QString &path)
+QString MainWindow::enqueueKnowledgeDoc(const QString &path)
 {
     if (path.isEmpty()) {
         showStatusMessage(QStringLiteral("请先打开一个视频"), 4000);
-        return;
+        return QStringLiteral("请先打开一个视频");
     }
     if (!aiClipAvailable()) {
         showStatusMessage(QStringLiteral("生成知识材料需要在线 API Key（设置 → 在线 API）"), 5000);
-        return;
+        return QStringLiteral("生成知识材料需要在线 API Key（设置 → 在线 API）");
     }
     QString sum;
     qint64 sz = 0, mt = 0;
@@ -3091,7 +3105,7 @@ void MainWindow::enqueueKnowledgeDoc(const QString &path)
 
     if (hasSummary && hasCards && hasPoints && hasMap && hasKeyframes) {
         showStatusMessage(QStringLiteral("知识材料已齐全，文档已是最新"), 4000);
-        return;
+        return QStringLiteral("知识材料已齐全，文档已是最新");
     }
     QStringList missing;
     if (!hasSummary) {
@@ -3132,13 +3146,14 @@ void MainWindow::enqueueKnowledgeDoc(const QString &path)
         // 只差关键画面且没有可取帧的标签：没任务可加，如实说明而不是报"已加入"空清单
         showStatusMessage(
             QStringLiteral("知识材料已齐全；关键画面需先添加标签（断点）才有候选帧"), 5000);
-        return;
+        return QStringLiteral("知识材料已齐全；关键画面需先添加标签（断点）才有候选帧");
     }
     showStatusMessage(QStringLiteral("已加入生成任务：%1（完成后知识文档自动更新）")
                           .arg(missing.join(QStringLiteral("、"))),
                       6000);
     Logger::instance().info(QStringLiteral("知识文档生成编排：%1 — 缺 %2")
                                 .arg(QFileInfo(path).fileName(), missing.join(QStringLiteral("、"))));
+    return QString(); // 已入队
 }
 
 // 「高级编辑」：知识点管理表弹窗（非模态；批量增删改。日常维护走对话 maintain 指令）。
@@ -3442,35 +3457,39 @@ void MainWindow::grabAndAttachFrames(const QString &video, const QVector<qint64>
     const int gen = ++m_assistFrameGen;
     m_assistant->setBusy(true, QStringLiteral("正在截取画面…"));
     const QString dir = FrameGrabber::thumbDirFor(video);
-    QtConcurrent::run([this, gen, video, ff, ms, dir, announce]() {
+    // QPointer 守卫：退出期 MainWindow 析构后 self 变空，池线程不再触碰成员
+    QPointer<MainWindow> self = this;
+    QtConcurrent::run([self, gen, video, ff, ms, dir, announce]() {
         QVector<QPair<qint64, QString>> frames;
         for (qint64 t : ms) {
-            if (gen != m_assistFrameGen)
-                return; // 换视频/新一轮提问：作废
+            if (!self || gen != self->m_assistFrameGen)
+                return; // 换视频/新一轮提问/退出：作废
             const QString jpg = FrameGrabber::grabAt(ff, video, t, 480, dir);
             if (!jpg.isEmpty())
                 frames.append({t, jpg});
         }
+        if (!self)
+            return;
         QMetaObject::invokeMethod(
-            this,
-            [this, gen, video, frames, announce]() {
-                if (gen != m_assistFrameGen || !m_assistant)
+            self,
+            [self, gen, video, frames, announce]() {
+                if (gen != self->m_assistFrameGen || !self->m_assistant)
                     return;
-                m_assistant->setBusy(false, QString());
+                self->m_assistant->setBusy(false, QString());
                 if (frames.isEmpty()) {
                     if (announce)
-                        m_assistant->finishAgentMessage(false,
-                                                        QStringLiteral("画面截取失败"));
+                        self->m_assistant->finishAgentMessage(false,
+                                                              QStringLiteral("画面截取失败"));
                     return;
                 }
                 if (announce) {
                     const QString ts =
                         QStringList({ clipHms(frames.first().first) }).first();
-                    m_assistant->finishAgentMessage(
+                    self->m_assistant->finishAgentMessage(
                         true, QStringLiteral("已截取 [%1] 的画面（点击图片跳转到该时刻）：")
                                   .arg(ts));
                 }
-                m_assistant->appendAgentImages(frames);
+                self->m_assistant->appendAgentImages(frames);
             },
             Qt::QueuedConnection);
     });
@@ -3541,11 +3560,13 @@ void MainWindow::finishQaAnswerWithFrames(const QString &video, const QString &a
     const QString ff = MediaUtils::findFfmpeg();
     const QString dir = FrameGrabber::thumbDirFor(video);
     const qint64 durMs = m_playerWidget->durationMs();
-    QtConcurrent::run([this, gen, video, ff, msList, dir, durMs, answer]() {
+    // QPointer 守卫：退出期 MainWindow 析构后 self 变空，池线程不再触碰成员
+    QPointer<MainWindow> self = this;
+    QtConcurrent::run([self, gen, video, ff, msList, dir, durMs, answer]() {
         QHash<qint64, QString> frames; // 引用时刻ms → 缩略图路径（失败的帧静默跳过）
         for (qint64 t : msList) {
-            if (gen != m_assistFrameGen)
-                return; // 已被暂停/新对话作废
+            if (!self || gen != self->m_assistFrameGen)
+                return; // 已被暂停/新对话/退出作废
             // 引用是台词起点，板书/画面常稍后才出现：抓取点往后取半秒（与断点
             // 抓帧 start+0.5s 同口径），顺带避开 [00:00] 的片头黑帧（实测 989 字节近黑图）
             qint64 ct = t + 500;
@@ -3555,13 +3576,15 @@ void MainWindow::finishQaAnswerWithFrames(const QString &video, const QString &a
             if (!jpg.isEmpty())
                 frames.insert(t, jpg);
         }
+        if (!self)
+            return;
         QMetaObject::invokeMethod(
-            this,
-            [this, gen, answer, frames]() {
-                if (gen != m_assistFrameGen || !m_assistant)
+            self,
+            [self, gen, answer, frames]() {
+                if (gen != self->m_assistFrameGen || !self->m_assistant)
                     return;
-                m_assistant->finishAgentMessage(true, qaAnswerHtmlWithFrames(answer, frames));
-                m_assistant->setBusy(false, QString());
+                self->m_assistant->finishAgentMessage(true, qaAnswerHtmlWithFrames(answer, frames));
+                self->m_assistant->setBusy(false, QString());
             },
             Qt::QueuedConnection);
     });

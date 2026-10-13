@@ -2,6 +2,7 @@
 #include "assistantdialog.h"
 
 #include <QCloseEvent>
+#include <QDateTime>
 #include <QHBoxLayout>
 #include <QHideEvent>
 #include <QLabel>
@@ -179,9 +180,10 @@ QWidget *AssistantDialog::buildTitleBar()
     connect(m_pinBtn, &QToolButton::clicked, this, [this](bool checked) {
         m_pinned = checked;
         QSettings().setValue(QStringLiteral("assistant/alwaysOnTop"), m_pinned);
-        setWindowFlag(Qt::WindowStaysOnTopHint, m_pinned);
-        // 标记 hide/show 是置顶切换的固有过程：hideEvent 据此跳过"自动拆分知识面板"
+        // 先立标记再改窗口标志：setWindowFlag 内部经 setParent 路径会**同步**发一次
+        // 非自发 QHideEvent——标记设晚了防护完全罩不住，合并态点置顶会误拆知识面板
         m_pinFlip = true;
+        setWindowFlag(Qt::WindowStaysOnTopHint, m_pinned);
         hide(); // 窗口标志变更需重建原生窗口：闪一下是 Qt 的固有代价
         show();
         m_pinFlip = false;
@@ -238,10 +240,11 @@ void AssistantDialog::applyKnowledgeAttachedUi(bool attached)
         m_kbBtn->setChecked(attached);
     if (attached) {
         m_rightPlace->show();
-        if (width() < 960) {
-            setMinimumSize(960, 560);
+        // 合并态最小宽度无条件设置（此前只在"当前不足 960"分支里设：先拉宽再合并
+        // 仍可把窗口缩到右栏不可用）
+        setMinimumSize(960, 560);
+        if (width() < 960)
             resize(qMax(1120, width()), qMax(640, height()));
-        }
     } else {
         m_rightPlace->hide();
         if (width() > 640) {
@@ -349,10 +352,14 @@ QWidget *AssistantDialog::buildChatColumn(QWidget *parent)
     m_send->setFocusPolicy(Qt::NoFocus);
     // 忙碌中 = 暂停按钮（市面 AI 助手同款：生成可中途打断）
     connect(m_send, &QPushButton::clicked, this, [this] {
-        if (m_busy)
+        if (m_busy) {
+            m_stopGuardMs = QDateTime::currentMSecsSinceEpoch();
             emit stopRequested();
-        else
+        } else if (QDateTime::currentMSecsSinceEpoch() - m_stopGuardMs > 400) {
+            // 双击暂停的第二击会落在已变回「发送」的按钮上——400ms 内不转发送，
+            // 防止把生成期间打好的草稿误发出去
             sendCurrentInput();
+        }
     });
     inputRow->addWidget(m_send);
     lay->addLayout(inputRow);
@@ -386,7 +393,6 @@ void AssistantDialog::appendAgentDelta(const QString &fullText)
     m_streamText = fullText;
     if (!m_streamActive) { // 迟到的增量（无气泡）→ 补开一个
         m_streamActive = true;
-        m_streamText = fullText;
     }
     if (!m_flushPending) {
         m_flushPending = true;
@@ -535,13 +541,16 @@ void AssistantDialog::render()
         html += QStringLiteral("<p><b style=\"color:%1;\">助手：</b>%2▌</p>")
                     .arg(kAgentColor, m_streamText.toHtmlEscaped().replace(
                                           QLatin1Char('\n'), QStringLiteral("<br>")));
-    // 滚动保持（市面 AI 助手同款）：用户没上翻（更新前就在底部）才自动贴底，
-    // 正回看历史消息时不把视图拽走
+    // 滚动保持（市面 AI 助手同款）：贴底才自动跟随；回看历史时恢复原位置——
+    // setHtml 重建文档会把滚动条钳到 0，不恢复则流式期间每次刷新都被拽回顶部
     QScrollBar *bar = m_chat->verticalScrollBar();
     const bool atBottom = bar->value() >= bar->maximum() - 40;
+    const int keepPos = bar->value();
     m_chat->setHtml(html);
     if (atBottom)
         bar->setValue(bar->maximum());
+    else
+        bar->setValue(keepPos);
 }
 
 void AssistantDialog::saveGeometry_() const

@@ -150,7 +150,7 @@ private:
     void handleKnowledgeJump(const QString &path, qint64 ms); // 跨视频跳转（当前片 seek，否则带续播覆盖打开）
 
     // 知识文档（卡片/知识点/导图统一组稿展示层，AI 助手窗口右侧页）
-    void enqueueKnowledgeDoc(const QString &path); // 「生成/更新文档」：缺失材料按需入队
+    QString enqueueKnowledgeDoc(const QString &path); // 「生成/更新文档」：缺失材料按需入队。返回空=已入队；非空=未入队原因（已同步状态栏）
     void showPointsEditor();                       // 「高级编辑」：知识点管理表弹窗
 
     // AI 助手（独立浮动对话小窗）：用户一句话表达需求 → 意图解析（云端+离线兜底）→

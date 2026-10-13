@@ -115,6 +115,7 @@ private:
     QLabel *m_knowledgeHint = nullptr; // 拆分态提示
     bool m_pinned = false;             // 置顶悬浮（记忆）
     bool m_pinFlip = false;            // 置顶切换的 hide/show 过程标记（防误触发拆分）
+    qint64 m_stopGuardMs = 0;          // 刚点过暂停的时间戳：双击暂停的第二击不转发送
 
     QTextBrowser *m_chat = nullptr;
     QLabel *m_video = nullptr;
