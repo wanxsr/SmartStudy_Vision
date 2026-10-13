@@ -121,8 +121,11 @@ void LlamaServer::ensureStarted()
 #endif
     });
     // FailedToStart 不会发 finished，必须在此清理；其余错误由 finished 统一收尾。
-    // 捕获发起回调的具体 proc 并与成员比对：stop→重启窗口里迟到的旧事件不得碰新实例
-    connect(m_proc, &QProcess::errorOccurred, m_proc,
+    // 捕获发起回调的具体 proc 并与成员比对：stop→重启窗口里迟到的旧事件不得碰新实例。
+    // receiver 必须是 this 而不是 m_proc：receiver=m_proc 时，析构期 ~QProcess 还会发
+    // finished，处理器去摸可能已被 deleteChildren 先删掉的 m_healthTimer → UAF 崩溃
+    //（receiver=this 则 ~QObject 先断连，析构期静默）；探针 gdb 实测教训 2026-10-13
+    connect(m_proc, &QProcess::errorOccurred, this,
             [this, proc = m_proc](QProcess::ProcessError err) {
         if (err != QProcess::FailedToStart || proc != m_proc)
             return;
@@ -138,7 +141,7 @@ void LlamaServer::ensureStarted()
             emit startFailed(reason);
         }
     });
-    connect(m_proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), m_proc,
+    connect(m_proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
             [this, proc = m_proc](int code, QProcess::ExitStatus) {
                 if (proc != m_proc)
                     return; // 旧实例的迟到收尾：新实例已接管，状态一律不动
