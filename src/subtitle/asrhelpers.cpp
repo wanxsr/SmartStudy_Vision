@@ -35,7 +35,8 @@ bool cacheValid(const QString &wav, qint64 durationMs)
         return false;
     if (durationMs <= 0)
         return true; // 未知时长只做存在性检查（配合原子重命名已足够）
-    return fi.size() >= durationMs / 1000 * kBytesPerSec * 9 / 10;
+    // 浮点判定：整数式 `durationMs/1000*32000*9/10` 对 <2s 的媒体会截断成过低的阈值
+    return fi.size() >= durationMs * kBytesPerSec / 1000.0 * 0.9;
 }
 } // namespace
 
@@ -45,6 +46,7 @@ bool hasAudioStream(const QString &mediaPath, const QString &ffmpeg)
         return true; // 无 ffmpeg 无从判断：放行，让切片路径给出具体错误
     QProcess p;
     p.start(ffmpeg, {QStringLiteral("-hide_banner"), QStringLiteral("-i"), mediaPath});
+    ProcessRegistry::add(&p); // 与本文件其他进程调用一致：退出统一补杀
     if (!p.waitForFinished(10000)) {
         p.kill();
         return true;
@@ -121,8 +123,10 @@ QString sliceWindow(const QString &sourcePath, qint64 startMs, qint64 durationMs
 {
     if (ok)
         *ok = false;
+    // 哈希之外追加每次唯一的后缀：两条识别链路对同一视频同一起点窗口并发切片时
+    // 写同一文件会互相踩坏（先完成方 remove 还会删掉对方正要用的切片）
     const QString out = QDir::temp().filePath(
-        QStringLiteral("ssv_asr_slice_%1.wav")
+        QStringLiteral("ssv_asr_slice_%1_%2.wav")
             .arg(QCryptographicHash::hash(
                      QStringLiteral("%1|%2|%3")
                          .arg(sourcePath)
@@ -131,7 +135,8 @@ QString sliceWindow(const QString &sourcePath, qint64 startMs, qint64 durationMs
                          .toUtf8(),
                      QCryptographicHash::Md5)
                      .toHex()
-                     .left(12)));
+                     .left(12))
+            .arg(QUuid::createUuid().toString(QUuid::Id128).left(8)));
     QProcess p;
     QStringList args{QStringLiteral("-y"), QStringLiteral("-hide_banner"),
                      QStringLiteral("-loglevel"), QStringLiteral("error")};

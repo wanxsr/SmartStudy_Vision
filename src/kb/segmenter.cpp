@@ -191,6 +191,8 @@ QVector<ContentSegment> fuse(const QVector<Subtitle::Cue> &cues,
         if (seg.cues.isEmpty())
             continue; // 纯间隙段（片头曲/静音）不产卡片
         for (const Clip &c : clips) {
+            if (boundaryPriority(c) < 0)
+                continue; // 实时"场景切换"语义弱：不作主边界，也不当"用户标注"喂给卡片提示词
             if (c.start >= seg.startMs && c.start < seg.endMs
                 && !c.label.trimmed().isEmpty() && !seg.userLabels.contains(c.label.trimmed()))
                 seg.userLabels << c.label.trimmed();

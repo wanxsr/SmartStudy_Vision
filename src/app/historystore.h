@@ -53,7 +53,7 @@ public:
     // 字幕成稿记录（upsert；removeRecord 不连带删除——字幕与历史独立生命周期，
     // 移除课程时由 purgeVideoData 显式调 removeSubtitleText）
     bool subtitleTextFor(const QString &path, SubtitleTextRecord *out) const;
-    void setSubtitleText(const QString &path, qint64 videoSize, qint64 videoMtimeMs,
+    bool setSubtitleText(const QString &path, qint64 videoSize, qint64 videoMtimeMs,
                          const QString &model, const QString &cuesJson, bool complete,
                          bool recognized, bool polished);
     void removeSubtitleText(const QString &path);

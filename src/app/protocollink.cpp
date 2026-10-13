@@ -104,6 +104,11 @@ void registerProtocol()
     rs.setValue(root + QStringLiteral("/URL Protocol"), QString());
     rs.setValue(root + QStringLiteral("/shell/open/command/."),
                 command);
+    rs.sync();
+    if (rs.status() == QSettings::AccessError) {
+        Logger::instance().warn(QStringLiteral("zhiying:// 协议注册失败（注册表写入受限？）"));
+        return;
+    }
     Logger::instance().info(QStringLiteral("zhiying:// 协议已注册（当前用户）"));
 #else
     Q_UNUSED(scheme);

@@ -41,9 +41,18 @@ void populateModelCombo(QComboBox *combo, const QString &current, const QStringL
     combo->addItem(autoLabel, QString());
     for (const QString &path : discovered)
         combo->addItem(QFileInfo(path).fileName(), path);
-    if (!current.isEmpty() && combo->findData(current) < 0)
+    // Windows 路径大小写不敏感：注册表旧值与发现路径仅大小写不同时视为同一路径，
+    // 否则会因 findData 精确匹配失手而追加一个同名的重复项
+    const std::function<int()> indexOfCurrent = [&combo, &current]() -> int {
+        for (int i = 0; i < combo->count(); ++i) {
+            if (QString::compare(combo->itemData(i).toString(), current, Qt::CaseInsensitive) == 0)
+                return i;
+        }
+        return -1;
+    };
+    if (!current.isEmpty() && indexOfCurrent() < 0)
         combo->addItem(QFileInfo(current).fileName(), current);
-    const int sel = combo->findData(current);
+    const int sel = indexOfCurrent();
     combo->setCurrentIndex(sel >= 0 ? sel : 0);
 }
 
@@ -367,9 +376,13 @@ SettingsDialog::SettingsDialog(const QList<ShortcutRow> &shortcuts, QWidget *par
     auto *lay = new QVBoxLayout(this);
     lay->addWidget(m_tabs, 1);
 
-    // 画质 Agent 实时状态轮询（「画质」页展示，0.5s 刷新；provider 由主窗口注入）
+    // 画质 Agent 实时状态轮询（「画质」页展示，0.5s 刷新；provider 由主窗口注入）。
+    // 页面不可见时直接跳过：否则停在字体页输 Key、调颜色时 GUI 线程仍以 2Hz 跑
+    // OpenCV 全管线预览（修：任意页面都重处理的性能坑）
     m_agentPollTimer = new QTimer(this);
     connect(m_agentPollTimer, &QTimer::timeout, this, [this]() {
+        if (!m_previewAfter || !m_previewAfter->isVisible())
+            return; // 非「画质」页（QTabStack 隐藏页 isVisible=false）
         if (m_agentStatusProvider)
             m_agentStatusLabel->setText(m_agentStatusProvider());
         // 滑杆跟随 AI：智能模式下回写 Agent 实际参数（用户改过滑杆则停止跟随）
@@ -547,7 +560,7 @@ QWidget *SettingsDialog::makeGeneralPage()
                        "新下载的模型放到 tools/sherpa 后会自动出现在列表里。\n"
                        "大模型（llama-cli + GGUF）：字幕校正在整片识别完毕后自动后台执行，"
                        "校对模型同样自动发现 tools/llama 下的 *.gguf；"
-                       "内容总结 / AI 自动断点走「在线 API」页的云端免费大模型（需填 Key）。\n"
+                       "内容总结 / AI 自动标签走「在线 API」页的云端免费大模型（需填 Key）。\n"
                        "留空的路径项将自动在程序目录 tools/ 下查找。"),
         w);
     tip->setWordWrap(true);
@@ -676,6 +689,11 @@ QWidget *SettingsDialog::makeSubtitlePage()
     m_marginSpin->setRange(0, 200);
     m_marginSpin->setSuffix(QStringLiteral(" px"));
     m_marginSpin->setValue(m_margin);
+    connect(m_marginSpin, QOverload<int>::of(&QSpinBox::valueChanged), this,
+            [this](int v) {
+                m_margin = v;
+                updateFontPreview();
+            });
 
     m_weightCombo = new QComboBox(w);
     // 中文字体没有独立的 600 字重（600/700 渲染相同），只提供常规/加粗两档
@@ -894,15 +912,14 @@ QWidget *SettingsDialog::makeEnhancePage()
         row->addWidget(*spin);
         form->addRow(label, row);
         // 记录打开时的有效值（关=0），保存时对比判断用户是否改过该段
-        m_enhanceInit[idx] = on ? strength : 0;
-        // 任一控件变化 → 预览即时刷新；用户手动改动 → 停止跟随 Agent（AI 不再回写）
+        // 任一控件变化 → 停止跟随 Agent（AI 不再回写）；预览由 0.5s 轮询统一刷新——
+        // 拖动滑杆时 valueChanged 以鼠标回报率连发，逐事件全管线重处理会卡输入
         auto userEdited = [this, idx]() {
             if (!m_updatingFromAgent) {
                 m_followAgent = false;
                 m_stageTouched[idx] = true;
                 updateFollowHint();
             }
-            updateEnhancePreview();
         };
         connect(*chk, &QCheckBox::toggled, this, [userEdited](bool) { userEdited(); });
         QSpinBox *spinPtr = *spin;
@@ -983,11 +1000,6 @@ QWidget *SettingsDialog::makeEnhancePage()
     // 清除全部手动干预（Agent 恢复全自动）
     auto *autoBtn = new QPushButton(QStringLiteral("恢复全自动（清除微调偏移）"), w);
     connect(autoBtn, &QPushButton::clicked, this, [this](bool) {
-        // 初始值重置为当前界面值：避免之后点保存又把当前值写成干预
-        m_enhanceInit[0] = m_enVividChk->isChecked() ? m_enVividSpin->value() : 0;
-        m_enhanceInit[1] = m_enDenoiseChk->isChecked() ? m_enDenoiseSpin->value() : 0;
-        m_enhanceInit[2] = m_enToneChk->isChecked() ? m_enToneSpin->value() : 0;
-        m_enhanceInit[3] = m_enSharpenChk->isChecked() ? m_enSharpenSpin->value() : 0;
         // 重新交给 AI：滑杆恢复跟随 Agent
         m_followAgent = true;
         m_autoRestore = true;
@@ -1000,7 +1012,7 @@ QWidget *SettingsDialog::makeEnhancePage()
     auto *tip = new QLabel(
         QStringLiteral("工具栏「画质增强」为总开关。智能 Agent 模式：每帧自动分析亮度/对比度/"
                        "锐度/噪点/饱和度，评估稳定后锁定参数，场景切换或手动调参会重新评估；"
-                       "AI 自动断点/手动断点标注的重点片段内会用更激进的参数。"
+                       "AI 自动标签/手动断点标注的重点片段内会用更激进的参数。"
                        "强度含义（0~100）：色彩 40 ≈ 对比度×1.10+饱和度×1.20，亮度 50 ≈ Gamma 0.83 提亮暗部，"
                        "锐化 50 ≈ unsharp 量 0.50，降噪 50 ≈ 双边滤波混合 65%；0 = 该段不调整。"
                        "手动模式：本页四段滑杆直接控制，顺序固定 色彩→降噪→亮度→锐化。"),
@@ -1260,7 +1272,7 @@ void SettingsDialog::save()
                    gi == 0 ? -40 : gi == 2 ? -20 : -30);
     }
     s.setValue(QStringLiteral("asr/language"),
-               m_asrLang ? m_asrLang->currentData().toString() : QStringLiteral("zh"));
+               m_asrLang ? m_asrLang->currentData().toString() : QStringLiteral("auto"));
     s.setValue(QStringLiteral("llm/cli"), m_llamaCli->text().trimmed());
     s.setValue(QStringLiteral("llm/polishModel"),
                m_polishModel ? m_polishModel->currentData().toString() : QString());
@@ -1298,23 +1310,12 @@ void SettingsDialog::save()
                m_enSharpenChk && m_enSharpenChk->isChecked());
     s.setValue(QStringLiteral("enhance/sharpenStrength"),
                m_enSharpenSpin ? m_enSharpenSpin->value() : 50);
-    // 增强模式 + 手动干预：智能模式下改动过的段记录为干预值（-1=自动）
+    // 增强模式 + 手动干预：智能模式下滑杆为「微调」语义——跟随回写的值不算用户修改；
+    // 只有用户真正动过滑杆（m_followAgent=false）时，保存才把差异交给主窗口换算成偏移
+    // 下发（设置页不直接持有 Agent，偏移计算在 MainWindow::applyEnhanceSettings 做）
     const bool agentMode = !m_enhanceMode || m_enhanceMode->currentIndex() == 0;
     s.setValue(QStringLiteral("enhance/mode"), agentMode ? QStringLiteral("agent")
                                                          : QStringLiteral("manual"));
-    {
-        const int eff[4] = {
-            (m_enVividChk && m_enVividChk->isChecked()) ? m_enVividSpin->value() : 0,
-            (m_enDenoiseChk && m_enDenoiseChk->isChecked()) ? m_enDenoiseSpin->value() : 0,
-            (m_enToneChk && m_enToneChk->isChecked()) ? m_enToneSpin->value() : 0,
-            (m_enSharpenChk && m_enSharpenChk->isChecked()) ? m_enSharpenSpin->value() : 0
-        };
-        static const char *pinKeys[4] = { "vivid", "denoise", "tone", "sharpen" };
-        Q_UNUSED(pinKeys);
-        // 智能模式下滑杆改为「微调」语义：跟随回写的值不算用户修改；只有用户真正
-        // 动过滑杆（m_followAgent=false）时，保存才把差异交给主窗口换算成偏移下发
-        // （设置页不直接持有 Agent，偏移计算在 MainWindow::applyEnhanceSettings 做）
-    }
     s.setValue(QStringLiteral("subtitle/outline"), m_outline);
     s.setValue(QStringLiteral("subtitle/bgOpacity"), m_bgOpacity);
     s.setValue(QStringLiteral("subtitle/bottomMargin"), m_margin);

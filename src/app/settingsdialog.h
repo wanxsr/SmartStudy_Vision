@@ -173,7 +173,6 @@ private:
     QSpinBox *m_enToneSpin = nullptr;
     QSpinBox *m_enSharpenSpin = nullptr;
     QComboBox *m_enhanceMode = nullptr; // 增强：智能 Agent / 手动
-    int m_enhanceInit[4] = { 0, 0, 0, 0 }; // 打开对话框时各段的有效值(开关×强度)，保存时对比判定"用户改动过"
     QLabel *m_agentStatusLabel = nullptr;   // 画质 Agent 实时状态（0.5s 轮询）
     QTimer *m_agentPollTimer = nullptr;
     std::function<QString()> m_agentStatusProvider; // 主窗口注入的状态文本来源

@@ -56,11 +56,12 @@ bool write(const QString &videoPath, const QVector<Subtitle::Cue> &cues, const Q
         return true;
     }
     const QFileInfo fi(videoPath);
-    HistoryStore::instance().setSubtitleText(
-        videoPath, fi.size(), fi.lastModified().toMSecsSinceEpoch(), model,
-        QString::fromUtf8(QJsonDocument(cuesToJson(cues)).toJson(QJsonDocument::Compact)),
-        complete, recognized, polished);
-    return HistoryStore::instance().isAvailable();
+    if (!HistoryStore::instance().setSubtitleText(
+            videoPath, fi.size(), fi.lastModified().toMSecsSinceEpoch(), model,
+            QString::fromUtf8(QJsonDocument(cuesToJson(cues)).toJson(QJsonDocument::Compact)),
+            complete, recognized, polished))
+        return false; // DB 不可用/写失败：调用方（persistSubtitles）可感知而非假成功
+    return true;
 }
 
 bool tryLoad(const QString &videoPath, QVector<Subtitle::Cue> *outCues, QString *outModel,
@@ -99,8 +100,12 @@ bool tryLoad(const QString &videoPath, QVector<Subtitle::Cue> *outCues, QString 
         if (cue.isValid())
             cues << cue;
     }
-    if (cues.isEmpty())
+    if (cues.isEmpty()) {
+        // 一条有效 cue 都解析不出来 = 记录损坏（写坏/旧版本残留）：清掉，
+        // 免得每次装载都重复解析失败（与新鲜度分支的"作废即删"治理一致）
+        remove(videoPath);
         return false;
+    }
     if (outCues)
         *outCues = cues;
     if (outModel)

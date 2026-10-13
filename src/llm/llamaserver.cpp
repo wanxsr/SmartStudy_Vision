@@ -15,6 +15,8 @@
 #include <QSettings>
 #include <QTimer>
 
+#include <memory>
+
 #ifdef Q_OS_WIN
 #include <windows.h>
 #endif
@@ -86,6 +88,12 @@ void LlamaServer::ensureStarted()
     }
     if (m_ready || m_starting)
         return;
+    if (m_proc) {
+        // stop() 杀掉旧进程后其 finished 可能尚未投递：弃旧保新。旧对象的收尾回调
+        // 按"捕获的 proc == m_proc"比对（见下），迟到的旧事件不会误伤新实例
+        m_proc->deleteLater();
+        m_proc = nullptr;
+    }
 
     m_starting = true;
     m_stopping = false;
@@ -112,9 +120,11 @@ void LlamaServer::ensureStarted()
         Q_UNUSED(proc);
 #endif
     });
-    // FailedToStart 不会发 finished，必须在此清理；其余错误由 finished 统一收尾
-    connect(m_proc, &QProcess::errorOccurred, this, [this](QProcess::ProcessError err) {
-        if (err != QProcess::FailedToStart)
+    // FailedToStart 不会发 finished，必须在此清理；其余错误由 finished 统一收尾。
+    // 捕获发起回调的具体 proc 并与成员比对：stop→重启窗口里迟到的旧事件不得碰新实例
+    connect(m_proc, &QProcess::errorOccurred, m_proc,
+            [this, proc = m_proc](QProcess::ProcessError err) {
+        if (err != QProcess::FailedToStart || proc != m_proc)
             return;
         m_proc->deleteLater();
         m_proc = nullptr;
@@ -128,8 +138,10 @@ void LlamaServer::ensureStarted()
             emit startFailed(reason);
         }
     });
-    connect(m_proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
-            [this](int code, QProcess::ExitStatus) {
+    connect(m_proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), m_proc,
+            [this, proc = m_proc](int code, QProcess::ExitStatus) {
+                if (proc != m_proc)
+                    return; // 旧实例的迟到收尾：新实例已接管，状态一律不动
                 m_proc->deleteLater();
                 m_proc = nullptr;
                 m_ready = false;
@@ -175,7 +187,9 @@ void LlamaServer::healthCheck()
     QNetworkReply *reply = m_nam->get(req);
     connect(reply, &QNetworkReply::finished, this, [this, reply] {
         reply->deleteLater();
-        if (m_ready || !m_proc)
+        // m_stopping：stop() 杀进程后 m_proc 要等 finished 投递才清空——这个窗口里
+        // 恰好回 200 不算就绪（否则放行 worker 向垂死服务发请求）
+        if (m_stopping || m_ready || !m_proc)
             return;
         // 200=就绪；503=模型加载中（继续轮询）；连接失败=还没监听（继续轮询）
         if (reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt() == 200) {
@@ -198,11 +212,13 @@ bool LlamaServer::waitForReady(int timeoutMs)
         return true;
     if (!available())
         return false;
-    QSemaphore sem;
-    auto c1 = connect(this, &LlamaServer::ready, this, [&sem] { sem.release(); },
+    // shared_ptr 保活：tryAcquire 超时返回后，已入队未投递的 release 事件仍可能执行——
+    // 栈上 QSemaphore 被 [&] 捕获会构成 use-after-free
+    auto sem = std::make_shared<QSemaphore>();
+    auto c1 = connect(this, &LlamaServer::ready, this, [sem] { sem->release(); },
                       Qt::QueuedConnection);
     auto c2 = connect(this, &LlamaServer::startFailed, this,
-                      [&sem](const QString &) { sem.release(); }, Qt::QueuedConnection);
+                      [sem](const QString &) { sem->release(); }, Qt::QueuedConnection);
     // lambda 重载（ensureStarted 非 slot，不能按名 invokeMethod）
     QMetaObject::invokeMethod(
         this, [this] { ensureStarted(); }, Qt::QueuedConnection);
@@ -211,7 +227,7 @@ bool LlamaServer::waitForReady(int timeoutMs)
         disconnect(c2);
         return true;
     }
-    const bool ok = sem.tryAcquire(1, timeoutMs);
+    const bool ok = sem->tryAcquire(1, timeoutMs);
     disconnect(c1);
     disconnect(c2);
     return ok && isReady();

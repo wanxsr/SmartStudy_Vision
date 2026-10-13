@@ -273,12 +273,12 @@ bool HistoryStore::subtitleTextFor(const QString &path, SubtitleTextRecord *out)
     return true;
 }
 
-void HistoryStore::setSubtitleText(const QString &path, qint64 videoSize, qint64 videoMtimeMs,
+bool HistoryStore::setSubtitleText(const QString &path, qint64 videoSize, qint64 videoMtimeMs,
                                    const QString &model, const QString &cuesJson, bool complete,
                                    bool recognized, bool polished)
 {
     if (!m_dbOk || path.isEmpty())
-        return;
+        return false;
     QSqlQuery q(QSqlDatabase::database(QStringLiteral("history")));
     q.prepare(QStringLiteral(
         "INSERT INTO subtitle_text(path,video_size,video_mtime,model,cues_json,complete,recognized,polished,updated_at) "
@@ -303,8 +303,11 @@ void HistoryStore::setSubtitleText(const QString &path, qint64 videoSize, qint64
     q.addBindValue(recognized ? 1 : 0);
     q.addBindValue(polished ? 1 : 0);
     q.addBindValue(now);
-    if (!q.exec())
+    if (!q.exec()) {
         Logger::instance().warn(QStringLiteral("字幕成稿：写入失败：%1").arg(q.lastError().text()));
+        return false;
+    }
+    return true;
 }
 
 void HistoryStore::removeSubtitleText(const QString &path)
