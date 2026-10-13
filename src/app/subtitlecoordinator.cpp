@@ -89,11 +89,13 @@ void SubtitleCoordinator::persistSubtitles(const QString &path)
         return;
     if (!SubtitleStore::instance().hasCues(path))
         return;
-    SubtitleCache::write(path, SubtitleStore::instance().cues(path),
-                         SubtitleStore::instance().subtitleModel(path),
-                         SubtitleStore::instance().isComplete(path),
-                         SubtitleStore::instance().isRecognized(path),
-                         SubtitleStore::instance().isPolished(path));
+    if (!SubtitleCache::write(path, SubtitleStore::instance().cues(path),
+                              SubtitleStore::instance().subtitleModel(path),
+                              SubtitleStore::instance().isComplete(path),
+                              SubtitleStore::instance().isRecognized(path),
+                              SubtitleStore::instance().isPolished(path)))
+        Logger::instance().warn(QStringLiteral("字幕成稿写入失败（DB 不可用/磁盘已满？）：%1")
+                                    .arg(QFileInfo(path).fileName()));
 }
 
 void SubtitleCoordinator::onCuesUpdated(const QString &path)

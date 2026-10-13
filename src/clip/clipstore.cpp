@@ -58,8 +58,10 @@ void ClipStore::normalize(QVector<Clip> &list)
         if (c.start >= 0)
             valid << c;
     }
-    std::sort(valid.begin(), valid.end(),
-              [](const Clip &a, const Clip &b) { return a.start < b.start; });
+    // stable_sort：同秒双手动断点（手动添加无同秒守卫）依赖排序稳定，否则重命名等
+    // 触发的重排序可能交换这对元素，表格行号↔库下标错位会"删错断点"
+    std::stable_sort(valid.begin(), valid.end(),
+                     [](const Clip &a, const Clip &b) { return a.start < b.start; });
 
     QVector<Clip> out;
     out.reserve(valid.size());

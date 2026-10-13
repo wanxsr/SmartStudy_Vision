@@ -283,13 +283,13 @@ bool QaAgent::available() const
 
 void QaAgent::stop()
 {
-    ++m_generation;
+    ++*m_generation;
     if (m_reply) {
-        m_reply->abort(); // finished 回调里由 LlmUtils deleteLater；abort 后回调不触发
+        LlmUtils::cancelReply(m_reply); // finished 回调里由 LlmUtils deleteLater；abort 后回调不触发
         m_reply = nullptr;
     }
     for (QNetworkReply *r : std::as_const(m_replies))
-        r->abort(); // 多路提炼的在途请求一并中止
+        LlmUtils::cancelReply(r); // 多路提炼的在途请求一并中止
     m_replies.clear();
     if (m_scanWatcher) {
         m_scanWatcher->deleteLater(); // 抓帧继续在池里跑完，结果经代次守卫丢弃
@@ -460,11 +460,11 @@ void QaAgent::askAsync(const QString &videoPath, const QString &question, qint64
     m_busy = true;
     m_path = videoPath;
     m_question = question.trimmed();
-    const int gen = ++m_generation;
+    const int gen = ++*m_generation;
 
     // 单请求路径共用回调：流式增量节流、代次守卫、成员指针清理
     auto okGuard = [this, gen](const QString &out) {
-        if (gen != m_generation.load())
+        if (gen != m_generation->load())
             return;
         // reply 已由 LlmUtils 在 finished 里 deleteLater，必须清空成员指针：
         // 否则 ~QaAgent 的 stop() 会对悬垂指针 abort（use-after-free）
@@ -473,7 +473,7 @@ void QaAgent::askAsync(const QString &videoPath, const QString &question, qint64
         emit finished(m_path, m_question, out.trimmed());
     };
     auto failGuard = [this, gen](const QString &reason) {
-        if (gen != m_generation.load())
+        if (gen != m_generation->load())
             return;
         m_reply = nullptr;
         m_busy = false;
@@ -483,7 +483,7 @@ void QaAgent::askAsync(const QString &videoPath, const QString &question, qint64
     auto clock = std::make_shared<QElapsedTimer>();
     clock->start();
     onDelta = [this, gen, clock](const QString &soFar) {
-        if (gen != m_generation.load())
+        if (gen != m_generation->load())
             return;
         if (clock->elapsed() < kPartialIntervalMs)
             return;
@@ -631,7 +631,7 @@ void QaAgent::startFrameScan(qint64 horizonMs)
         return;
     }
     emit stateChanged(QStringLiteral("正在采样画面…（%1 帧）").arg(stamps.size()));
-    const int gen = m_generation.load();
+    const int gen = m_generation->load();
     const QString video = m_path;
     const QString dir = scanDirFor(video);
     auto *watcher = new QFutureWatcher<QString>(this);
@@ -641,7 +641,7 @@ void QaAgent::startFrameScan(qint64 horizonMs)
                 watcher->deleteLater();
                 if (m_scanWatcher == watcher)
                     m_scanWatcher = nullptr;
-                if (gen != m_generation.load() || !m_busy)
+                if (gen != m_generation->load() || !m_busy)
                     return; // 已被 stop()/新提问作废
                 const QStringList jpgs = watcher->future().results(); // 与输入同序
                 QVector<qint64> times;
@@ -666,7 +666,7 @@ void QaAgent::startFrameScan(qint64 horizonMs)
             });
     watcher->setFuture(QtConcurrent::mapped(
         stamps, [ff, video, dir, gen, this](qint64 ms) -> QString {
-            if (gen != m_generation.load())
+            if (gen != m_generation->load())
                 return QString(); // 已作废：不再抓
             return FrameGrabber::grabAt(ff, video, ms, kScanFrameWidth, dir);
         }));
@@ -691,7 +691,7 @@ void QaAgent::startExtractJobs()
 void QaAgent::launchTextChunk(int chunkIndex)
 {
     ++m_inFlight;
-    const int gen = m_generation.load();
+    const int gen = m_generation->load();
     const QString material = m_chunkMaterials.at(chunkIndex);
     QString prompt;
     if (m_textTotal > 1) {
@@ -723,14 +723,14 @@ void QaAgent::launchTextChunk(int chunkIndex)
     QNetworkReply *reply = LlmUtils::postChat(
         prompt, params,
         [this, gen](const QString &out) {
-            if (gen == m_generation.load())
+            if (gen == m_generation->load())
                 onExtractJobDone(true, out, true, QString());
         },
         [this, gen, chunkIndex](const QString &reason) {
-            if (gen != m_generation.load())
+            if (gen != m_generation->load())
                 return;
             if (tryRetryJob(true, chunkIndex, reason))
-                return; // 已安排 6 秒后重发，不算失败
+                return; // 已安排 15 秒后重发，不算失败
             onExtractJobDone(true, QString(), false, reason);
         },
         {}); // 多路合并模式不流式：分段增量拼进对话只会乱，成稿一次性返回
@@ -743,7 +743,7 @@ void QaAgent::launchVisionBatch(int batchIndex)
 {
     const VisionBatch &batch = m_visionBatches.at(batchIndex);
     ++m_inFlight;
-    const int gen = m_generation.load();
+    const int gen = m_generation->load();
     QString list;
     for (int i = 0; i < batch.times.size(); ++i)
         list += QStringLiteral("画面%1 [%2]\n")
@@ -769,14 +769,14 @@ void QaAgent::launchVisionBatch(int batchIndex)
     QNetworkReply *reply = LlmUtils::postVisionChat(
         prompt, batch.jpgs, params,
         [this, gen](const QString &out) {
-            if (gen == m_generation.load())
+            if (gen == m_generation->load())
                 onExtractJobDone(false, out, true, QString());
         },
         [this, gen, batchIndex](const QString &reason) {
-            if (gen != m_generation.load())
+            if (gen != m_generation->load())
                 return;
             if (tryRetryJob(false, batchIndex, reason))
-                return; // 已安排 6 秒后重发，不算失败
+                return; // 已安排 15 秒后重发，不算失败
             onExtractJobDone(false, QString(), false, reason);
         },
         {});
@@ -796,10 +796,23 @@ bool QaAgent::tryRetryJob(bool isText, int index, const QString &reason)
     seen.insert(index);
     --m_inFlight; // 本次作废；延迟重发时 launch 里会重新 ++
     emit stateChanged(QStringLiteral("在线 API 触发限流（429），15 秒后自动重试一次…"));
-    const int gen = m_generation.load();
+    const int gen = m_generation->load();
     QTimer::singleShot(15000, this, [this, gen, isText, index]() {
-        if (gen != m_generation.load() || !m_busy)
+        if (gen != m_generation->load() || !m_busy)
             return; // 已停止/新提问：不再重发
+        if (m_inFlight >= kExtractConcurrency) {
+            // 并发闸已被其它完成回调填满：重发会让在途数瞬时越过免费 Key 上限——
+            // 稍候 3 秒再试一次（代次守卫仍在，stop/新提问安全）
+            QTimer::singleShot(3000, this, [this, gen, isText, index]() {
+                if (gen != m_generation->load() || !m_busy)
+                    return;
+                if (isText)
+                    launchTextChunk(index);
+                else if (index < m_visionBatches.size())
+                    launchVisionBatch(index);
+            });
+            return;
+        }
         if (isText)
             launchTextChunk(index);
         else if (index < m_visionBatches.size())
@@ -839,7 +852,7 @@ void QaAgent::onExtractJobDone(bool isText, const QString &out, bool ok, const Q
 void QaAgent::abortExtractJobs(const QString &reason)
 {
     for (QNetworkReply *r : std::as_const(m_replies))
-        r->abort();
+        LlmUtils::cancelReply(r);
     m_replies.clear();
     if (m_scanWatcher) {
         m_scanWatcher->deleteLater();

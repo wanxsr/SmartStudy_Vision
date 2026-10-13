@@ -55,7 +55,7 @@ void FrameOcr::stop()
     m_batchCount = 0;
     m_busy = false;
     if (m_reply) {
-        m_reply->abort(); // finished 回调里由 LlmUtils deleteLater
+        LlmUtils::cancelReply(m_reply); // finished 回调里由 LlmUtils deleteLater
         m_reply = nullptr;
     }
 }

@@ -149,7 +149,7 @@ void KeyframePicker::stop()
 {
     m_generation.invalidate();
     if (m_reply) {
-        m_reply->abort();
+        LlmUtils::cancelReply(m_reply);
         m_reply = nullptr;
     }
     m_busy = false;

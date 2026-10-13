@@ -139,10 +139,19 @@ QNetworkReply *postChatImpl(const QJsonObject &body, const ChatParams &params,
 
     QObject::connect(
         reply, &QNetworkReply::finished, reply,
-        [reply, raw, parsed, eatFrame, sawSse, text, streamErr, service, ok, fail]() {
+        [reply, raw, parsed, eatFrame, sawSse, text, streamErr, service, params, ok, fail]() {
             reply->deleteLater();
-            if (reply->error() == QNetworkReply::OperationCanceledError)
-                return; // 调用方主动 abort()：不算失败，两个回调都不触发
+            if (reply->property("zhi_cancelled").toBool())
+                return; // 经 cancelReply() 的主动取消：契约=两回调都不触发（消费端已自行收尾）
+            if (reply->error() == QNetworkReply::OperationCanceledError) {
+                // 未打取消标记的 OperationCanceled = setTransferTimeout 的传输超时。
+                // 此前与主动取消混为一谈被静默吞掉：消费端 busy 永久卡死、成员 reply
+                // 悬垂（qaagent stop/析构对已释放对象 abort → UAF）——2026-10-13 实审修复
+                fail(QStringLiteral("%1 请求超时（%2 秒无响应），已放弃。可重试或检查网络/代理。")
+                         .arg(service)
+                         .arg(params.timeoutMs / 1000));
+                return;
+            }
 
             // 末尾可能还剩一帧没被空行收尾
             if (*parsed < raw->size()) {
@@ -215,6 +224,15 @@ QNetworkReply *postChatImpl(const QJsonObject &body, const ChatParams &params,
     return reply;
 }
 } // namespace
+
+// 主动取消：打标记再 abort——finished 据标记区分"用户取消"（静默）与"传输超时"（走 fail）
+void cancelReply(QNetworkReply *reply)
+{
+    if (!reply)
+        return;
+    reply->setProperty("zhi_cancelled", true);
+    reply->abort();
+}
 
 QString locateLlamaCli()
 {

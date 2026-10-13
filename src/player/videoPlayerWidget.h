@@ -52,7 +52,6 @@ public:
     explicit VideoPlayerWidget(QWidget *parent = nullptr);
     ~VideoPlayerWidget() override;
 
-    QMediaPlayer *mediaPlayer() const { return m_player; }
     qint64 durationMs() const;
     qint64 positionMs() const;
     bool hasMedia() const;
@@ -61,11 +60,9 @@ public:
     // 逻辑路径 = 用户打开的课程视频路径（字幕/断点/静音都以它为键）；
     // 开启音频降噪后实际播放的是临时降噪副本，但对外仍报逻辑路径
     QString currentFilePath() const { return m_logicalPath; }
-    bool isFullscreen() const { return m_fullscreenStage != nullptr; }
 
     // ←/→ 快进快退步长（秒，设置 5~30 可调）
     void setSeekStepSeconds(int seconds);
-    int seekStepSeconds() const { return m_seekStepSec; }
     void seekByStep(int direction); // direction: +1 快进 / -1 快退
 
     // 关闭进程用：断开媒体信号 + 停止 + 清源，带超时等后端回到 NoMedia，
@@ -85,7 +82,6 @@ public:
     void setSubtitleWeight(int weight);             // 字幕字重
     void setSubtitleFontFamily(const QString &family); // 字幕字体(空=系统默认)
     void setSubtitleComboIndex(int index);
-    bool hasSubtitles() const { return !m_cues.isEmpty(); }
     bool subtitleEnabled() const { return m_subEnabled; }
 
     // ---- M4 断点 ----

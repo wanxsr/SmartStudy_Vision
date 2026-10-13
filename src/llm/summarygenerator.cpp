@@ -184,7 +184,7 @@ void SummaryGenerator::stop()
         const auto replies = m_replies;
         m_replies.clear();
         for (QNetworkReply *r : replies)
-            r->abort(); // 中止全部在途请求；各 finished 回调会 deleteLater 释放
+            LlmUtils::cancelReply(r); // 中止全部在途请求；各 finished 回调会 deleteLater 释放
     }
 }
 

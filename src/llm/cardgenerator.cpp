@@ -194,7 +194,7 @@ void CardGenerator::stop()
         const auto replies = m_replies;
         m_replies.clear();
         for (QNetworkReply *r : replies)
-            r->abort(); // 各 finished 回调里 deleteLater 释放
+            LlmUtils::cancelReply(r); // 各 finished 回调里 deleteLater 释放
     }
 }
 

@@ -445,7 +445,7 @@ void KnowledgeAgent::cancel()
     m_busy = false;
     if (m_reply) {
         // postChat 约定：abort 后 ok/fail 均不回调，对象由其内部 finished 钩子释放
-        m_reply->abort();
+        LlmUtils::cancelReply(m_reply);
         m_reply = nullptr;
     }
 }

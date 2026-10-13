@@ -42,6 +42,12 @@ private:
         qint64 weightMs = 0; // 该步输出媒体时长，未知为 0
     };
 
+protected:
+    // 导出进行中不允许关窗/Esc：会杀 ffmpeg 并残留临时目录与半截输出（2026-10-13 实审）
+    void closeEvent(QCloseEvent *event) override;
+    void reject() override;
+
+private:
     bool ensureFfmpeg(QString *outPath) const;
     bool ensureTmpDir();
     void cleanupTmp();

@@ -7,6 +7,7 @@
 #include <QMainWindow>
 #include <QMap>
 #include <QSet>
+#include <atomic>
 
 #include "knowledgeagent.h" // AI 助手指令结构（AgentCommand）作为成员函数参数
 #include "settingsdialog.h" // openSettings 用 SettingsDialog::Page（设置页枚举索引）
@@ -255,7 +256,7 @@ private:
     QString m_assistLastUtterance;      // 助手最近收到的原话（chat/答疑兜底用）
     QNetworkReply *m_assistChatReply = nullptr; // 助手闲聊/用法咨询的在途流式请求
     int m_assistChatGen = 0;            // 该请求的代次（新一轮提问即作废旧流）
-    int m_assistFrameGen = 0;           // 对话嵌帧抓取代次（换视频/新提问作废在途抓帧）
+    std::atomic<int> m_assistFrameGen{0}; // 对话嵌帧抓取代次（换视频/新提问/退出作废在途抓帧；线程池跨线程读）
     SubtitleCoordinator *m_subCoord = nullptr; // 字幕状态机（识别→校对→已保存）
     bool m_autoSkipPending = false; // 开启自动去静音时等待自动分析结果后再启用
     // 画质 Agent（徽章展示用；详情来自播放器 enhanceAgentStateChanged 信号）

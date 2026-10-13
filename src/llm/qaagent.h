@@ -16,6 +16,7 @@
 #include <QStringList>
 #include <QVector>
 #include <atomic>
+#include <memory>
 
 class QNetworkReply;
 template <typename T> class QFutureWatcher;
@@ -104,7 +105,9 @@ private:
     QString m_path;
     QString m_question;
     bool m_busy = false;
-    std::atomic<int> m_generation{0};
+    // shared_ptr 承载：线程池里的扫帧 lambda 按值捕获它，QaAgent 先亡也能安全读代次
+    //（裸 this 解引用在析构竞态下是 UAF——2026-10-13 实审修复）
+    std::shared_ptr<std::atomic<int>> m_generation{std::make_shared<std::atomic<int>>(0)};
     QNetworkReply *m_reply = nullptr; // 单请求路径（普通答疑/单段提炼快路径）
 
     // 提炼多路状态（仅 extract 模式；stop() 统一作废）

@@ -76,6 +76,12 @@ struct ChatParams
     QString serviceLabel;
 };
 
+// 取消/超时的语义（2026-10-13 定案）：经 cancelReply() 的取消＝静默（两回调都不触发，
+// 消费端已自行收尾）；**传输超时**（setTransferTimeout）此前与取消同错误码被静默吞掉，
+// 消费端 busy 永久卡死、成员 reply 悬垂 UAF（qaagent 实审抓到）——现在超时会走 fail。
+// 因此取消请求一律调 cancelReply()，不要裸调 reply->abort()。
+void cancelReply(QNetworkReply *reply);
+
 // onDelta 可选：流式时每收到一段增量就回调**累积到当前的全文**（消费端无需自己拼接）。
 QNetworkReply *postChat(const QString &prompt, const ChatParams &params,
                         const std::function<void(const QString &)> &ok,

@@ -217,7 +217,7 @@ void MainWindow::closeEvent(QCloseEvent *event)
     // 中止助手的在途请求：闲聊流式/意图解析/答疑的回调都捕获了 this，
     // 退出后若网络响应才到，会打在半析构的主窗口上（退出期崩溃）
     if (m_assistChatReply) {
-        m_assistChatReply->abort();
+        LlmUtils::cancelReply(m_assistChatReply);
         m_assistChatReply = nullptr;
     }
     if (m_agent)
@@ -1037,7 +1037,7 @@ void MainWindow::wireSubtitleSignals()
     connect(m_playerWidget, &VideoPlayerWidget::mediaLoaded, this,
             [this](const QString &path, qint64 dur) {
                 if (path.isEmpty())
-                return;
+                    return;
                 // 换视频作废在途的对话嵌帧抓帧（旧帧不再补进新对话上下文）
                 ++m_assistFrameGen;
                 // 视频绑定统一走 hub（转发 总览/卡片/知识点 三个子视图；知识点面板
@@ -2542,7 +2542,7 @@ void MainWindow::openAssistant()
             ++m_assistChatGen;
             ++m_assistFrameGen; // 在途画面截取一并作废
             if (m_assistChatReply) {
-                m_assistChatReply->abort();
+                LlmUtils::cancelReply(m_assistChatReply);
                 m_assistChatReply = nullptr;
             }
             if (m_agent && m_agent->busy())
@@ -2557,7 +2557,7 @@ void MainWindow::openAssistant()
             ++m_assistChatGen;
             ++m_assistFrameGen; // 在途画面截取一并作废：别把旧对话的帧补进新会话
             if (m_assistChatReply) {
-                m_assistChatReply->abort();
+                LlmUtils::cancelReply(m_assistChatReply);
                 m_assistChatReply = nullptr;
             }
             if (m_agent && m_agent->busy())
@@ -2590,7 +2590,7 @@ void MainWindow::handleAssistantUtterance(const QString &text)
     // 新一轮提问：作废在途的闲聊流式与意图解析（迟到回调经代次校验丢弃）
     ++m_assistChatGen;
     if (m_assistChatReply) {
-        m_assistChatReply->abort();
+        LlmUtils::cancelReply(m_assistChatReply);
         m_assistChatReply = nullptr;
     }
     if (m_agent->busy())

@@ -11,6 +11,7 @@
 #include "subtitlestore.h"
 
 #include <QCheckBox>
+#include <QCloseEvent>
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
@@ -209,8 +210,11 @@ ExportDialog::ExportDialog(const QString &srcPath, qint64 durationMs, QWidget *p
 
     // 后台预探测视频分辨率：烧录字幕的字号/边距按画面高度换算，而同步 ffmpeg 探测
     // 最长 8s——不能等用户点「开始导出」时才在 GUI 线程跑。以 this 为上下文接收结果，
-    // 对话框先销毁则回调自动丢弃。
-    const QString ff = MediaUtils::findFfmpeg();
+    // 对话框先销毁则回调自动丢弃。ffmpeg 口径与实际编码一致（设置优先，见 ensureFfmpeg），
+    // 否则设置了 ffmpeg 而PATH搜不到时预探测不跑、烧录字号按 720 基准换算失真。
+    QString ff = AppSettings::ffmpegPath();
+    if (ff.isEmpty())
+        ff = MediaUtils::findFfmpeg();
     if (!ff.isEmpty() && QFileInfo::exists(srcPath)) {
         (void)QtConcurrent::run([ff, srcPath]() {
             int w = 0, h = 0;
@@ -422,6 +426,27 @@ ExportDialog::ExportDialog(const QString &srcPath, qint64 durationMs, QWidget *p
     });
 }
 
+// 导出进行中不允许关窗：exec 返回即析构栈对象——会杀 ffmpeg、残留临时目录与半截输出
+void ExportDialog::closeEvent(QCloseEvent *event)
+{
+    if (m_proc) {
+        event->ignore();
+        m_status->setText(QStringLiteral("导出进行中——请先点「取消」再关闭"));
+        return;
+    }
+    QDialog::closeEvent(event);
+}
+
+// Esc 走 reject：同样拦住"进行中"的静默中止
+void ExportDialog::reject()
+{
+    if (m_proc) {
+        m_status->setText(QStringLiteral("导出进行中——请先点「取消」再关闭"));
+        return;
+    }
+    QDialog::reject();
+}
+
 bool ExportDialog::ensureFfmpeg(QString *outPath) const
 {
     QString ff = AppSettings::ffmpegPath();
@@ -562,8 +587,11 @@ void ExportDialog::buildPlans()
 
     const bool remove = m_skipSilence->isChecked() && m_hasRanges;
     const bool burn = m_burnSub->isChecked() && m_hasCues;
-    if ((remove || burn) && !ensureTmpDir())
+    if ((remove || burn) && !ensureTmpDir()) {
+        m_status->setText(QStringLiteral("创建临时目录失败（%TEMP% 不可写或磁盘已满？）"));
+        Logger::instance().error(QStringLiteral("导出失败：临时目录创建失败 %1").arg(m_tmpDir));
         return;
+    }
 
     // 保留段在滤镜构造前统一算好：烧录字幕重映射与阶段一裁剪共用同一份
     QList<KeepSeg> keeps;
@@ -605,9 +633,17 @@ void ExportDialog::buildPlans()
         // 去静音时字幕按保留段重映射到合并输出（0 起始）；否则按自定义范围平移
         const QString srt = remove ? makeTrimmedSubtitleFile(m_src, keeps, m_tmpDir)
                                    : makeSubtitleFile(custom ? startMs : 0);
-        if (!srt.isEmpty())
+        if (!srt.isEmpty()) {
             vf << QStringLiteral("subtitles=%1%2")
                       .arg(escapeFilterPath(srt), burnStyleSuffix(m_probedHeight)); // 样式与播放一致
+        } else {
+            // 明确勾了烧录但没产出字幕文件（范围内无有效 cue/临时写入失败）：如实告知，
+            // 不静默产出无字幕的"成功"成片
+            const QString warn = QStringLiteral("烧录字幕：范围内没有可用的字幕条目，本次导出不含字幕");
+            m_status->setText(warn);
+            m_log->appendPlainText(warn);
+            Logger::instance().warn(QStringLiteral("导出：%1（%2）").arg(warn, m_src));
+        }
     }
 
     QString mergeSrc = m_src;
@@ -632,7 +668,11 @@ void ExportDialog::buildPlans()
             p.label = QStringLiteral("截取保留段 %1/%2").arg(i + 1).arg(keeps.size());
             p.weightMs = dur; // 用于进度合计
             m_plans.append(p);
-            listLines << QStringLiteral("file '%1'").arg(segPath);
+            // concat 清单用单引号包裹：路径里的单引号按 demuxer 规则转义成两个单引号
+            //（%TEMP% 含用户名，Windows 用户名允许单引号——不转义会解析破碎误走回退）
+            listLines << QStringLiteral("file '%1'")
+                          .arg(QString(segPath).replace(QLatin1Char('\''),
+                                                        QStringLiteral("''")));
         }
         m_mergeTmp = m_tmpDir + QStringLiteral("/merged.ts");
         Plan concat;
@@ -815,6 +855,14 @@ void ExportDialog::startNext()
     m_proc->setProcessChannelMode(QProcess::SeparateChannels);
     connect(m_proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
             [this](int code, QProcess::ExitStatus) { onFinished(code); });
+    // FailedToStart 不发 finished（Qt 文档化行为）：不在此收尾则状态机永久卡死、
+    // 「取消」也救不回来（kill 一个 NotRunning 进程是空操作）。范式同 silencedetector。
+    connect(m_proc, &QProcess::errorOccurred, this, [this](QProcess::ProcessError err) {
+        if (err != QProcess::FailedToStart)
+            return;
+        m_errBuf = QByteArrayLiteral("ffmpeg 无法启动（路径不可执行或缺少运行库）");
+        onFinished(-1);
+    });
     connect(m_proc, &QProcess::readyReadStandardOutput, this, [this]() {
         const QByteArray data = m_proc->readAllStandardOutput();
         const QRegularExpression re(QStringLiteral("out_time_us=(-?\\d+)"));
@@ -848,11 +896,18 @@ void ExportDialog::startNext()
 
 void ExportDialog::onFinished(int code)
 {
+    // 本步进程已结束（无论成败）：清引用，让 closeEvent 的"进行中"守卫恢复准许关窗
+    if (m_proc) {
+        m_proc->deleteLater();
+        m_proc = nullptr;
+    }
     if (m_cancelled || m_finished) {
         if (m_cancelled) {
             m_status->setText(QStringLiteral("已取消"));
             m_log->appendPlainText(QStringLiteral("导出已取消"));
         }
+        // 半截输出文件不可播（mp4 缺 moov），留在目标路径与"已取消/失败"语义不符
+        QFile::remove(m_out);
         cleanupTmp();
         m_run->setEnabled(true);
         m_cancel->setEnabled(false);
@@ -882,6 +937,7 @@ void ExportDialog::onFinished(int code)
         m_log->appendPlainText(err.isEmpty() ? QStringLiteral("ffmpeg 无错误输出")
                                               : err.right(800));
         Logger::instance().error(QStringLiteral("导出失败：%1").arg(err.right(300)));
+        QFile::remove(m_out); // 失败的半截输出不可播，清掉
         cleanupTmp();
         m_run->setEnabled(true);
         m_cancel->setEnabled(false);

@@ -247,7 +247,7 @@ void KnowledgeExtractor::stop()
     if (m_reply) {
         QNetworkReply *r = m_reply;
         m_reply = nullptr;
-        r->abort();
+        LlmUtils::cancelReply(r);
     }
 }
 
