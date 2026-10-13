@@ -37,7 +37,6 @@ public:
 
     const QList<TaskItem> &tasks() const { return m_tasks; }
     bool isRunning() const { return m_runningId >= 0; }
-    int doneCount() const { return m_done; }
     int totalCount() const;
     // 查找某视频的监视型任务 id（找不到返回 -1）。op 缺省查实时字幕行；
     // 实时 AI 优化字幕等新的监视行按 op 区分（同视频可同时有多条监视行）
@@ -67,7 +66,6 @@ public:
 
 public slots:
     void start();   // 手动开始（队列非空且空闲时有效）
-    void cancel();  // 停止调度：中止当前总结 llama，当前任务完成后不再执行后续任务（closeEvent 用 stopAll）
     void cancelTask(int id); // 取消单条任务：排队的直接移除；正在执行的杀死其所有进度后继续下一任务
     void removeTasks(const QList<int> &ids); // 移除（跳过正在执行的任务；live/Summary 允许移除）
     void clearFinished();                     // 清空已结束的任务行

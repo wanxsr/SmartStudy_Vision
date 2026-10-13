@@ -51,9 +51,11 @@ SilencePanelWidget::SilencePanelWidget(QWidget *parent)
                 const QAction *chosen = menu.exec(m_table->viewport()->mapToGlobal(pos));
                 if (!chosen)
                     return;
-                if (chosen == jumpAct && item)
-                    emit jumpRequested(item->data(Qt::UserRole).toLongLong());
-                else if (chosen == clearAct)
+                if (chosen == jumpAct && item) {
+                    // 时间存在首列(0) UserRole：点中「时长」等列时也取同行首列（否则跳到 0:00）
+                    const QTableWidgetItem *first = m_table->item(item->row(), 0);
+                    emit jumpRequested(first ? first->data(Qt::UserRole).toLongLong() : 0);
+                } else if (chosen == clearAct)
                     emit clearRequested();
             });
     lay->addWidget(m_table, 1);

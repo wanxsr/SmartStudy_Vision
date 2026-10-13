@@ -71,11 +71,8 @@ class ClipStore : public QObject
 public:
     static ClipStore &instance();
 
-    bool hasClips(const QString &videoPath) const;
     QVector<Clip> clips(const QString &videoPath) const;
 
-    // 追加若干断点（内部按 start 排序并去重，start 间距<1.5s 只保留第一个）
-    void addClips(const QString &videoPath, const QVector<Clip> &clips);
     void addClip(const QString &videoPath, const Clip &clip);
 
     // 用新一批「同来源」生成断点替换旧的一批：先删掉该视频里所有 type 类型的断点，再写入 clips。

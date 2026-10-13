@@ -96,11 +96,6 @@ void SubtitleCoordinator::persistSubtitles(const QString &path)
                          SubtitleStore::instance().isPolished(path));
 }
 
-void SubtitleCoordinator::onEditorContentChanged(const QString &path)
-{
-    persistSubtitles(path); // 用户编辑/导入 SRT 后即时固化
-}
-
 void SubtitleCoordinator::onCuesUpdated(const QString &path)
 {
     // 部分进度周期落盘（20s 一次）：中途关程序，下次打开从断点续识别而不是从头来

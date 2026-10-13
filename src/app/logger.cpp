@@ -7,6 +7,8 @@
 #include <QFileInfo>
 #include <QStandardPaths>
 
+#include <cstdio>
+
 namespace {
 
 // 文件日志：超过该大小轮转为 .old（保留上一份，够定位大多数问题）
@@ -14,6 +16,7 @@ constexpr qint64 kMaxLogBytes = 5 * 1024 * 1024;
 
 QMutex g_fileMutex;
 QtMessageHandler g_prevHandler = nullptr;
+bool g_handlerInstalled = false; // 幂等标志：qInstallMessageHandler 首装返回 nullptr，不能用 g_prevHandler 真值判断
 
 QString logFilePath()
 {
@@ -57,9 +60,15 @@ void fileMessageHandler(QtMsgType type, const QMessageLogContext &context, const
     if (context.category && *context.category && qstrcmp(context.category, "default") != 0)
         line += QStringLiteral(" (%1)").arg(QString::fromLatin1(context.category));
     appendToFile(line);
-    // 保留 Qt 缺省输出（Qt Creator 应用程序输出 / 控制台仍可见）
-    if (g_prevHandler)
+    if (g_prevHandler) {
         g_prevHandler(type, context, msg);
+    } else {
+        // 无前手（首装的常态）：Qt 缺省输出已被本处理器替换，手动补一份到 stderr，
+        // 保住"Qt Creator 应用程序输出/控制台仍可见"的承诺（GUI 无控制台时写入无害）
+        const QByteArray raw = line.toUtf8();
+        fprintf(stderr, "%s\n", raw.constData());
+        fflush(stderr);
+    }
 }
 
 } // namespace
@@ -74,9 +83,10 @@ void Logger::initFileLogging()
 {
     {
         QMutexLocker lock(&g_fileMutex);
-        if (g_prevHandler) // 已安装过（幂等）
+        if (g_handlerInstalled) // 已安装过（幂等）
             return;
         g_prevHandler = qInstallMessageHandler(fileMessageHandler);
+        g_handlerInstalled = true;
     }
     appendToFile(QStringLiteral("========== 知映启动 %1 ==========")
                      .arg(QDateTime::currentDateTime().toString(

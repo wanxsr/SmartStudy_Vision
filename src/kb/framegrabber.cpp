@@ -29,8 +29,9 @@ QVector<QPair<qint64, QString>> grabFrames(const QString &ffmpeg, const QString 
         for (int i = 0; i < total; ++i)
             pickIdx << i;
     } else {
-        for (int k = 0; k < maxFrames; ++k) // 均匀取样，覆盖首尾
-            pickIdx << qRound(k * double(total - 1) / (maxFrames - 1));
+        const int denom = qMax(1, maxFrames - 1); // maxFrames==1 时退化为取首帧（防除零产生 NaN 下标）
+        for (int k = 0; k < maxFrames; ++k)       // 均匀取样，覆盖首尾
+            pickIdx << qRound(k * double(total - 1) / denom);
     }
 
     if (!QDir().mkpath(dir))
@@ -39,7 +40,9 @@ QVector<QPair<qint64, QString>> grabFrames(const QString &ffmpeg, const QString 
     int n = 0;
     for (int idx : pickIdx) {
         const qint64 atMs = qMax<qint64>(0, sorted.at(idx).start + 500);
-        const QString jpg = QDir(dir).filePath(QStringLiteral("frame_%1.jpg").arg(n));
+        // 前缀 card_：与 grabAt 的按秒缓存 frame_<秒>.jpg 区分开——两套键（序号 vs 秒数）
+        // 同目录同前缀会让对话嵌帧在视频前几秒命中卡片断点帧（错图错宽）
+        const QString jpg = QDir(dir).filePath(QStringLiteral("card_%1.jpg").arg(n));
         QProcess p;
         ProcessRegistry::add(&p); // 退出时统一补杀
         p.start(ffmpeg, {QStringLiteral("-y"), QStringLiteral("-hide_banner"),
@@ -55,7 +58,7 @@ QVector<QPair<qint64, QString>> grabFrames(const QString &ffmpeg, const QString 
         else
             Logger::instance().warn(QStringLiteral("抓帧失败 @ %1ms：%2")
                                         .arg(atMs)
-                                        .arg(QDir(dir).filePath(QStringLiteral("frame_%1.jpg").arg(n))));
+                                        .arg(QDir(dir).filePath(QStringLiteral("card_%1.jpg").arg(n))));
         ++n;
     }
     return frames;
@@ -70,7 +73,8 @@ QString thumbDirFor(const QString &video)
 }
 
 // 精确时刻单帧（设计见 framegrabber.h）。与 grabFrames 不同：不偏移 +0.5s、
-// 按秒命名复用缓存（同一秒重复抓是零成本命中）。
+// 按秒命名复用缓存（同一秒重复抓是零成本命中）；文件名前缀 frame_ 与卡片批量的
+// card_ 互不重叠，两条缓存链路不会互相喂错分辨率的图。
 QString grabAt(const QString &ffmpeg, const QString &video, qint64 ms, int width,
                const QString &dir)
 {

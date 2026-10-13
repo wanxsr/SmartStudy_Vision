@@ -6,6 +6,7 @@
 
 #include <QColor>
 #include <QDropEvent>
+#include <QItemSelectionModel>
 #include <algorithm>
 #include <QEvent>
 #include <QFileInfo>
@@ -182,10 +183,15 @@ void TaskQueuePanel::reload()
     }
 
     if (!selectedIds.isEmpty()) {
+        // 逐行 Select|Rows 累加恢复多选（selectRow 是 ClearAndSelect 语义，
+        // 循环调用会把多选塌缩成最后一行）；先清一次再累加
+        QItemSelectionModel *sel = m_table->selectionModel();
+        sel->clearSelection();
         for (int r = 0; r < newCount; ++r) {
             if (auto *it = m_table->item(r, 0)) {
                 if (selectedIds.contains(it->data(Qt::UserRole).toInt()))
-                    m_table->selectRow(r);
+                    sel->select(m_table->model()->index(r, 0),
+                                QItemSelectionModel::Select | QItemSelectionModel::Rows);
             }
         }
     }

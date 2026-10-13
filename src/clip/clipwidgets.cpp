@@ -110,10 +110,13 @@ ClipManagerWidget::ClipManagerWidget(QWidget *parent)
                 }
             });
 
-    connect(&ClipStore::instance(), &ClipStore::clipsChanged, this, [this](const QString &path) {
-        if (path == m_path)
-            populate();
-    });
+    connect(&ClipStore::instance(), &ClipStore::clipsChanged, this,
+            [this](const QString &path) {
+                // m_selfUpdate 期间是本类自己在写库（就地改名），不重建表格——
+                // 否则 populate 会全量重铺并把选区打回第 0 行
+                if (path == m_path && !m_selfUpdate)
+                    populate();
+            });
 
     m_table->setEnabled(false);
     populate();
@@ -228,7 +231,11 @@ void ClipManagerWidget::renameClipAt(int row)
     if (!ok || text.trimmed().isEmpty())
         return;
     list[row].label = text.trimmed();
+    m_selfUpdate = true; // 就地更新单元格文本，不走 populate 全表重建（保住选区与滚动位置）
     ClipStore::instance().setClips(m_path, list);
+    if (QTableWidgetItem *it = m_table->item(row, 2))
+        it->setText(list.at(row).label);
+    m_selfUpdate = false;
     Logger::instance().info(QStringLiteral("断点管理：重命名 %1 → %2")
                                 .arg(clipHms(list.at(row).start), list.at(row).label));
 }

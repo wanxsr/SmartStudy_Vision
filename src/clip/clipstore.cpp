@@ -45,11 +45,6 @@ ClipStore::ClipStore(QObject *parent)
 {
 }
 
-bool ClipStore::hasClips(const QString &videoPath) const
-{
-    return !videoPath.isEmpty() && m_clips.contains(videoPath) && !m_clips.value(videoPath).isEmpty();
-}
-
 QVector<Clip> ClipStore::clips(const QString &videoPath) const
 {
     return m_clips.value(videoPath);
@@ -87,18 +82,6 @@ void ClipStore::addClip(const QString &videoPath, const Clip &clip)
 {
     QVector<Clip> list = m_clips.value(videoPath);
     list << clip;
-    normalize(list);
-    m_clips.insert(videoPath, list);
-    persist(videoPath);
-    emit clipsChanged(videoPath);
-}
-
-void ClipStore::addClips(const QString &videoPath, const QVector<Clip> &clips)
-{
-    if (clips.isEmpty())
-        return;
-    QVector<Clip> list = m_clips.value(videoPath);
-    list += clips;
     normalize(list);
     m_clips.insert(videoPath, list);
     persist(videoPath);

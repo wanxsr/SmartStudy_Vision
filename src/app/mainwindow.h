@@ -57,9 +57,6 @@ public:
     explicit MainWindow(QWidget *parent = nullptr);
     ~MainWindow() override;
 
-    VideoPlayerWidget *videoPlayer() const { return m_playerWidget; }
-    CourseListView *courseList() const { return m_courseList; }
-
     // zhiying:// 协议跳转入口（main.cpp 的协议监听回调到这；第二实例转发/首实例自启共用）
     void openJumpUrl(const QString &url);
 
@@ -225,7 +222,6 @@ private:
     TaskManager *m_taskMgr = nullptr;
     TaskQueuePanel *m_taskQueuePanel = nullptr;
     LiveSubtitleController *m_liveSub = nullptr;
-    TextPolisher *m_polisher = nullptr;   // 主窗口实时校对器（由 SubtitleCoordinator 创建持有）
     // 知识内容区（AI 助手窗口右侧，原独立知识中心窗内容）：总览 | 知识文档 两页签
     // （卡片/知识点/导图统一组稿进知识文档页；导图弹窗化；术语网已下线，2026-10-07）。
     // 创建时挂在主窗口下保持隐藏，首次打开经 openAssistant 装入助手窗口右侧。

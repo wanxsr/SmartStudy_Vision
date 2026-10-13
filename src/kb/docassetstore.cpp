@@ -182,11 +182,6 @@ bool DocAssetStore::hasKeyframes(const QString &path) const
     return readKind(path, QStringLiteral("keyframes"), nullptr);
 }
 
-bool DocAssetStore::hasQuiz(const QString &path) const
-{
-    return readKind(path, QStringLiteral("quiz"), nullptr);
-}
-
 void DocAssetStore::removeFor(const QString &path)
 {
     if (path.isEmpty() || !ensureDb())

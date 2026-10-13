@@ -155,15 +155,10 @@ double silenceMinSeconds()
 QString asrEngine()
 {
     QSettings s;
-    QString v = s.value(QStringLiteral("asr/engine")).toString().trimmed();
-    if (v.isEmpty()) {
-        // 兼容旧配置 subtitle/engine：显式 mock 仍走模拟，其余视作 auto
-        const QString legacy =
-            s.value(QStringLiteral("subtitle/engine")).toString().trimmed();
-        v = (legacy == QStringLiteral("mock")) ? QStringLiteral("mock")
-                                               : QStringLiteral("auto");
-    }
-    return v;
+    // 旧键 subtitle/engine 的兼容读取已删：main.cpp 启动清理自 2026-09-14 就会删掉它，
+    // 兼容分支永远读不到数据（审计 2026-10-13 定案：删兼容读，保留启动清理）
+    const QString v = s.value(QStringLiteral("asr/engine")).toString().trimmed();
+    return v.isEmpty() ? QStringLiteral("auto") : v;
 }
 
 QString senseVoiceModelPath()
@@ -988,9 +983,6 @@ QWidget *SettingsDialog::makeEnhancePage()
     // 清除全部手动干预（Agent 恢复全自动）
     auto *autoBtn = new QPushButton(QStringLiteral("恢复全自动（清除微调偏移）"), w);
     connect(autoBtn, &QPushButton::clicked, this, [this](bool) {
-        QSettings s;
-        for (const char *k : { "vivid", "denoise", "tone", "sharpen" })
-            s.setValue(QStringLiteral("enhance/pin%1").arg(QLatin1String(k)), -1);
         // 初始值重置为当前界面值：避免之后点保存又把当前值写成干预
         m_enhanceInit[0] = m_enVividChk->isChecked() ? m_enVividSpin->value() : 0;
         m_enhanceInit[1] = m_enDenoiseChk->isChecked() ? m_enDenoiseSpin->value() : 0;

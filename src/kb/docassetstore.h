@@ -24,7 +24,6 @@ public:
     bool getKeyframes(const QString &path, QVector<KeyframeItem> *out) const;
     bool getQuiz(const QString &path, QVector<QuizItem> *out) const;
     bool hasKeyframes(const QString &path) const;
-    bool hasQuiz(const QString &path) const;
     // 移除课程：清该视频全部资产（有删除才发 changed）
     void removeFor(const QString &path);
 

@@ -94,6 +94,7 @@ set(PROJECT_SOURCES
         src/kb/docexporter.h
         src/kb/docassetstore.cpp
         src/kb/docassetstore.h
+        src/kb/docassettypes.h
         src/kb/mdrender.cpp
         src/kb/mdrender.h
         src/kb/knowledgehubwidget.cpp

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ===== 知识文档整合导出自测（离线）=====
 # 从 src/kb/docexporter.cpp 抽取匿名命名空间的纯函数区（tsLabel/singleLine/大纲/
-# 卡片渲染/术语索引），连同真实 mindmap.cpp/knowledgemap.cpp/cardstore.cpp 一起编译，
+# 卡片渲染/术语索引），连同真实 mindmap.cpp/cardstore.cpp 一起编译，
 # 验证导出文档的 Markdown 组装规则。Store/DB 不参与（buildDocument 不在此测）。
 # 注意：中文断言一律 QString::fromUtf8（QLatin1String 会按 Latin-1 解码成乱码，恒不相等）。
 # 用法: bash tools/docexporter_selftest.sh [--keep]

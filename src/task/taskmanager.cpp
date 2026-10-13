@@ -201,60 +201,6 @@ void TaskManager::start()
     processNext();
 }
 
-void TaskManager::cancel()
-{
-    if (!isRunning())
-        return;
-    Logger::instance().info(QStringLiteral("用户请求取消批量任务"));
-    m_cancelled = true;
-    // 静音检测可直接中止子进程，字幕/断点等待其当前结果返回后统一收尾；
-    // 云端生成器（总结/AI断点/知识点/卡片/帧OCR/优化）stop 后只会静默作废在途结果
-    //（代次守卫，不发失败信号），降噪进程杀掉后回调也被守卫丢弃——这些任务须在此直接收尾
-    if (m_detector)
-        m_detector->cancel(); // 静音例外：finished(cancelled) 回调自会 finishCancelled
-    if (m_summaryGen)
-        m_summaryGen->stop();
-    if (m_clipFinder)
-        m_clipFinder->stop();
-    m_clipAiStage = ClipAiStage::Idle;
-    m_pendingLocalClips.clear();
-    if (m_knowledgeExtractor)
-        m_knowledgeExtractor->stop();
-    if (m_cardGen)
-        m_cardGen->stop();
-    if (m_mindMapGen)
-        m_mindMapGen->stop();
-    if (m_frameOcr)
-        m_frameOcr->stop();
-    if (m_polisher)
-        m_polisher->stop();
-    if (m_denoiseProc) {
-        m_denoiseProc->kill();
-        m_denoiseProc->deleteLater();
-        m_denoiseProc = nullptr;
-    }
-    // 运行中的“可中止型”任务直接收尾（finishCancelled → processNext → abortRest
-    // 标记留队任务取消并结束队列）；静音由回调收尾、字幕/断点跑完当前结果，均不在列
-    const int rid = m_runningId;
-    if (rid >= 0 && taskIndex(rid) >= 0) {
-        switch (m_tasks.at(taskIndex(rid)).op) {
-        case TaskOp::Summary:
-        case TaskOp::AiClip:
-        case TaskOp::Knowledge:
-        case TaskOp::Cards:
-        case TaskOp::MindMap:
-        case TaskOp::Keyframes:
-        case TaskOp::Quiz:
-        case TaskOp::Polish:
-        case TaskOp::Denoise:
-            finishCancelled(rid, QStringLiteral("已取消"));
-            break;
-        default:
-            break; // Subtitle/Clip/Silence：按上述口径不在此收尾
-        }
-    }
-}
-
 // 退出/关闭时无条件中止所有在跑子进程与留队任务（closeEvent 调用）
 void TaskManager::stopAll()
 {
@@ -895,11 +841,11 @@ void TaskManager::beginAiClip(const TaskItem &item)
                 });
     }
     if (!SubtitleStore::instance().hasCues(path)) {
-        finishTask(id, false, QStringLiteral("该视频没有字幕，无法 AI 自动断点"));
+        finishTask(id, false, QStringLiteral("该视频没有字幕，无法 AI 自动标签"));
         return;
     }
     m_clipAiStage = ClipAiStage::AutoDetect;
-    setStatus(id, TaskState::Running, QStringLiteral("AI 自动断点…"));
+    setStatus(id, TaskState::Running, QStringLiteral("AI 自动标签…"));
     // item.arg 是面板关键词框的内容：作为"关注点"引导 AI；留空=自动按题目/知识点切分。
     // 时长探测（同步跑 ffmpeg，最长 10s）放后台线程，回 GUI 后再发起云端查找
     const QVector<Subtitle::Cue> cues = SubtitleStore::instance().cues(path);

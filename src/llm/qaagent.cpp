@@ -131,7 +131,8 @@ QStringList QaTerms::splitSearchTerms(const QString &text)
 
 namespace {
 
-// 与 LlmUtils::formatDuration 同格式（不足 1 小时为 MM:SS）。单独实现是为了让本组
+// 提炼条目的时间格式：不足 1 小时为 M:SS（分钟不补零，与 LlmUtils::formatDuration 的
+// 补零 MM:SS 略有差异；解析端 parseTimedItems 两种都认）。单独实现是为了让本组
 // 纯函数自包含——自测 harness 只抽取 qaagent.cpp 一个文件编译，不带 llmutils
 QString qaHms(qint64 totalSeconds)
 {

@@ -60,6 +60,13 @@ void SilenceDetector::start(const QString &videoPath, const QString &ffmpegPath,
     connect(m_proc, &QProcess::finished, this, [this](int code, QProcess::ExitStatus) {
         onFinished(code);
     });
+    // Qt 文档化行为：进程启动失败（FailedToStart，路径存在但不可执行/缺运行库）只发
+    // errorOccurred、不发 finished——不在此收尾则 m_busy 永真，此后所有静音分析静默失效。
+    // 其余错误类型（Crashed 等）随后必有 finished，交给 finished 路径统一收尾。
+    connect(m_proc, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
+        if (error == QProcess::FailedToStart)
+            onFinished(-1, QStringLiteral("ffmpeg 无法启动（路径不可执行或缺少运行库）"));
+    });
     connect(m_proc, &QProcess::readyRead, this, [this]() {
         const QByteArray chunk = m_proc->readAll();
         // 进度只需"最新位置"：只扫描本次新增的数据块。对全量累积输出反复跑正则
@@ -101,7 +108,7 @@ void SilenceDetector::cancel()
     }
 }
 
-void SilenceDetector::onFinished(int exitCode)
+void SilenceDetector::onFinished(int exitCode, const QString &startError)
 {
     const QString path = m_path;
     const bool cancelled = m_cancel;
@@ -157,7 +164,9 @@ void SilenceDetector::onFinished(int exitCode)
         m_busy = false;
     }
 
-    const QString err = cancelled ? QString() : (exitCode == 0 ? QString()
-                                                               : QStringLiteral("ffmpeg 返回错误码 %1").arg(exitCode));
+    const QString err = cancelled ? QString()
+                                  : (!startError.isEmpty() ? startError
+                                  : (exitCode == 0 ? QString()
+                                                   : QStringLiteral("ffmpeg 返回错误码 %1").arg(exitCode)));
     emit finished(path, ranges, cancelled, err);
 }

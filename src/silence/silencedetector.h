@@ -33,7 +33,7 @@ signals:
     void progress(int percent); // 检测进度 0~99（时长未知时不发）
 
 private:
-    void onFinished(int exitCode);
+    void onFinished(int exitCode, const QString &startError = QString());
     QProcess *m_proc = nullptr;
     QString m_path;
     bool m_busy = false;

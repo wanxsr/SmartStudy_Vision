@@ -45,7 +45,6 @@ public:
     void handleMediaLoaded(const QString &path, qint64 durationMs, qint64 resumePosMs);
     void startSubtitleGeneration(const QString &path, bool quiet = false);
     void ensureCachedSubtitles(const QString &path); // 磁盘成稿装载（内存优先）
-    void onEditorContentChanged(const QString &path); // 编辑器/SRT 改动 → 即时固化
     void onCuesUpdated(const QString &path);          // 实时识别出字 → 部分进度节流落盘(20s)
     void persistActiveProgress(const QString &path);  // 关窗时实时识别在跑 → 立即落盘部分进度
 
@@ -62,7 +61,6 @@ public:
     void persistSubtitles(const QString &path);
     void cancelPolishFor(const QString &path); // 移除课程：丢弃该视频排队/在跑校对块
     void shutdownPolish() const;               // 关窗：停校对（杀 llama 进程+清排队块）
-    TextPolisher *polisher() const { return m_polisher; } // 实例归协调器所有
 
 signals:
     void notifyUser(const QString &message, int timeoutMs); // → 主窗口状态栏

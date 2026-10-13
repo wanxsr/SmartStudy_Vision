@@ -233,9 +233,9 @@ void AiClipFinder::requestChunk(int index)
     const int total = qMax(1, static_cast<int>(m_cues.size()));
     const int share = qMax(kMinPerChunk, m_target * count / total);
     emit stateChanged(m_chunks.size() > 1
-                          ? QStringLiteral("AI 自动断点… 第 %1/%2 段")
+                          ? QStringLiteral("AI 自动标签… 第 %1/%2 段")
                                 .arg(index + 1).arg(m_chunks.size())
-                          : QStringLiteral("AI 自动断点…"));
+                          : QStringLiteral("AI 自动标签…"));
 
     const int gen = m_generation.current();
     LlmUtils::ChatParams params;

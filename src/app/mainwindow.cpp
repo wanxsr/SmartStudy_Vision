@@ -224,8 +224,8 @@ void MainWindow::closeEvent(QCloseEvent *event)
     // 必须先落盘再 stop：QMediaPlayer::stop() 会把位置重置为 0
     flushHistory();
     // 实时识别进行中：把已识别的部分进度也落盘（下次打开从断点续识别）
-    if (m_liveSub && m_liveSub->isActiveFor(m_playerWidget->currentFilePath()))
-        persistSubtitles(m_playerWidget->currentFilePath());
+    if (m_subCoord)
+        m_subCoord->persistActiveProgress(m_playerWidget->currentFilePath());
     // 提前停播放并带超时等后端安静，规避“seek 进行中销毁播放器”的退出死锁
     if (m_playerWidget)
         m_playerWidget->shutdownPlayback();
@@ -287,7 +287,6 @@ void MainWindow::setupCentralLayout()
         return enqueueTasks(paths, op, arg, quiet, QFileInfo(paths.value(0)).fileName());
     };
     m_subCoord = new SubtitleCoordinator(std::move(ctx), m_taskMgr, m_liveSub, this);
-    m_polisher = m_subCoord->polisher(); // 主窗口保留指针供既有流程查询（实例归协调器所有）
     connect(m_subCoord, &SubtitleCoordinator::notifyUser, this,
             [this](const QString &msg, int timeoutMs) { statusBar()->showMessage(msg, timeoutMs); });
 
@@ -2301,8 +2300,8 @@ void MainWindow::purgeVideoData(const QString &path)
         if (!ids.isEmpty())
             m_taskMgr->removeTasks(ids);
     }
-    if (m_polisher)
-        m_polisher->cancelFor(path); // 丢弃该视频排队/在跑的 AI 校对块
+    if (m_subCoord)
+        m_subCoord->cancelPolishFor(path); // 丢弃该视频排队/在跑的 AI 校对块，并清校对计数残留
 
     // 各存储与磁盘缓存
     SubtitleStore::instance().removeCues(path);
