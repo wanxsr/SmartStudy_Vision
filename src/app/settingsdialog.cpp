@@ -1,23 +1,97 @@
 #include "settingsdialog.h"
 
 #include "fontlibrary.h"
+#include "llmutils.h"
+#include "uihelpers.h"
 
 #include <QCheckBox>
 #include <QColorDialog>
 #include <QComboBox>
 #include <QDoubleSpinBox>
+#include <QEvent>
 #include <QFileDialog>
+#include <QFileInfo>
 #include <QFormLayout>
+#include <QFrame>
+#include <QGroupBox>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QLabel>
 #include <QLineEdit>
+#include <QPixmap>
 #include <QPushButton>
+#include <QScrollArea>
 #include <QSettings>
 #include <QSpinBox>
 #include <QTableWidget>
 #include <QTabWidget>
+#include <QTimer>
 #include <QVBoxLayout>
+
+#include <random>
+
+namespace {
+
+// 模型下拉：首项「自动」(data 为空)，随后列出发现的模型文件(以文件名显示、data 为绝对路径)。
+// 当前已配置的自定义路径不在发现列表里时也补进去，避免用户手动填过的路径丢失。
+void populateModelCombo(QComboBox *combo, const QString &current, const QStringList &discovered,
+                        const QString &autoLabel)
+{
+    combo->clear();
+    combo->addItem(autoLabel, QString());
+    for (const QString &path : discovered)
+        combo->addItem(QFileInfo(path).fileName(), path);
+    if (!current.isEmpty() && combo->findData(current) < 0)
+        combo->addItem(QFileInfo(current).fileName(), current);
+    const int sel = combo->findData(current);
+    combo->setCurrentIndex(sel >= 0 ? sel : 0);
+}
+
+// 长文本下拉不做宽度撑霸：sizeHint 只按 10 字估（横向滚动已禁用，撑爆页宽=内容被裁），
+// 展开弹层时仍按最长项显示，不影响可读性
+void makeComboShrinkable(QComboBox *combo)
+{
+    combo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    combo->setMinimumContentsLength(10);
+}
+
+// 说明文字一律可换行：设置页只允许纵向滚动，不换行的长句会把整页最小宽度撑爆
+QLabel *wrappedLabel(const QString &text, QWidget *parent)
+{
+    auto *l = new QLabel(text, parent);
+    l->setWordWrap(true);
+    return l;
+}
+
+// 画质预览的内置示例画面（未加载视频时用）：四个区块分别对应四段增强的效果
+// 右上彩色渐变→色彩段；左下暗部→亮度段；中下噪声→降噪段；右下细线→锐化段
+QImage makeEnhanceSampleFrame()
+{
+    QImage img(480, 300, QImage::Format_RGB888);
+    for (int y = 0; y < 150; ++y)
+        for (int x = 0; x < 480; ++x) {
+            const int r = 80 + x * 100 / 480;
+            const int g = 90 + y * 60 / 150;
+            const int b = 110 + ((x / 40) % 2) * 60;
+            img.setPixel(x, y, qRgb(r, g, b));
+        }
+    for (int y = 150; y < 300; ++y)
+        for (int x = 0; x < 240; ++x)
+            img.setPixel(x, y, qRgb(35 + (x % 60), 35 + (y % 50), 38));
+    std::mt19937 rng(2026);
+    std::uniform_int_distribution<int> noise(-28, 28);
+    for (int y = 150; y < 300; ++y)
+        for (int x = 240; x < 360; ++x) {
+            const int v = qBound(0, 110 + noise(rng), 255);
+            img.setPixel(x, y, qRgb(v, v, v));
+        }
+    for (int y = 150; y < 300; ++y)
+        for (int x = 360; x < 480; ++x)
+            img.setPixel(x, y, ((x + y) % 6 < 2) ? qRgb(80, 80, 80) : qRgb(170, 170, 170));
+    return img;
+}
+
+} // namespace
 
 namespace AppSettings {
 
@@ -56,14 +130,14 @@ QColor subtitleKeywordColor()
 {
     QSettings s;
     const QVariant v = s.value(QStringLiteral("subtitle/keywordColor"));
-    return v.isValid() ? v.value<QColor>() : QColor(QStringLiteral("#FFD700"));
+    return v.isValid() ? v.value<QColor>() : Theme::colorGold();
 }
 
 QColor clipMarkerColor()
 {
     QSettings s;
     const QVariant v = s.value(QStringLiteral("clip/markerColor"));
-    return v.isValid() ? v.value<QColor>() : QColor(QStringLiteral("#FFD700"));
+    return v.isValid() ? v.value<QColor>() : Theme::colorGold();
 }
 
 double silenceNoiseDb()
@@ -104,16 +178,26 @@ QString senseVoiceTokensPath()
     return s.value(QStringLiteral("asr/tokens")).toString().trimmed();
 }
 
-QString whisperCliPath()
+int asrSpeechGateDb()
 {
     QSettings s;
-    return s.value(QStringLiteral("whisper/cli")).toString();
+    const int v = s.value(QStringLiteral("asr/speechGateDb"), -30).toInt();
+    // 只允许三档，手改注册表出界时归位默认
+    return v >= -20 ? -20 : v <= -40 ? -40 : -30;
 }
 
-QString whisperModelPath()
+QString asrLanguage()
 {
     QSettings s;
-    return s.value(QStringLiteral("whisper/model")).toString();
+    const QString lang =
+        s.value(QStringLiteral("asr/language"), QStringLiteral("auto")).toString().trimmed();
+    // auto=不指定语言，由 SenseVoice 按音频内容自动检测(其原生支持 zh/en/ja/ko/yue)；
+    // 粤语(yue)选项已取消：旧配置存过 yue 的回落到自动检测
+    static const QStringList kAllowed = {QStringLiteral("auto"), QStringLiteral("zh"),
+                                         QStringLiteral("en"), QStringLiteral("ja"),
+                                         QStringLiteral("ko")};
+    return kAllowed.contains(lang, Qt::CaseInsensitive) ? lang.toLower()
+                                                        : QStringLiteral("auto");
 }
 
 bool autoRecognizeSubtitles()
@@ -140,23 +224,10 @@ QString polishModelPath()
     return s.value(QStringLiteral("llm/polishModel")).toString().trimmed();
 }
 
-QString summaryModelPath()
-{
-    QSettings s;
-    return s.value(QStringLiteral("llm/summaryModel")).toString().trimmed();
-}
-
 bool autoPolishSubtitles()
 {
     QSettings s;
     return s.value(QStringLiteral("llm/autoPolish"), true).toBool();
-}
-
-QString llmProvider()
-{
-    // 默认在线 API（免费大模型 GLM-4-Flash）；未配 Key 时总结自动回退本地模型
-    QSettings s;
-    return s.value(QStringLiteral("llm/provider"), QStringLiteral("openai")).toString().trimmed();
 }
 
 QString llmApiBase()
@@ -203,6 +274,61 @@ QString denoiseModelPath()
     return s.value(QStringLiteral("denoise/model")).toString().trimmed();
 }
 
+// ---- 知识卡片（cards/*，Obsidian 导出）----
+QString obsidianVault()
+{
+    QSettings s;
+    return s.value(QStringLiteral("cards/vault")).toString().trimmed();
+}
+
+bool autoExportCards()
+{
+    QSettings s;
+    return s.value(QStringLiteral("cards/autoExport"), false).toBool();
+}
+
+bool cardsWithFrames()
+{
+    // 生成知识卡片时是否结合断点画面（截帧配图 + 画面文字识别），默认开
+    QSettings s;
+    return s.value(QStringLiteral("cards/withFrames"), true).toBool();
+}
+
+// ---- 画质增强四段（enhance/*，键缺失时给温和的默认值：全关、强度 50）----
+namespace {
+
+bool enhanceOn(const char *key)
+{
+    QSettings s;
+    return s.value(QStringLiteral("enhance/%1").arg(key), false).toBool();
+}
+
+int enhanceStrength(const char *key)
+{
+    QSettings s;
+    return qBound(0, s.value(QStringLiteral("enhance/%1").arg(key), 50).toInt(), 100);
+}
+
+} // namespace
+
+bool enhanceVividOn() { return enhanceOn("vividOn"); }
+int enhanceVividStrength() { return enhanceStrength("vividStrength"); }
+bool enhanceDenoiseOn() { return enhanceOn("denoiseOn"); }
+int enhanceDenoiseStrength() { return enhanceStrength("denoiseStrength"); }
+bool enhanceToneOn() { return enhanceOn("toneOn"); }
+int enhanceToneStrength() { return enhanceStrength("toneStrength"); }
+bool enhanceSharpenOn() { return enhanceOn("sharpenOn"); }
+int enhanceSharpenStrength() { return enhanceStrength("sharpenStrength"); }
+
+QString enhanceMode()
+{
+    QSettings s;
+    return s.value(QStringLiteral("enhance/mode"), QStringLiteral("agent")).toString()
+                   == QStringLiteral("manual")
+               ? QStringLiteral("manual")
+               : QStringLiteral("agent");
+}
+
 } // namespace AppSettings
 
 SettingsDialog::SettingsDialog(const QList<ShortcutRow> &shortcuts, QWidget *parent)
@@ -210,14 +336,30 @@ SettingsDialog::SettingsDialog(const QList<ShortcutRow> &shortcuts, QWidget *par
     , m_shortcuts(shortcuts)
 {
     setWindowTitle(QStringLiteral("设置"));
-    setMinimumSize(560, 380);
+    // 弹窗保持紧凑：各页包滚动区后页内容不再撑大窗口（此前画质页加预览图后整窗被撑到很高）
+    setMinimumSize(500, 380);
+    resize(640, 540);
 
     m_tabs = new QTabWidget(this);
-    m_tabs->addTab(makeGeneralPage(), QStringLiteral("通用/引擎"));
-    m_tabs->addTab(makeSubtitlePage(), QStringLiteral("字体"));
-    m_tabs->addTab(makeSilencePage(), QStringLiteral("静音检测"));
-    m_tabs->addTab(makeApiPage(), QStringLiteral("在线 API"));
-    m_tabs->addTab(makeShortcutsPage(), QStringLiteral("快捷键"));
+    auto addPage = [this](QWidget *page, const QString &title) {
+        auto *sc = new QScrollArea(this);
+        sc->setWidgetResizable(true);
+        sc->setFrameShape(QFrame::NoFrame);
+        // 只纵向滚动：页内容随视口宽度压缩（出现横向滚动条通常意味着某个控件
+        // 把页的最小宽度撑爆，按控件逐个治理而不是加横条）
+        sc->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        sc->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+        sc->setWidget(page);
+        m_tabs->addTab(sc, title);
+    };
+    addPage(makeGeneralPage(), QStringLiteral("通用/引擎"));
+    addPage(makeSubtitlePage(), QStringLiteral("字体"));
+    addPage(makeSilencePage(), QStringLiteral("静音检测"));
+    addPage(makeDenoisePage(), QStringLiteral("降噪"));
+    addPage(makeEnhancePage(), QStringLiteral("画质"));
+    addPage(makeApiPage(), QStringLiteral("在线 API"));
+    addPage(makeShortcutsPage(), QStringLiteral("快捷键"));
+    addPage(makeCardsPage(), QStringLiteral("知识卡片"));
 
     auto *buttonRow = new QHBoxLayout;
     auto *cancel = new QPushButton(QStringLiteral("取消"), this);
@@ -229,6 +371,19 @@ SettingsDialog::SettingsDialog(const QList<ShortcutRow> &shortcuts, QWidget *par
 
     auto *lay = new QVBoxLayout(this);
     lay->addWidget(m_tabs, 1);
+
+    // 画质 Agent 实时状态轮询（「画质」页展示，0.5s 刷新；provider 由主窗口注入）
+    m_agentPollTimer = new QTimer(this);
+    connect(m_agentPollTimer, &QTimer::timeout, this, [this]() {
+        if (m_agentStatusProvider)
+            m_agentStatusLabel->setText(m_agentStatusProvider());
+        // 滑杆跟随 AI：智能模式下回写 Agent 实际参数（用户改过滑杆则停止跟随）
+        if (m_agentOptionsProvider && m_followAgent
+            && (!m_enhanceMode || m_enhanceMode->currentIndex() == 0))
+            pushAgentOptionsToStages(m_agentOptionsProvider());
+        updateEnhancePreview(); // 智能模式下 Agent 参数随播放变化，预览同步刷新
+    });
+    m_agentPollTimer->start(500);
     lay->addLayout(buttonRow);
 
     connect(ok, &QPushButton::clicked, this, [this]() {
@@ -242,6 +397,14 @@ void SettingsDialog::selectTab(int index)
 {
     if (m_tabs && index >= 0 && index < m_tabs->count())
         m_tabs->setCurrentIndex(index);
+}
+
+// 画质预览图宽度可缩（150~240），标签尺寸变化时按新尺寸重采样，避免拉伸模糊
+bool SettingsDialog::eventFilter(QObject *obj, QEvent *ev)
+{
+    if ((obj == m_previewBefore || obj == m_previewAfter) && ev->type() == QEvent::Resize)
+        updateEnhancePreview();
+    return QDialog::eventFilter(obj, ev);
 }
 
 QWidget *SettingsDialog::makeGeneralPage()
@@ -291,29 +454,33 @@ QWidget *SettingsDialog::makeGeneralPage()
     // ---- ffmpeg ----
     m_ffmpeg = new QLineEdit(AppSettings::ffmpegPath(), w);
     m_ffmpeg->setPlaceholderText(QStringLiteral("留空则自动搜索 PATH / 常见安装位置"));
-    addBrowseRow(m_ffmpeg, QStringLiteral("ffmpeg 路径"),
-                 QStringLiteral("可执行文件 (ffmpeg*.exe);;所有文件 (*)"), w);
+#ifdef Q_OS_WIN
+    const QString ffmpegFilter = QStringLiteral("可执行文件 (ffmpeg*.exe);;所有文件 (*)");
+#else
+    const QString ffmpegFilter = QStringLiteral("可执行文件 (ffmpeg*);;所有文件 (*)");
+#endif
+    addBrowseRow(m_ffmpeg, QStringLiteral("ffmpeg 路径"), ffmpegFilter, w);
     form->addRow(QStringLiteral(""),
-                 new QLabel(QStringLiteral("用于静音分析、字幕时长探测、Whisper 取音频与视频导出。"), w));
+                 wrappedLabel(QStringLiteral("用于静音分析、字幕时长探测与视频导出。"), w));
 
-    // ---- 语音识别引擎：四选一，模型路径全部可自由指定（不写死，便于后续换语言模型） ----
+    // ---- 语音识别引擎：SenseVoice（本地）为主，模拟引擎供流程体验 ----
     m_engineCombo = new QComboBox(w);
-    m_engineCombo->addItem(QStringLiteral("自动（SenseVoice 优先，缺失回退 Whisper）"));
+    m_engineCombo->addItem(QStringLiteral("自动（SenseVoice 优先）"));
     m_engineCombo->addItem(QStringLiteral("SenseVoice（本地，中文推荐）"));
-    m_engineCombo->addItem(QStringLiteral("Whisper（whisper.cpp，多语言）"));
     m_engineCombo->addItem(QStringLiteral("模拟引擎（不读音频，供流程体验）"));
+    makeComboShrinkable(m_engineCombo);
     const QString engine = AppSettings::asrEngine();
     m_engineCombo->setCurrentIndex(engine == QStringLiteral("sensevoice") ? 1
-                                    : engine == QStringLiteral("whisper") ? 2
-                                    : engine == QStringLiteral("mock")     ? 3
+                                    : engine == QStringLiteral("mock")     ? 2
                                                                           : 0);
     form->addRow(QStringLiteral("语音识别引擎"), m_engineCombo);
 
-    m_svModel = new QLineEdit(AppSettings::senseVoiceModelPath(), w);
-    m_svModel->setPlaceholderText(
-        QStringLiteral("model.int8.onnx；留空自动在程序目录 tools/sherpa 查找"));
-    addBrowseRow(m_svModel, QStringLiteral("SenseVoice 模型"),
-                 QStringLiteral("ONNX 模型 (*.onnx);;所有文件 (*)"), w);
+    m_svModel = new QComboBox(w);
+    makeComboShrinkable(m_svModel);
+    populateModelCombo(m_svModel, AppSettings::senseVoiceModelPath(),
+                       LlmUtils::availableOnnxModels(),
+                       QStringLiteral("自动（默认 model.int8.onnx）"));
+    form->addRow(QStringLiteral("SenseVoice 模型"), m_svModel);
 
     m_svTokens = new QLineEdit(AppSettings::senseVoiceTokensPath(), w);
     m_svTokens->setPlaceholderText(
@@ -321,38 +488,55 @@ QWidget *SettingsDialog::makeGeneralPage()
     addBrowseRow(m_svTokens, QStringLiteral("SenseVoice 词表"),
                  QStringLiteral("文本文件 (*.txt);;所有文件 (*)"), w);
 
-    m_whisperCli = new QLineEdit(AppSettings::whisperCliPath(), w);
-    m_whisperCli->setPlaceholderText(QStringLiteral("whisper-cli.exe 路径；留空自动在 PATH 找"));
-    addBrowseRow(m_whisperCli, QStringLiteral("whisper-cli"),
-                 QStringLiteral("whisper-cli (whisper-cli.exe);;所有文件 (*)"), w);
+    // ---- 人声判定灵敏度：低音量视频整片出不了字幕时改"高"再试（详见帮助） ----
+    m_speechGate = new QComboBox(w);
+    m_speechGate->addItem(QStringLiteral("高（保留弱音量人声，-40dB）"));
+    m_speechGate->addItem(QStringLiteral("标准（-30dB）"));
+    m_speechGate->addItem(QStringLiteral("强过滤（更狠剔除配乐，-20dB）"));
+    makeComboShrinkable(m_speechGate);
+    const int gateDb = AppSettings::asrSpeechGateDb();
+    m_speechGate->setCurrentIndex(gateDb <= -40 ? 0 : gateDb >= -20 ? 2 : 1);
+    form->addRow(QStringLiteral("人声判定灵敏度"), m_speechGate);
+    form->addRow(
+        QStringLiteral(""),
+        wrappedLabel(QStringLiteral("识别前先按此门限区分人声与静音/配乐：门限过高会把小音量的"
+                                  "人声也当静音剔除（整片无字幕），过低则配乐幻觉字幕变多。"),
+                   w));
 
-    m_whisperModel = new QLineEdit(AppSettings::whisperModelPath(), w);
-    m_whisperModel->setPlaceholderText(
-        QStringLiteral("ggml-*.bin 模型文件（中文/多语言/英文可自由更换）"));
-    addBrowseRow(m_whisperModel, QStringLiteral("Whisper 模型"),
-                 QStringLiteral("ggml 模型 (*.bin);;所有文件 (*)"), w);
+    // ---- 识别语言：auto=由 SenseVoice 自动检测（模型原生支持 zh/en/ja/ko/yue）；
+    //      指定单一语言在混说场景更稳，自动检测适合语种不确定的视频 ----
+    m_asrLang = new QComboBox(w);
+    m_asrLang->addItem(QStringLiteral("自动检测"), QStringLiteral("auto"));
+    m_asrLang->addItem(QStringLiteral("中文"), QStringLiteral("zh"));
+    m_asrLang->addItem(QStringLiteral("英语"), QStringLiteral("en"));
+    m_asrLang->addItem(QStringLiteral("日语"), QStringLiteral("ja"));
+    m_asrLang->addItem(QStringLiteral("韩语"), QStringLiteral("ko"));
+    const int langIdx = m_asrLang->findData(AppSettings::asrLanguage());
+    m_asrLang->setCurrentIndex(langIdx < 0 ? 0 : langIdx);
+    form->addRow(QStringLiteral("识别语言"), m_asrLang);
 
-    // ---- 本地大模型引擎：字幕校对(1.5B) + 内容总结兜底，均走 llama-cli（llama.cpp/GGUF）----
-    // （内容总结的在线 API 配置在单独的「在线 API」页）
+    // ---- 本地大模型引擎：字幕校对(1.5B)走 llama-cli（llama.cpp/GGUF）----
+    // （内容总结 / AI 自动断点走在线 API，配置在单独的「在线 API」页）
     form->addRow(QStringLiteral(""),
-                 new QLabel(QStringLiteral("本地大模型引擎（字幕校对 / 内容总结兜底）"), w));
+                 new QLabel(QStringLiteral("本地大模型引擎（字幕校对）"), w));
     m_llamaCli = new QLineEdit(AppSettings::llamaCliPath(), w);
+#ifdef Q_OS_WIN
     m_llamaCli->setPlaceholderText(
         QStringLiteral("llama-cli.exe；留空自动在程序目录 tools/llama 查找"));
-    addBrowseRow(m_llamaCli, QStringLiteral("llama-cli"),
-                 QStringLiteral("llama-cli (llama-cli.exe);;所有文件 (*)"), w);
+    const QString llamaFilter = QStringLiteral("llama-cli (llama-cli.exe);;所有文件 (*)");
+#else
+    m_llamaCli->setPlaceholderText(
+        QStringLiteral("llama-cli；留空自动在程序目录 tools/llama 查找"));
+    const QString llamaFilter = QStringLiteral("llama-cli (llama-cli);;所有文件 (*)");
+#endif
+    addBrowseRow(m_llamaCli, QStringLiteral("llama-cli"), llamaFilter, w);
 
-    m_polishModel = new QLineEdit(AppSettings::polishModelPath(), w);
-    m_polishModel->setPlaceholderText(
-        QStringLiteral("字幕校对模型 *.gguf（推荐 Qwen2.5-1.5B-Instruct）"));
-    addBrowseRow(m_polishModel, QStringLiteral("校对模型"),
-                 QStringLiteral("GGUF 模型 (*.gguf);;所有文件 (*)"), w);
-
-    m_summaryModel = new QLineEdit(AppSettings::summaryModelPath(), w);
-    m_summaryModel->setPlaceholderText(
-        QStringLiteral("内容总结模型 *.gguf（推荐 Qwen2.5-3B：快/内存小；7B 更准需更大内存）"));
-    addBrowseRow(m_summaryModel, QStringLiteral("总结模型"),
-                 QStringLiteral("GGUF 模型 (*.gguf);;所有文件 (*)"), w);
+    m_polishModel = new QComboBox(w);
+    makeComboShrinkable(m_polishModel);
+    populateModelCombo(m_polishModel, AppSettings::polishModelPath(),
+                       LlmUtils::availableGgufModels(),
+                       QStringLiteral("自动（推荐 1.5B）"));
+    form->addRow(QStringLiteral("校对模型"), m_polishModel);
 
     m_autoPolish = AppSettings::autoPolishSubtitles();
     {
@@ -363,44 +547,12 @@ QWidget *SettingsDialog::makeGeneralPage()
         connect(ap, &QCheckBox::toggled, this, [this](bool on) { m_autoPolish = on; });
     }
 
-    // ---- 音频降噪：算法/强度全局档位，播放副本与导出共用同一份滤镜链 ----
-    form->addRow(QStringLiteral(""), new QLabel(QStringLiteral("音频降噪"), w));
-    m_denoiseMode = new QComboBox(w);
-    m_denoiseMode->addItem(QStringLiteral("标准（afftdn，稳态噪声/音乐类适用，零模型）"));
-    m_denoiseMode->addItem(QStringLiteral("AI 增强（arnndn，语音网课，键盘声等非稳态噪声）"));
-    m_denoiseMode->setCurrentIndex(AppSettings::denoiseMode() == QStringLiteral("ai") ? 1 : 0);
-    form->addRow(QStringLiteral("降噪算法"), m_denoiseMode);
-
-    m_denoiseStrength = new QComboBox(w);
-    m_denoiseStrength->addItems({QStringLiteral("轻（保留更多原声细节）"),
-                                 QStringLiteral("中（默认）"),
-                                 QStringLiteral("强（安静环境听感更净）")});
-    const QString st = AppSettings::denoiseStrength();
-    m_denoiseStrength->setCurrentIndex(st == QStringLiteral("light")   ? 0
-                                       : st == QStringLiteral("strong") ? 2
-                                                                        : 1);
-    form->addRow(QStringLiteral("降噪强度"), m_denoiseStrength);
-
-    m_denoiseModel = new QLineEdit(AppSettings::denoiseModelPath(), w);
-    m_denoiseModel->setPlaceholderText(
-        QStringLiteral("rnnoise 模型 *.rnnn；留空自动在 tools/rnnoise 查找（AI 档用）"));
-    form->addRow(QStringLiteral("降噪模型"), m_denoiseModel);
-    {
-        auto *dTip = new QLabel(
-            QStringLiteral("降噪作用于播放副本与导出，画面始终原样。AI 档是语音专用模型，"
-                           "音乐会被误压——音乐类视频请用标准档。"),
-            w);
-        dTip->setWordWrap(true);
-        form->addRow(QStringLiteral(""), dTip);
-    }
-
     auto *tip = new QLabel(
-        QStringLiteral("SenseVoice：中文最准最快（约 17 倍实时）；模型/词表路径可任意指定，"
-                       "后续新增语言模型时在文件选择器里选中即可，无需改动程序。\n"
-                       "Whisper：多语言识别，ggml 模型按需更换（如英文专用模型）；"
-                       "下载慢可用镜像站 hf-mirror.com。\n"
-                       "大模型（llama-cli + GGUF）：字幕校正在整片识别完毕后自动后台执行；"
-                       "内容总结走「在线 API」页的云端免费大模型（需填 Key），本地模型仅在显式切换后使用。\n"
+        QStringLiteral("SenseVoice：中文最准最快（约 17 倍实时）；模型可在下拉里选，"
+                       "新下载的模型放到 tools/sherpa 后会自动出现在列表里。\n"
+                       "大模型（llama-cli + GGUF）：字幕校正在整片识别完毕后自动后台执行，"
+                       "校对模型同样自动发现 tools/llama 下的 *.gguf；"
+                       "内容总结 / AI 自动断点走「在线 API」页的云端免费大模型（需填 Key）。\n"
                        "留空的路径项将自动在程序目录 tools/ 下查找。"),
         w);
     tip->setWordWrap(true);
@@ -504,7 +656,8 @@ QWidget *SettingsDialog::makeSubtitlePage()
     addColorRow(QStringLiteral("关键词颜色"), m_keywordColor, QStringLiteral("选择关键词高亮颜色"),
                 refreshPreview);
     m_markerColor = AppSettings::clipMarkerColor();
-    addColorRow(QStringLiteral("断点颜色"), m_markerColor, QStringLiteral("选择断点标记颜色"));
+    addColorRow(QStringLiteral("手动断点颜色"), m_markerColor,
+                QStringLiteral("手动断点的标记颜色（断点管理面板与进度条标记一致；关键词/场景/AI 断点为固定类型色）"));
 
     // 描边 / 底条 / 边距 / 字重
     m_outlineChk = new QCheckBox(QStringLiteral("描边（浅色背景下提升可读性）"), w);
@@ -545,7 +698,7 @@ QWidget *SettingsDialog::makeSubtitlePage()
     form->addRow(QStringLiteral("字重"), m_weightCombo);
 
     form->addRow(QStringLiteral(""),
-                 new QLabel(QStringLiteral("字幕底条默认全透明；描边/底条用于浅色画面下的可读性；"
+                 wrappedLabel(QStringLiteral("字幕底条默认全透明；描边/底条用于浅色画面下的可读性；"
                                            "底部边距是额外留白（0=贴底）。\n"
                                            "字体列表仅含免费可商用字体（内置思源黑体系 + 本机已装的"
                                            "免费字体），导出烧录字幕同样使用所选字体，无版权风险；"
@@ -573,9 +726,11 @@ void SettingsDialog::updateFontPreview()
         css += QStringLiteral("text-shadow:0 0 3px #000,0 0 3px #000,"
                               "1px 1px 2px #000,-1px 1px 2px #000,"
                               "1px -1px 2px #000,-1px -1px 2px #000;");
-    // 关键词高亮示例：整句关键词色（与播放器的按句高亮一致）
+    // 关键词着色示例：只有被标注的关键词本身用关键词色，其余文字保持字幕色（与播放器一致）
     m_fontPreview->setStyleSheet(css);
-    m_fontPreview->setText(QStringLiteral("字幕预览示例：今天讲二叉树的遍历 123"));
+    m_fontPreview->setTextFormat(Qt::RichText);
+    m_fontPreview->setText(QStringLiteral("字幕预览示例：今天讲<span style=\"color:%1;\">二叉树</span>的遍历 123")
+                               .arg(m_keywordColor.name()));
 }
 
 QWidget *SettingsDialog::makeSilencePage()
@@ -600,6 +755,7 @@ QWidget *SettingsDialog::makeSilencePage()
     m_sensCombo->addItems({QStringLiteral("高（细碎停顿也检出）"),
                            QStringLiteral("中（默认）"),
                            QStringLiteral("低（只切明显长静音）")});
+    makeComboShrinkable(m_sensCombo);
     const int db = qRound(AppSettings::silenceNoiseDb());
     m_sensCombo->setCurrentIndex(db <= -45 ? 0 : db >= -25 ? 2 : 1);
     connect(m_sensCombo, &QComboBox::currentIndexChanged, this, [this, noise](int idx) {
@@ -627,7 +783,7 @@ QWidget *SettingsDialog::makeSilencePage()
     form->addRow(QStringLiteral("最短静音时长"), minSec);
     form->addRow(QStringLiteral("导出切静音保留缓冲"), m_keepMarginSpin);
     form->addRow(QStringLiteral(""),
-                 new QLabel(QStringLiteral("门限数值越大（越接近 0）判定越宽松；导出切静音时每段"
+                 wrappedLabel(QStringLiteral("门限数值越大（越接近 0）判定越宽松；导出切静音时每段"
                                            "首尾各保留缓冲时长，避免语音衔接生硬。"),
                             w));
 
@@ -638,24 +794,347 @@ QWidget *SettingsDialog::makeSilencePage()
     return w;
 }
 
+// 音频降噪（独立成页）：算法/强度全局档位，播放副本与导出共用同一份滤镜链。
+QWidget *SettingsDialog::makeDenoisePage()
+{
+    auto *w = new QWidget(this);
+    auto *form = new QFormLayout(w);
+    form->setContentsMargins(16, 16, 16, 16);
+
+    m_denoiseMode = new QComboBox(w);
+    m_denoiseMode->addItem(QStringLiteral("标准（afftdn，稳态噪声/音乐类适用，零模型）"));
+    m_denoiseMode->addItem(QStringLiteral("AI 增强（arnndn，语音网课，键盘声等非稳态噪声）"));
+    makeComboShrinkable(m_denoiseMode);
+    m_denoiseMode->setCurrentIndex(AppSettings::denoiseMode() == QStringLiteral("ai") ? 1 : 0);
+    form->addRow(QStringLiteral("降噪算法"), m_denoiseMode);
+
+    m_denoiseStrength = new QComboBox(w);
+    m_denoiseStrength->addItems({QStringLiteral("轻（保留更多原声细节）"),
+                                 QStringLiteral("中（默认）"),
+                                 QStringLiteral("强（安静环境听感更净）")});
+    makeComboShrinkable(m_denoiseStrength);
+    const QString st = AppSettings::denoiseStrength();
+    m_denoiseStrength->setCurrentIndex(st == QStringLiteral("light")   ? 0
+                                       : st == QStringLiteral("strong") ? 2
+                                                                        : 1);
+    form->addRow(QStringLiteral("降噪强度"), m_denoiseStrength);
+
+    m_denoiseModel = new QLineEdit(AppSettings::denoiseModelPath(), w);
+    m_denoiseModel->setPlaceholderText(
+        QStringLiteral("rnnoise 模型 *.rnnn；留空自动在 tools/rnnoise 查找（AI 档用）"));
+    {
+        auto *row = new QHBoxLayout;
+        row->addWidget(m_denoiseModel, 1);
+        auto *btn = new QPushButton(QStringLiteral("浏览…"), w);
+        row->addWidget(btn);
+        connect(btn, &QPushButton::clicked, this, [this]() {
+            const QString f = QFileDialog::getOpenFileName(
+                this, QStringLiteral("选择文件"), QString(),
+                QStringLiteral("rnnoise 模型 (*.rnnn);;所有文件 (*)"));
+            if (!f.isEmpty())
+                m_denoiseModel->setText(f);
+        });
+        form->addRow(QStringLiteral("降噪模型"), row);
+    }
+
+    auto *tip = new QLabel(
+        QStringLiteral("降噪作用于播放副本与导出，画面始终原样。AI 档是语音专用模型，"
+                       "音乐会被误压——音乐类视频请用标准档。"),
+        w);
+    tip->setWordWrap(true);
+    form->addRow(QStringLiteral(""), tip);
+    return w;
+}
+
+// 画质增强：顶部选增强模式（智能 Agent / 手动），下面四段 = 开关 + 强度 0~100。
+// 智能模式下四段滑杆是「手动干预」：改动并保存的段被钉住（Agent 不再调它），
+// 「恢复全自动」清除全部干预；手动模式下四段直通滤镜链（原行为）。
+// 工具栏「画质增强」是总开关；保存后经主窗口推给滤镜线程/Agent。
+QWidget *SettingsDialog::makeEnhancePage()
+{
+    auto *w = new QWidget(this);
+    auto *form = new QFormLayout(w);
+    form->setContentsMargins(16, 16, 16, 16);
+
+    m_enhanceMode = new QComboBox(w);
+    m_enhanceMode->addItem(QStringLiteral("智能 Agent（自动感知画面并调参；滑杆为手动干预）"));
+    m_enhanceMode->addItem(QStringLiteral("手动（四段滑杆直接控制）"));
+    makeComboShrinkable(m_enhanceMode);
+    m_enhanceMode->setCurrentIndex(AppSettings::enhanceMode() == QStringLiteral("manual") ? 1 : 0);
+    form->addRow(QStringLiteral("增强模式"), m_enhanceMode);
+
+    // 画质 Agent 实时状态：怎么优化、当前调了多少参数、为什么变化（0.5s 轮询刷新）
+    auto *agentBox = new QGroupBox(QStringLiteral("画质 Agent 实时状态（每 0.5 秒刷新）"), w);
+    auto *agLay = new QVBoxLayout(agentBox);
+    m_agentStatusLabel = new QLabel(agentBox);
+    m_agentStatusLabel->setWordWrap(true);
+    m_agentStatusLabel->setTextFormat(Qt::PlainText);
+    m_agentStatusLabel->setText(m_agentStatusProvider ? m_agentStatusProvider()
+                                                      : QStringLiteral("（运行中可实时查看）"));
+    agLay->addWidget(m_agentStatusLabel);
+    form->addRow(QStringLiteral(""), agentBox);
+
+    auto makeStage = [this, form, w](int idx, const QString &label, const QString &tip, bool on,
+                                     int strength, QCheckBox **chk, QSpinBox **spin) {
+        *chk = new QCheckBox(QStringLiteral("开启"), w);
+        (*chk)->setChecked(on);
+        *spin = new QSpinBox(w);
+        (*spin)->setRange(0, 100);
+        (*spin)->setValue(strength);
+        // 全局 QSS 的 padding:4px 10px 会吞掉固定宽度的文本区（"100" 显示不全），覆盖之
+        (*spin)->setFixedWidth(64);
+        (*spin)->setStyleSheet(QStringLiteral("QSpinBox{padding:1px 2px;}"));
+        (*spin)->setToolTip(
+            QStringLiteral("%1\n智能模式下拖动滑杆=在 AI 参数基础上微调（AI 冻结；"
+                           "画面大变后重新检测并保留您的微调）")
+                .arg(tip));
+        // 真滑杆：与数字框双向同步（拖杆/输数字均可）
+        auto *slider = new QSlider(Qt::Horizontal, w);
+        slider->setRange(0, 100);
+        slider->setValue(strength);
+        slider->setToolTip((*spin)->toolTip());
+        auto *row = new QHBoxLayout;
+        row->addWidget(*chk);
+        row->addWidget(slider, 1);
+        row->addWidget(*spin);
+        form->addRow(label, row);
+        // 记录打开时的有效值（关=0），保存时对比判断用户是否改过该段
+        m_enhanceInit[idx] = on ? strength : 0;
+        // 任一控件变化 → 预览即时刷新；用户手动改动 → 停止跟随 Agent（AI 不再回写）
+        auto userEdited = [this, idx]() {
+            if (!m_updatingFromAgent) {
+                m_followAgent = false;
+                m_stageTouched[idx] = true;
+                updateFollowHint();
+            }
+            updateEnhancePreview();
+        };
+        connect(*chk, &QCheckBox::toggled, this, [userEdited](bool) { userEdited(); });
+        QSpinBox *spinPtr = *spin;
+        connect(*spin, &QSpinBox::valueChanged, this, [this, slider, spinPtr, userEdited](int v) {
+            QSignalBlocker b(slider);
+            slider->setValue(v);
+            spinPtr->setValue(v);
+            userEdited();
+        });
+        connect(slider, &QSlider::valueChanged, this,
+                [this, spinPtr, userEdited](int v) {
+            QSignalBlocker b(spinPtr);
+            spinPtr->setValue(v);
+            userEdited();
+        });   // Agent 回写滑杆时同步滑杆位置：pushAgentOptionsToStages 里统一处理（见下）
+        m_stageSliders[idx] = slider;
+    };
+
+    makeStage(0, QStringLiteral("色彩"), QStringLiteral("对比度与饱和度微调"),
+              AppSettings::enhanceVividOn(), AppSettings::enhanceVividStrength(),
+              &m_enVividChk, &m_enVividSpin);
+    makeStage(1, QStringLiteral("降噪"), QStringLiteral("双边滤波（半分辨率处理保实时），去 sensor/压缩噪声"),
+              AppSettings::enhanceDenoiseOn(), AppSettings::enhanceDenoiseStrength(),
+              &m_enDenoiseChk, &m_enDenoiseSpin);
+    makeStage(2, QStringLiteral("亮度"), QStringLiteral("CLAHE 局部对比度 + Gamma 提亮暗部"),
+              AppSettings::enhanceToneOn(), AppSettings::enhanceToneStrength(),
+              &m_enToneChk, &m_enToneSpin);
+    makeStage(3, QStringLiteral("锐化"), QStringLiteral("unsharp mask 轻度锐化，增强文字/边缘"),
+              AppSettings::enhanceSharpenOn(), AppSettings::enhanceSharpenStrength(),
+              &m_enSharpenChk, &m_enSharpenSpin);
+
+    // 增强效果预览：左"增强前"右"增强后"。手动模式跟随本页滑杆即时刷新；
+    // 智能模式显示 Agent 实际参数的处理结果；未加载视频用内置示例画面。
+    auto *previewBox = new QGroupBox(QStringLiteral("增强效果预览"), w);
+    auto *pvLay = new QVBoxLayout(previewBox);
+    m_followHint = new QLabel(previewBox);
+    m_followHint->setWordWrap(true);
+    pvLay->addWidget(m_followHint);
+    updateFollowHint();
+    auto *imgRow = new QHBoxLayout;
+    imgRow->addStretch();
+    for (bool isBefore : { true, false }) {
+        auto *col = new QVBoxLayout;
+        QLabel *lbl = new QLabel(previewBox);
+        // 宽度可缩（150~240）：两张图固定 480px 会把页最小宽度撑爆（横向滚动已禁用）
+        lbl->setFixedHeight(150);
+        lbl->setMinimumWidth(150);
+        lbl->setMaximumWidth(240);
+        lbl->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        lbl->setAlignment(Qt::AlignCenter);
+        lbl->setStyleSheet(QStringLiteral("background:#111;border:1px solid #333;"));
+        lbl->installEventFilter(this); // 尺寸变化时重采样预览图（见 eventFilter）
+        QLabel *cap = new QLabel(previewBox);
+        cap->setAlignment(Qt::AlignCenter);
+        if (isBefore) {
+            m_previewBefore = lbl;
+            m_previewLeftCap = cap;
+            cap->setText(QStringLiteral("增强前"));
+        } else {
+            m_previewAfter = lbl;
+            m_previewRightCap = cap;
+            cap->setText(QStringLiteral("增强后"));
+        }
+        col->addWidget(lbl);
+        col->addWidget(cap);
+        imgRow->addLayout(col);
+    }
+    imgRow->addStretch();
+    pvLay->addLayout(imgRow);
+    m_previewCaption = new QLabel(previewBox);
+    m_previewCaption->setWordWrap(true);
+    pvLay->addWidget(m_previewCaption);
+    form->addRow(QStringLiteral(""), previewBox);
+    // 模式切换影响预览的参数来源（智能=Agent 实际参数 / 手动=滑杆）
+    connect(m_enhanceMode, &QComboBox::currentIndexChanged, this,
+            [this](int) { updateEnhancePreview(); });
+
+    // 清除全部手动干预（Agent 恢复全自动）
+    auto *autoBtn = new QPushButton(QStringLiteral("恢复全自动（清除微调偏移）"), w);
+    connect(autoBtn, &QPushButton::clicked, this, [this](bool) {
+        QSettings s;
+        for (const char *k : { "vivid", "denoise", "tone", "sharpen" })
+            s.setValue(QStringLiteral("enhance/pin%1").arg(QLatin1String(k)), -1);
+        // 初始值重置为当前界面值：避免之后点保存又把当前值写成干预
+        m_enhanceInit[0] = m_enVividChk->isChecked() ? m_enVividSpin->value() : 0;
+        m_enhanceInit[1] = m_enDenoiseChk->isChecked() ? m_enDenoiseSpin->value() : 0;
+        m_enhanceInit[2] = m_enToneChk->isChecked() ? m_enToneSpin->value() : 0;
+        m_enhanceInit[3] = m_enSharpenChk->isChecked() ? m_enSharpenSpin->value() : 0;
+        // 重新交给 AI：滑杆恢复跟随 Agent
+        m_followAgent = true;
+        m_autoRestore = true;
+        for (bool &t : m_stageTouched)
+            t = false;
+        updateFollowHint();
+    });
+    form->addRow(QStringLiteral("手动干预"), autoBtn);
+
+    auto *tip = new QLabel(
+        QStringLiteral("工具栏「画质增强」为总开关。智能 Agent 模式：每帧自动分析亮度/对比度/"
+                       "锐度/噪点/饱和度，评估稳定后锁定参数，场景切换或手动调参会重新评估；"
+                       "AI 自动断点/手动断点标注的重点片段内会用更激进的参数。"
+                       "强度含义（0~100）：色彩 40 ≈ 对比度×1.10+饱和度×1.20，亮度 50 ≈ Gamma 0.83 提亮暗部，"
+                       "锐化 50 ≈ unsharp 量 0.50，降噪 50 ≈ 双边滤波混合 65%；0 = 该段不调整。"
+                       "手动模式：本页四段滑杆直接控制，顺序固定 色彩→降噪→亮度→锐化。"),
+        w);
+    tip->setWordWrap(true);
+    form->addRow(QStringLiteral(""), tip);
+    updateEnhancePreview(); // 打开即出预览（provider 注入在构造之后，首次用示例画面）
+    return w;
+}
+
+// 本页四段滑杆的当前值组装成增强参数（手动模式预览用；未点保存也生效）
+VideoFx::Options SettingsDialog::currentEnhanceOptions() const
+{
+    VideoFx::Options o;
+    o.vivid = { m_enVividChk && m_enVividChk->isChecked(),
+                m_enVividSpin ? m_enVividSpin->value() : 50 };
+    o.denoise = { m_enDenoiseChk && m_enDenoiseChk->isChecked(),
+                  m_enDenoiseSpin ? m_enDenoiseSpin->value() : 50 };
+    o.tone = { m_enToneChk && m_enToneChk->isChecked(),
+               m_enToneSpin ? m_enToneSpin->value() : 50 };
+    o.sharpen = { m_enSharpenChk && m_enSharpenChk->isChecked(),
+                  m_enSharpenSpin ? m_enSharpenSpin->value() : 50 };
+    return o;
+}
+
+// 刷新预览。三种形态：
+//   跟随 AI（智能模式未动滑杆）：  左=增强前原图      右=Agent 实际输出
+//   微调中（用户动过滑杆）：      左=AI 草稿          右=您的细调——差异即用户修改
+//   手动模式：                    左=增强前原图      右=本页滑杆输出
+void SettingsDialog::updateEnhancePreview()
+{
+    if (!m_previewBefore || !m_previewAfter)
+        return;
+    QImage src = m_previewSourceProvider ? m_previewSourceProvider() : QImage();
+    const bool fromVideo = !src.isNull();
+    if (src.isNull())
+        src = makeEnhanceSampleFrame();
+    if (qMax(src.width(), src.height()) > 480)
+        src = src.scaled(480, 480, Qt::KeepAspectRatio, Qt::FastTransformation);
+
+    const bool agentMode = m_enhanceMode && m_enhanceMode->currentIndex() == 0;
+    const bool refining = agentMode && !m_followAgent; // 用户正在微调
+
+    const VideoFx::Options agentOpts =
+        (agentMode && m_agentOptionsProvider) ? m_agentOptionsProvider() : currentEnhanceOptions();
+    const QImage draft = VideoFx::apply(src, agentOpts); // AI 草稿（Agent 输出）
+
+    // 目标尺寸 = 标签当前大小（宽度可缩，随窗口 150~240 浮动）；尚未布局时按最大尺寸出图
+    QSize pvSize = m_previewBefore->size();
+    if (pvSize.width() < m_previewBefore->minimumWidth())
+        pvSize = QSize(240, 150);
+
+    m_previewBefore->setPixmap(QPixmap::fromImage(src).scaled(
+        pvSize, Qt::KeepAspectRatio, Qt::SmoothTransformation));
+
+    if (refining) {
+        // 左 = AI 草稿；右 = 用户细调（滑杆值）——对比差异即用户的修改
+        const QImage tuned = VideoFx::apply(src, currentEnhanceOptions());
+        m_previewAfter->setPixmap(QPixmap::fromImage(tuned).scaled(
+            pvSize, Qt::KeepAspectRatio, Qt::SmoothTransformation));
+        m_previewLeftCap->setText(QStringLiteral("AI 草稿"));
+        m_previewRightCap->setText(QStringLiteral("您的细调"));
+        m_previewCaption->setText(
+            QStringLiteral("对比 = AI 草稿 vs 您的细调（拖动滑杆实时更新）；"
+                           "保存后 AI 冻结并应用细调值，画面大变时重新检测并保留您的修改"));
+    } else {
+        m_previewAfter->setPixmap(QPixmap::fromImage(draft).scaled(
+            pvSize, Qt::KeepAspectRatio, Qt::SmoothTransformation));
+        m_previewLeftCap->setText(QStringLiteral("增强前"));
+        m_previewRightCap->setText(agentMode ? QStringLiteral("AI 增强输出") : QStringLiteral("增强后"));
+        m_previewCaption->setText(
+            fromVideo ? QStringLiteral("来源：当前播放画面（拖动上方滑杆即可进入微调对比）")
+                      : QStringLiteral("来源：内置示例画面（未加载视频）"));
+    }
+}
+
+// 跟随状态提示：AI 调参 → 用户微调（AI 冻结）→ 画面大变 AI 重检测（保留微调偏移）
+void SettingsDialog::updateFollowHint()
+{
+    if (!m_followHint)
+        return;
+    m_followHint->setText(m_followAgent
+                              ? QStringLiteral("滑杆跟随 AI：智能模式下随 Agent 参数实时变化；"
+                                              "您拖动滑杆即进入微调（AI 冻结当前参数）")
+                              : QStringLiteral("微调模式：以您的修改为准，AI 暂停调参；"
+                                               "画面大变后 AI 重新检测（保留您的微调偏移），"
+                                               "「恢复全自动」可清除微调"));
+}
+
+// Agent 参数 → 回写四段滑杆/开关（仅跟随模式下调用；回写期抑制"用户改动"判定）
+void SettingsDialog::pushAgentOptionsToStages(const VideoFx::Options &opt)
+{
+    if (!m_followAgent || m_updatingFromAgent || !m_enVividChk)
+        return;
+    m_updatingFromAgent = true;
+    auto apply = [this](QCheckBox *chk, QSpinBox *spin, QSlider *slider, bool on, int v) {
+        chk->setChecked(on);
+        spin->setValue(v);
+        if (slider) {
+            QSignalBlocker b(slider);
+            slider->setValue(v);
+        }
+    };
+    apply(m_enVividChk, m_enVividSpin,
+          m_stageSliders[0], opt.vivid.on, opt.vivid.strength);
+    apply(m_enDenoiseChk, m_enDenoiseSpin,
+          m_stageSliders[1], opt.denoise.on, opt.denoise.strength);
+    apply(m_enToneChk, m_enToneSpin,
+          m_stageSliders[2], opt.tone.on, opt.tone.strength);
+    apply(m_enSharpenChk, m_enSharpenSpin,
+          m_stageSliders[3], opt.sharpen.on, opt.sharpen.strength);
+    m_updatingFromAgent = false;
+}
+
 // 在线大模型 API（内容总结专用页，与本地引擎分开）：
 // 默认免费大模型 = 智谱 GLM-4-Flash（bigmodel.cn 注册即得免费 Key）。
-// 任何 OpenAI 兼容服务均可（DeepSeek/Kimi/SiliconFlow…），请求失败自动回退本地模型。
+// 任何 OpenAI 兼容服务均可（DeepSeek/Kimi/SiliconFlow…），请求失败直接报错。
 QWidget *SettingsDialog::makeApiPage()
 {
     auto *w = new QWidget(this);
     auto *form = new QFormLayout(w);
     form->setLabelAlignment(Qt::AlignRight);
 
-    auto *head = new QLabel(
-        QStringLiteral("内容总结走在线大模型 API；本地模型（通用/引擎页）作为离线兜底。"), w);
+    auto *head = wrappedLabel(
+        QStringLiteral("内容总结走在线大模型 API（默认免费 GLM-4-Flash）。"), w);
     form->addRow(QStringLiteral(""), head);
-
-    m_llmProvider = new QComboBox(w);
-    m_llmProvider->addItem(QStringLiteral("在线 API（默认，免费大模型）"));
-    m_llmProvider->addItem(QStringLiteral("仅本地模型（完全离线，不访问网络）"));
-    m_llmProvider->setCurrentIndex(AppSettings::llmProvider() == QStringLiteral("openai") ? 0 : 1);
-    form->addRow(QStringLiteral("总结引擎"), m_llmProvider);
 
     m_apiBase = new QLineEdit(AppSettings::llmApiBase(), w);
     m_apiBase->setPlaceholderText(
@@ -678,11 +1157,68 @@ QWidget *SettingsDialog::makeApiPage()
     form->addRow(QStringLiteral("视觉模型名"), m_apiVisionModel);
 
     auto *tip = new QLabel(
-        QStringLiteral("内容总结默认走云端免费 API（智谱 GLM-4-Flash，open.bigmodel.cn 注册即得"
+        QStringLiteral("内容总结只走云端免费 API（智谱 GLM-4-Flash，open.bigmodel.cn 注册即得"
                        "免费 Key），长视频总结分块请求、速度快不吃本机内存。\n"
-                       "未配置 Key 时点生成总结会明确提示；请求失败也会直接报错（检查网络/Key），"
-                       "不会偷偷改用本地模型。\n"
-                       "「仅本地模型」为完全离线选项（比赛演示用），走通用页的本地大模型。"),
+                       "未配置 Key 时点生成总结会明确提示；请求失败也会直接报错（检查网络/Key）。"),
+        w);
+    tip->setWordWrap(true);
+    form->addRow(QStringLiteral(""), tip);
+    return w;
+}
+
+// 知识卡片（内容 Agent）：Obsidian Vault 目录 + 自动导出开关。
+// Vault 目录是本程序第一个"选目录"的设置项（此前只有选文件）。
+QWidget *SettingsDialog::makeCardsPage()
+{
+    auto *w = new QWidget(this);
+    auto *form = new QFormLayout(w);
+    form->setLabelAlignment(Qt::AlignRight);
+
+    auto *head = wrappedLabel(
+        QStringLiteral("知识卡片可导出为 Obsidian 笔记（Markdown，双向链接+标签），复习时看文档即可。"), w);
+    form->addRow(QStringLiteral(""), head);
+
+    // Vault 目录行：输入框 + 浏览（选目录）
+    m_vaultEdit = new QLineEdit(AppSettings::obsidianVault(), w);
+    m_vaultEdit->setPlaceholderText(QStringLiteral("选择 Obsidian Vault 根目录（导出到其下「知映」子文件夹）"));
+    auto *vaultRow = new QHBoxLayout;
+    vaultRow->addWidget(m_vaultEdit, 1);
+    auto *browse = new QPushButton(QStringLiteral("浏览…"), w);
+    vaultRow->addWidget(browse);
+    auto *vaultHost = new QWidget(w);
+    vaultHost->setLayout(vaultRow);
+    form->addRow(QStringLiteral("Vault 目录"), vaultHost);
+    connect(browse, &QPushButton::clicked, this, [this]() {
+        const QString dir = QFileDialog::getExistingDirectory(
+            this, QStringLiteral("选择 Obsidian Vault 目录"),
+            m_vaultEdit->text().trimmed().isEmpty()
+                ? QString()
+                : m_vaultEdit->text().trimmed());
+        if (!dir.isEmpty())
+            m_vaultEdit->setText(QDir::toNativeSeparators(dir));
+    });
+
+    m_autoExportCards = AppSettings::autoExportCards();
+    auto *autoChk = new QCheckBox(QStringLiteral("生成知识卡片后自动导出到 Obsidian"), w);
+    autoChk->setChecked(m_autoExportCards);
+    form->addRow(QStringLiteral(""), autoChk);
+    connect(autoChk, &QCheckBox::toggled, this,
+            [this](bool on) { m_autoExportCards = on; });
+
+    // 结合断点画面（自卡片面板移入设置）：对手动/AI 断点截帧作卡片配图，
+    // 云端识别画面文字（PPT/板书）一并总结；无断点时自动只按字幕生成
+    m_cardsFramesChk = new QCheckBox(QStringLiteral("结合断点画面（断点截帧作配图+画面文字识别）"), w);
+    m_cardsFramesChk->setChecked(AppSettings::cardsWithFrames());
+    m_cardsFramesChk->setToolTip(QStringLiteral(
+        "对手动断点与 AI 断点截帧：缩略图作卡片配图，云端识别画面文字（PPT/板书）一并总结。"
+        "无断点时自动只按字幕生成"));
+    form->addRow(QStringLiteral(""), m_cardsFramesChk);
+
+    auto *tip = wrappedLabel(
+        QStringLiteral("导出为纯本地操作（断网可用）：会在 Vault 下创建「知映」文件夹，按课程\n"
+                       "分子目录存放卡片笔记与课程总览；只写新增/变化的卡片，已删除的卡片\n"
+                       "对应文件一并清理；.obsidian 目录与其他文件绝不触碰。\n"
+                       "卡片里的时间戳链接（zhiying://）点击可唤起本程序并跳到对应画面。"),
         w);
     tip->setWordWrap(true);
     form->addRow(QStringLiteral(""), tip);
@@ -696,12 +1232,11 @@ QWidget *SettingsDialog::makeShortcutsPage()
     lay->setContentsMargins(8, 8, 8, 8);
 
     auto *table = new QTableWidget(int(m_shortcuts.size()), 3, w);
-    table->setHorizontalHeaderLabels({QStringLiteral("动作"), QStringLiteral("快捷键"),
-                                      QStringLiteral("说明")});
-    table->verticalHeader()->setVisible(false);
-    table->setEditTriggers(QAbstractItemView::NoEditTriggers);
-    table->setAlternatingRowColors(true);
+    UiHelpers::setupTable(table, {QStringLiteral("动作"), QStringLiteral("快捷键"),
+                                  QStringLiteral("说明")});
     table->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
+    // 列宽 Stretch 已保证恒等于视口宽；横条策略再关一层，确保绝不出现横向滚动条
+    table->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     for (int i = 0; i < m_shortcuts.size(); ++i) {
         const ShortcutRow &r = m_shortcuts.at(i);
         table->setItem(i, 0, new QTableWidgetItem(r.action));
@@ -709,7 +1244,7 @@ QWidget *SettingsDialog::makeShortcutsPage()
         table->setItem(i, 2, new QTableWidgetItem(r.description));
     }
     lay->addWidget(table, 1);
-    lay->addWidget(new QLabel(QStringLiteral("快捷键当前不可在界面自定义，便于稳定记忆。"), w));
+    lay->addWidget(wrappedLabel(QStringLiteral("快捷键当前不可在界面自定义，便于稳定记忆。"), w));
     return w;
 }
 
@@ -722,21 +1257,22 @@ void SettingsDialog::save()
     const int ei = m_engineCombo->currentIndex();
     s.setValue(QStringLiteral("asr/engine"),
                ei == 1 ? QStringLiteral("sensevoice")
-                       : ei == 2 ? QStringLiteral("whisper")
-                       : ei == 3 ? QStringLiteral("mock")
+                       : ei == 2 ? QStringLiteral("mock")
                                  : QStringLiteral("auto"));
-    s.setValue(QStringLiteral("asr/model"), m_svModel->text().trimmed());
+    s.setValue(QStringLiteral("asr/model"),
+               m_svModel ? m_svModel->currentData().toString() : QString());
     s.setValue(QStringLiteral("asr/tokens"), m_svTokens->text().trimmed());
-    s.setValue(QStringLiteral("whisper/cli"), m_whisperCli->text().trimmed());
-    s.setValue(QStringLiteral("whisper/model"), m_whisperModel->text().trimmed());
+    if (m_speechGate) {
+        const int gi = m_speechGate->currentIndex();
+        s.setValue(QStringLiteral("asr/speechGateDb"),
+                   gi == 0 ? -40 : gi == 2 ? -20 : -30);
+    }
+    s.setValue(QStringLiteral("asr/language"),
+               m_asrLang ? m_asrLang->currentData().toString() : QStringLiteral("zh"));
     s.setValue(QStringLiteral("llm/cli"), m_llamaCli->text().trimmed());
-    s.setValue(QStringLiteral("llm/polishModel"), m_polishModel->text().trimmed());
-    s.setValue(QStringLiteral("llm/summaryModel"), m_summaryModel->text().trimmed());
+    s.setValue(QStringLiteral("llm/polishModel"),
+               m_polishModel ? m_polishModel->currentData().toString() : QString());
     s.setValue(QStringLiteral("llm/autoPolish"), m_autoPolish);
-    s.setValue(QStringLiteral("llm/provider"),
-               m_llmProvider && m_llmProvider->currentIndex() == 0
-                   ? QStringLiteral("openai")
-                   : QStringLiteral("local"));
     s.setValue(QStringLiteral("llm/apiBase"), m_apiBase ? m_apiBase->text().trimmed() : QString());
     s.setValue(QStringLiteral("llm/apiKey"), m_apiKey ? m_apiKey->text().trimmed() : QString());
     s.setValue(QStringLiteral("llm/apiModel"),
@@ -753,6 +1289,40 @@ void SettingsDialog::save()
                                                                 : QStringLiteral("medium"));
     s.setValue(QStringLiteral("denoise/model"),
                m_denoiseModel ? m_denoiseModel->text().trimmed() : QString());
+    // 画质增强四段（开关+强度）
+    s.setValue(QStringLiteral("enhance/vividOn"),
+               m_enVividChk && m_enVividChk->isChecked());
+    s.setValue(QStringLiteral("enhance/vividStrength"),
+               m_enVividSpin ? m_enVividSpin->value() : 50);
+    s.setValue(QStringLiteral("enhance/denoiseOn"),
+               m_enDenoiseChk && m_enDenoiseChk->isChecked());
+    s.setValue(QStringLiteral("enhance/denoiseStrength"),
+               m_enDenoiseSpin ? m_enDenoiseSpin->value() : 50);
+    s.setValue(QStringLiteral("enhance/toneOn"),
+               m_enToneChk && m_enToneChk->isChecked());
+    s.setValue(QStringLiteral("enhance/toneStrength"),
+               m_enToneSpin ? m_enToneSpin->value() : 50);
+    s.setValue(QStringLiteral("enhance/sharpenOn"),
+               m_enSharpenChk && m_enSharpenChk->isChecked());
+    s.setValue(QStringLiteral("enhance/sharpenStrength"),
+               m_enSharpenSpin ? m_enSharpenSpin->value() : 50);
+    // 增强模式 + 手动干预：智能模式下改动过的段记录为干预值（-1=自动）
+    const bool agentMode = !m_enhanceMode || m_enhanceMode->currentIndex() == 0;
+    s.setValue(QStringLiteral("enhance/mode"), agentMode ? QStringLiteral("agent")
+                                                         : QStringLiteral("manual"));
+    {
+        const int eff[4] = {
+            (m_enVividChk && m_enVividChk->isChecked()) ? m_enVividSpin->value() : 0,
+            (m_enDenoiseChk && m_enDenoiseChk->isChecked()) ? m_enDenoiseSpin->value() : 0,
+            (m_enToneChk && m_enToneChk->isChecked()) ? m_enToneSpin->value() : 0,
+            (m_enSharpenChk && m_enSharpenChk->isChecked()) ? m_enSharpenSpin->value() : 0
+        };
+        static const char *pinKeys[4] = { "vivid", "denoise", "tone", "sharpen" };
+        Q_UNUSED(pinKeys);
+        // 智能模式下滑杆改为「微调」语义：跟随回写的值不算用户修改；只有用户真正
+        // 动过滑杆（m_followAgent=false）时，保存才把差异交给主窗口换算成偏移下发
+        // （设置页不直接持有 Agent，偏移计算在 MainWindow::applyEnhanceSettings 做）
+    }
     s.setValue(QStringLiteral("subtitle/outline"), m_outline);
     s.setValue(QStringLiteral("subtitle/bgOpacity"), m_bgOpacity);
     s.setValue(QStringLiteral("subtitle/bottomMargin"), m_margin);
@@ -765,6 +1335,11 @@ void SettingsDialog::save()
     s.setValue(QStringLiteral("clip/markerColor"), m_markerColor);
     s.setValue(QStringLiteral("silence/noiseDb"), m_noiseDb);
     s.setValue(QStringLiteral("silence/minSeconds"), m_minSec);
+    // 知识卡片（Obsidian 导出）
+    s.setValue(QStringLiteral("cards/vault"), m_vaultEdit ? m_vaultEdit->text().trimmed() : QString());
+    s.setValue(QStringLiteral("cards/autoExport"), m_autoExportCards);
+    s.setValue(QStringLiteral("cards/withFrames"),
+               m_cardsFramesChk ? m_cardsFramesChk->isChecked() : true);
     emit settingsApplied();
 }
 

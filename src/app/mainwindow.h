@@ -3,25 +3,44 @@
 #define MAINWINDOW_H
 
 #include <QElapsedTimer>
+#include <QHash>
 #include <QMainWindow>
 #include <QMap>
+#include <QSet>
 
+#include "knowledgeagent.h" // AI 助手指令结构（AgentCommand）作为成员函数参数
+#include "settingsdialog.h" // openSettings 用 SettingsDialog::Page（设置页枚举索引）
 #include "silencestore.h"
 #include "subtitletypes.h"
 #include "tasktypes.h"
 
 class QAction;
+
+class QStackedWidget;
+class QPushButton;
+class QLabel;
+class QDialog;
 class QMenu;
+class QNetworkReply;
 class QPlainTextEdit;
 class QSplitter;
 class QTabWidget;
+class QSizeGrip;
 class QTimer;
+class QToolButton;
+class QVBoxLayout;
 class QWidget;
-class ClipListPanel;
+class AssistantDialog;
+class KnowledgeDocWidget;
+class KnowledgePointsPanel;
 class ClipManagerWidget;
 class CourseListView;
+class KnowledgeHubWidget;
+class KnowledgeMapWidget;
 class LiveSubtitleController;
+class QaAgent;
 class SilenceDetector;
+class SubtitleCoordinator;
 class TextPolisher;
 class VideoSummaryWidget;
 class SilencePanelWidget;
@@ -41,28 +60,34 @@ public:
     VideoPlayerWidget *videoPlayer() const { return m_playerWidget; }
     CourseListView *courseList() const { return m_courseList; }
 
+    // zhiying:// 协议跳转入口（main.cpp 的协议监听回调到这；第二实例转发/首实例自启共用）
+    void openJumpUrl(const QString &url);
+
 public slots:
     void showStatusMessage(const QString &message, int timeoutMs = 5000);
 
 protected:
     void closeEvent(QCloseEvent *event) override; // 退出前统一补杀外部进程
+    void resizeEvent(QResizeEvent *event) override; // 窗口缩放时保持切换按钮贴边居中
+    bool eventFilter(QObject *obj, QEvent *event) override; // 视频画面几何变化 → 切换条重定位
 
 private:
     void setupCentralLayout();
     void buildMenus();
     void buildToolBar();
     void buildStatusBar();
-    void wireLogger();
     void wireActions();
     void wireCourseSignals();
     void wireSubtitleSignals();
     void wireClipSignals();
     void wireSilenceSignals();
     void wireTaskSignals();
+    void wireKnowledgeSignals(); // 知识文档页/知识点弹窗（原 wireCardSignals，卡片面板已并入文档）
 
     // 课程 / 播放 行为（打开与批量导入合一）
     void chooseOpenVideo();
-    void openMediaPath(const QString &path);
+    // resumeOverrideMs >= 0 时以该位置续播（zhiying:// 协议跳转用），不再读观看历史
+    void openMediaPath(const QString &path, qint64 resumeOverrideMs = -1);
     void handleCourseAction(const QString &path, const QString &op);
     // 移除课程：清掉与该视频相关的一切数据（任务队列/实时识别/校对/字幕/断点/静音/
     // 观看历史/最近列表/音频缓存/降噪副本/字幕磁盘缓存），列表项本身也一并移除
@@ -76,13 +101,28 @@ private:
     void refreshCoursePlayedMark(const QString &path);
     void restoreHistoryCourses(); // 启动时把历史记录铺进课程列表
 
-    // 字幕：当前片实时识别，其他片与任务队列一致整段语音生成
+    // 字幕：当前片实时识别，其他片与任务队列一致整段语音生成。
+    // 识别→校对→已保存的状态机在 SubtitleCoordinator（m_subCoord），本类只做 UI 同步
     void syncSubtitlesFor(const QString &path);
-    // 把内存字幕+模型标记固化到磁盘缓存；仅限课程列表内的视频（防已移除视频被“复活”）
+    // 薄转发到 m_subCoord（识别/校对/固化等逻辑的宿主在协调器）
     void persistSubtitles(const QString &path);
+    void polishSubtitles(const QString &path);
+    bool polishUsable() const;
+    void startSubtitleGeneration(const QString &path, bool quiet = false);
+    // 内容总结成稿：生成完成后落库、打开视频时回填（size/mtime 新鲜度与字幕成稿一致）
+    void persistSummary(const QString &path, const QString &text);
+    // 总结面板「编辑→保存」：修订文本落库（与生成成稿同库同权，重开直接回填修订稿）
+    bool loadCachedSummary(const QString &path, QString *out);
     void applySubtitleSettings(); // 从设置读文字颜色/字号并应用到播放器
-    void startSubtitleGeneration(const QString &path, bool quiet = false);    // 字幕生成入口（当前片实时/其他片入队）
-    void queueSubtitleGeneration(const QString &path, bool quiet = false);   // 当前片→实时；其他片→任务队列整段
+    void applyEnhanceSettings();  // 从设置读画质增强参数/模式并推给滤镜线程与 Agent
+    bool m_pendingEnhanceOffsets = false; // 设置保存回调置位：本次保存携带用户微调偏移
+    bool m_enhanceStageTouched[4] = { false, false, false, false }; // 保存时各段触摸标记（dlg 只在回调作用域可见）
+    void syncKeySegments(const QString &path); // 断点库 → 画质 Agent 重点片段（协作接口）
+    // ---- 右栏弹出/收回 ----
+    int panelFittedWidth() const;    // 右栏"刚好放下标签条"的宽度（自动贴合，锁定为面板宽度）
+    void positionPanelToggle();      // 切换按钮：展开时贴面板左缘，收起时贴窗口右缘（等高对齐）
+    void toggleRightPanel();         // 弹出/收回右栏（只做 show/hide，面板大小恒定）
+    void updatePanelToggleLook();    // 切换按钮两态样式：展开低调/收起显性
     void onSubtitleToggleRequested(bool enabled);
 
     // 断点
@@ -91,24 +131,65 @@ private:
     void addManualClip();
     void runClipKeywords(const QString &path, const QString &keywordText);
     void detectClipKeywords(const QString &keywordText);
-    void enqueueClipAiLabel(const QString &path); // 面板「AI 打关键词」→ 队列任务
-    bool aiLabelAvailable() const;                // 校对模型(1.5B)可用 → 可 AI 打关键词
-    bool aiDetectAvailable() const;               // 总结模型(7B)可用 → 可 AI 断点识别
+    // 面板「AI 自动断点」→ 队列任务（云端）；guidance 为关键词框的关注点（空=自动切分）
+    void enqueueAiClip(const QString &path, const QString &guidance = QString());
+    bool aiClipAvailable() const;            // 已配在线 API Key → 可 AI 自动断点
+    void enqueueKnowledge(const QString &path); // 右键「抽取知识点」→ 队列任务（云端）
+    void enqueueCards(const QString &path);     // 右键/面板「生成知识卡片」→ 队列任务（云端）
+    void exportCardsToObsidian(const QString &path); // 知识卡片增量导出到 Obsidian Vault
+    // 知识文档整合导出：内容总结+知识卡片+知识地图+术语索引 → 单个 Markdown 文件
+    // （文件对话框默认落在视频所在目录；DocExport 组稿，见 src/kb/docexporter.h）
+    void exportMergedDocument(const QString &path);
     void handleClipJump(qint64 ms);
     void onSceneClipCandidate(qint64 ms);
     void jumpToClip(bool next);
 
+    // 知识地图（思维导图）：弹窗展示 + 跨视频跳转 + 补全提取 + AI 导图
+    void refreshKnowledgeMap();          // 导图弹窗数据跟随（视频下拉 + 当前播放）
+    void enqueueKnowledgeBackfill();     // 「补全提取」：对有总结但零知识点的视频入队云端抽取
+    void enqueueMindMap(const QString &path); // 「生成导图」：对传入视频入队云端生成（=导图页下拉选中；空回退当前播放）
+    void showMapDialog();                // 「导图」：非模态大窗内嵌思维导图页
+    void showKnowledgeWindow();          // 「知识」：独立知识窗口（总结/卡片/知识点/导图）
+    void handleKnowledgeJump(const QString &path, qint64 ms); // 跨视频跳转（当前片 seek，否则带续播覆盖打开）
+
+    // 知识文档（卡片/知识点/导图统一组稿展示层，AI 助手窗口右侧页）
+    void enqueueKnowledgeDoc(const QString &path); // 「生成/更新文档」：缺失材料按需入队
+    void showPointsEditor();                       // 「高级编辑」：知识点管理表弹窗
+
+    // AI 助手（独立浮动对话小窗）：用户一句话表达需求 → 意图解析（云端+离线兜底）→
+    // 按指令分发到任务队列/QaAgent/播放器/知识中心。知识功能的对话式统一入口。
+    void openAssistant();                              // 「助手」按钮/菜单：打开对话小窗
+    void handleAssistantUtterance(const QString &text); // 用户提交一句话 → 异步解析
+    void dispatchAssistantCommand(const AgentCommand &cmd); // 解析结果 → 执行 + 回执
+    // 助手链式续跑触发：字幕完毕的两路时机（队列任务完成/实时识别完成）共用，
+    // 无论成败都取走链条（防迟到复活），跨视频不执行
+    void runAssistChain(const QString &path, bool ok);
+    void executeAssistantMaintain(const AgentCommand &cmd); // maintain：知识点/卡片增删改
+    // 画面抓取进对话：frame 指令（announce=作为回答主文）与回答时间戳自动嵌帧共用
+    void grabAndAttachFrames(const QString &video, const QVector<qint64> &msList, bool announce);
+    void attachAnswerFrames(const QString &video, const QString &answerText); // 扫回答 [MM:SS] → 嵌帧
+    // 答疑成稿收尾：回答里的 [时间] 引用**就地**内嵌对应画面帧（提炼类"一条文字+一张图"）
+    void finishQaAnswerWithFrames(const QString &video, const QString &answer);
+    AgentContext collectAgentContext() const;          // 现场状态快照（喂给意图引擎）
+    void updateAssistantVideoHeader();                 // 顶部视频状态行（换片/数据变化时刷）
+    void assistantTaskNote(const QString &path, TaskOp op, bool ok,
+                           const QString &message);    // 队列任务完成/失败 → 对话窗回执
+    void writeQaCard(const QString &path, const QString &question, const QString &answer,
+                     qint64 startMs);                  // 答疑卡入卡（卡片面板/助手共用）
+    QString assistantCapabilityHtml() const;           // 能力清单（离线兜底/用法咨询）
+
     // M6 批量任务
-    void enqueueCourseSelection(TaskOp op);
-    void enqueueCurrentVideo(TaskOp op);
+    // 统一入队入口：所有 addTasks 调用都走这里——不自动切换标签页，
+    // 并按入队结果显示状态栏反馈（已完成/已在队列时说明为何没加入）。返回实际入队条数。
+    // note 为附注（如"正在播放的视频已跳过"），拼在反馈消息里。
+    int enqueueTasks(const QStringList &paths, TaskOp op, const QString &arg = QString(),
+                     bool quiet = false, const QString &note = QString());
     void onBatchTaskCompleted(int id, const QString &path, TaskOp op, bool ok,
                               const QString &message, const QString &resultText);
-    // 实时字幕识别在任务队列里的监视行（当前片识别开始后调用）
-    void ensureLiveSubtitleTask();
 
     // M7 导出 / 设置 / 帮助
     void exportVideo();
-    void openSettings(int page = 0);
+    void openSettings(SettingsDialog::Page page = SettingsDialog::PageGeneral);
     void openHelp();
 
     // M5 静音 / 增强
@@ -118,47 +199,80 @@ private:
     void onSilenceSkipToggle(bool on);
     void revertSmartSilenceToggle(); // 关闭面板与菜单的“自动去静音”开关
     void updateStatusBadge();
+    void onEnhanceAgentStateChanged(int state, const QString &summary); // 画质Agent徽章/日志
+    void applySubtitlePanelSize(bool visible); // 字幕面板展开/收起时分配分割器尺寸
 
-    QWidget *makePlaceholder(const QString &objectName, const QString &text) const;
     QAction *registerAction(const QString &name, QAction *action);
     QAction *action(const QString &name) const;
-
-    void appendLogLine(int level, const QString &timestamp, const QString &message);
 
     // 任务队列互斥：某片是否有排队中/执行中的队列任务（有则禁止入队/禁止切到它播放）
     bool hasActiveTaskFor(const QString &path) const;
 
+    // 常驻侧栏布局：横向两列 —— 左=竖向（视频 / 字幕面板），右=面板标签区
+    // （四面板：课程/断点/静音/任务；日志不在 UI 显示）。启动默认展开。
+    // 面板宽度恒=标签贴合宽（自动贴合），切换只做 show/hide，大小不因切换改变。
     QSplitter *m_verticalSplit = nullptr;
-    QSplitter *m_horizontalSplit = nullptr;
-    QWidget *m_videoArea = nullptr;
     QTabWidget *m_rightTabs = nullptr;
-    QTabWidget *m_bottomTabs = nullptr;
-    QPlainTextEdit *m_logEdit = nullptr;
+    QToolButton *m_panelToggle = nullptr;    // 右栏左缘的弹出/收回按钮（浮层，贴合面板/窗口右缘）
+    bool m_panelExpanded = true;             // 是否展开（启动默认展开）
+    bool m_fullscreenOn = false;             // 全屏中（全屏下经菜单/快捷键切换右栏应忽略）
 
     VideoPlayerWidget *m_playerWidget = nullptr;
     CourseListView *m_courseList = nullptr;
     SubtitleEditorWidget *m_subtitleEditor = nullptr;
-    ClipManagerWidget *m_clipMgr = nullptr;
-    ClipListPanel *m_clipPanel = nullptr;
+    ClipManagerWidget *m_clipMgr = nullptr; // 断点面板（原「断点管理」+右栏「断点标签」合并）
     SilencePanelWidget *m_silencePanel = nullptr;
     TaskManager *m_taskMgr = nullptr;
     TaskQueuePanel *m_taskQueuePanel = nullptr;
     LiveSubtitleController *m_liveSub = nullptr;
-    TextPolisher *m_polisher = nullptr;   // 字幕 LLM 校对（整片识别完毕后分块后台）
-    VideoSummaryWidget *m_summaryWidget = nullptr; // 内容总结（本地 LLM）
-    void polishSubtitles(const QString &path); // 取该视频全片字幕分块交给校对器
-    bool polishUsable() const; // 自动校对开关 + 1.5B 模型就绪（决定“识别完”能否走向“已保存”）
-    QMap<QString, int> m_polishPendingCount; // 实时校对按块计数（归零=优化完毕→已保存）
+    TextPolisher *m_polisher = nullptr;   // 主窗口实时校对器（由 SubtitleCoordinator 创建持有）
+    // 知识内容区（AI 助手窗口右侧，原独立知识中心窗内容）：总览 | 知识文档 两页签
+    // （卡片/知识点/导图统一组稿进知识文档页；导图弹窗化；术语网已下线，2026-10-07）。
+    // 创建时挂在主窗口下保持隐藏，首次打开经 openAssistant 装入助手窗口右侧。
+    KnowledgeHubWidget *m_hub = nullptr;
+    // 子视图指针（hub 的访问器缓存）：接线方式与拆分前一致
+    VideoSummaryWidget *m_summaryWidget = nullptr; // 总览（内容总结详细笔记）
+    KnowledgeDocWidget *m_docWidget = nullptr;     // 知识文档页（统一组稿渲染）
+    QDialog *m_mapDialog = nullptr;              // 知识地图弹窗（非模态，懒创建）
+    KnowledgeMapWidget *m_mapDialogView = nullptr; // 弹窗内的思维导图页实例
+    // 知识窗口（与助手窗口可并列/合并）：m_hub 的宿主；无边框+自绘标题条，标题条互开
+    QDialog *m_knowledgeWindow = nullptr;
+    QWidget *m_knowledgeTitleBar = nullptr;      // 知识窗口标题条（拖动）
+    QSizeGrip *m_knowledgeGrip = nullptr;        // 知识窗口右下角缩放柄
+    QVBoxLayout *m_knowledgeBodyLay = nullptr;   // 知识窗口内容布局（合并/拆分时重挂 hub）
+    bool m_knowledgeMerged = false;              // 知识面板是否已合并进助手窗口
+    void setKnowledgeMerged(bool merged);        // 合并/拆分切换（搬移 m_hub）
+    // 右栏「课程」页：面板下拉与堆栈（标签/静音/任务 三选一切换）
+    // 知识点高级编辑弹窗（对话维护为主，弹窗做批量增删改；挂主窗口下隐藏）
+    KnowledgePointsPanel *m_pointsPanel = nullptr;
+    QDialog *m_pointsWindow = nullptr;
+    // AI 助手（独立对话小窗，懒创建）：意图引擎 + 助手专用答疑器 + 对话窗本体。
+    // 答疑器独立于 m_qaAgent（卡片面板答疑各自成卡、流式互不串扰）
+    AssistantDialog *m_assistant = nullptr;
+    KnowledgeAgent *m_agent = nullptr;
+    QaAgent *m_assistQa = nullptr;
+    qint64 m_assistAskedMs = 0;         // 助手答疑的播放位置（答疑卡时间戳）
+    // 字幕缺失链式识别：动作需要字幕但该视频还没有 → 先入队「识别字幕」，
+    // 记住原指令；识别任务完成后自动续跑（path → 原指令整包，guidance 等参数不丢；
+    // 识别失败/入队被拒即取走，防"迟到复活"或悬空等待）
+    QHash<QString, AgentCommand> m_assistChain;
+    QString m_assistLastUtterance;      // 助手最近收到的原话（chat/答疑兜底用）
+    QNetworkReply *m_assistChatReply = nullptr; // 助手闲聊/用法咨询的在途流式请求
+    int m_assistChatGen = 0;            // 该请求的代次（新一轮提问即作废旧流）
+    int m_assistFrameGen = 0;           // 对话嵌帧抓取代次（换视频/新提问作废在途抓帧）
+    SubtitleCoordinator *m_subCoord = nullptr; // 字幕状态机（识别→校对→已保存）
     bool m_autoSkipPending = false; // 开启自动去静音时等待自动分析结果后再启用
+    // 画质 Agent（徽章展示用；详情来自播放器 enhanceAgentStateChanged 信号）
+    int m_enhanceAgentState = 0;    // 0 评估中 / 1 已锁定（与 EnhanceAgent::State 对应）
+    QString m_enhanceAgentSummary;  // 最近一次流转摘要（原因+参数+ffmpeg 链）
+    bool m_enhanceAgentMode = false; // 是否智能 Agent 模式（决定徽章文案）
     QMenu *m_recentMenu = nullptr;
     QStringList m_recentPaths;
 
     // 观看历史 / 续播状态
     QTimer *m_historySaveTimer = nullptr; // 播放位置节流写入（1s）
     qint64 m_pendingResumePos = 0;        // 本次打开的续播目标（实时识别锚点用）
-    QElapsedTimer m_partialPersistClock;  // 实时识别部分进度落盘节流（20s）
 
-    QString m_liveTaskPath;               // 当前片实时字幕在队列里的监视行对应的视频
     QMap<QString, QAction *> m_actions;
 };
 

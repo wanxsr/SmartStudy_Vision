@@ -8,19 +8,33 @@
 // ============================ 关键词断点 ============================
 namespace {
 
-inline QString shortLabel(const QString &text, int maxLen)
+// 断点是"复习路标"，几十个等于没有。以下阈值把本地检测的产出压到可用数量级：
+constexpr qint64 kKeywordMergeMs = 8000;   // 同一话题被连续提及：8s 内只留第一个
+constexpr int kMaxKeywordClips = 40;       // 关键词模式上限
+constexpr qint64 kParagraphGapMs = 2500;   // 段落空档阈值（原 1.5s 太松，切得过碎）
+constexpr qint64 kMinSectionMs = 60000;    // 两个段落断点至少隔 1 分钟
+constexpr int kMaxSceneClips = 30;         // 段落模式上限
+
+// 超上限时按时间均匀抽稀：宁可每个断点间距大一点，也不要只剩开头一段有断点
+QVector<Clip> thinTo(const QVector<Clip> &list, int maxCount)
 {
-    QString t = text.trimmed();
-    t.replace(QRegularExpression(QStringLiteral("\\s+")), QStringLiteral(" "));
-    if (t.size() > maxLen)
-        t = t.left(maxLen).trimmed() + QStringLiteral("…");
-    return t;
+    if (maxCount <= 0 || list.size() <= maxCount)
+        return list;
+    const int n = list.size();
+    QVector<Clip> out;
+    out.reserve(maxCount);
+    for (int i = 0; i < maxCount; ++i) {
+        const int idx = (maxCount == 1) ? 0 : (i * (n - 1)) / (maxCount - 1);
+        const Clip &c = list.at(idx);
+        if (out.isEmpty() || c.start != out.constLast().start)
+            out << c;
+    }
+    return out;
 }
 
 } // namespace
 
-QVector<Clip> detectKeywordClips(const QString &videoPath,
-                                 const QVector<Subtitle::Cue> &cues,
+QVector<Clip> detectKeywordClips(const QVector<Subtitle::Cue> &cues,
                                  const QStringList &keywords)
 {
     QVector<Clip> clips;
@@ -37,42 +51,53 @@ QVector<Clip> detectKeywordClips(const QString &videoPath,
 
     const bool useKeywords = !kws.isEmpty();
     qint64 prevEnd = -1;
+    qint64 lastClipStart = -1;
+    bool prevHit = false; // 上一条字幕是否也命中（用于把连续提及合并成一次）
     for (const Subtitle::Cue &cue : cues) {
         if (!cue.isValid())
             continue;
 
         if (useKeywords) {
-            bool matched = false;
+            QString hit;
             for (const QString &kw : kws) {
                 if (cue.text.contains(kw, Qt::CaseInsensitive)) {
-                    matched = true;
+                    hit = kw;
                     break;
                 }
             }
-            if (!matched)
-                continue;
-            Clip c;
-            c.start = cue.start;
-            c.end = cue.end;
-            c.type = Clip::Keyword;
-            c.label = QStringLiteral("[%1] %2").arg(kws.join(QStringLiteral("/")),
-                                                    shortLabel(cue.text, 30));
-            clips << c;
+            // 一个话题通常连着讲好几句：连续命中只记一次断点（在话题开始处）；
+            // 中间插了别的内容再提，才算新的断点。kKeywordMergeMs 再兜一层，
+            // 防止两个话题来回切换时切出一串断点。
+            const bool newRun = !hit.isEmpty() && !prevHit;
+            if (newRun
+                && (lastClipStart < 0 || cue.start - lastClipStart >= kKeywordMergeMs)) {
+                Clip c;
+                c.start = cue.start;
+                c.end = cue.end;
+                c.type = Clip::Keyword;
+                c.label = hit; // 只记命中的那个关键词（原先把整串关键词都塞进标签，看不出是哪一条命中）
+                clips << c;
+                lastClipStart = cue.start;
+            }
+            prevHit = !hit.isEmpty();
         } else {
-            // 段落间隔：与上一条字幕空档 >= 1.5s，视为进入新小节
-            if (prevEnd < 0 || cue.start - prevEnd >= 1500) {
+            // 段落间隔：与上一条字幕空档 >= kParagraphGapMs 视为进入新小节；
+            // 小节太短则不切（避免密集的小空档切出一串没意义的断点）。
+            // 注意首条字幕不算断点——视频开头的"跳到开头"没有意义。
+            const bool gap = prevEnd >= 0 && cue.start - prevEnd >= kParagraphGapMs;
+            if (gap && (lastClipStart < 0 || cue.start - lastClipStart >= kMinSectionMs)) {
                 Clip c;
                 c.start = cue.start;
                 c.end = cue.end;
                 c.type = Clip::Scene;
-                c.label = shortLabel(cue.text, 30);
+                c.label = QStringLiteral("段落断点"); // 配了 Key 时由云端 AI 起名，这里只是兜底
                 clips << c;
+                lastClipStart = cue.start;
             }
         }
         prevEnd = cue.end;
     }
-    Q_UNUSED(videoPath);
-    return clips;
+    return thinTo(clips, useKeywords ? kMaxKeywordClips : kMaxSceneClips);
 }
 
 // ============================ HSV 场景检测 ============================

@@ -1,14 +1,13 @@
 // SubtitleCache 自测（非产品代码）：验证 写入→装载 回环 + 视频变化(mtime/size)时失效。
+// 缓存现为数据库后端(history.db 的 subtitle_text 表)，测试用独立 org/app 隔离。
 // 用法（在 build 目录下，PATH 带 Qt bin）：
 //   g++ ... ../../tools/tests/subtitlecache_selftest.cpp ../../src/subtitle/subtitlecache.cpp \
-//       CMakeFiles/.../logger.cpp.obj -o cachetest ... -lQt6Core
+//       ../../src/app/historystore.cpp CMakeFiles/.../logger.cpp.obj -o cachetest ... -lQt6Core -lQt6Sql
 #include "subtitlecache.h"
 
-#include <QCryptographicHash>
 #include <QCoreApplication>
 #include <QDir>
 #include <QFile>
-#include <QStandardPaths>
 #include <QThread>
 
 #include <cstdio>
@@ -77,24 +76,16 @@ int main(int argc, char *argv[])
     model.clear();
     const bool stale = SubtitleCache::tryLoad(video, &back, &model);
     check("stale rejected", !stale);
-    // 失效时应把损坏缓存文件一并删除（与实现同口径计算文件名）
-    const QString cacheFile = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation)
-                              + QStringLiteral("/subtitles/")
-                              + QString::fromUtf8(
-                                    QCryptographicHash::hash(video.toUtf8(),
-                                                             QCryptographicHash::Sha1)
-                                        .toHex())
-                              + QStringLiteral(".json");
-    check("stale cache file removed from disk", !QFile::exists(cacheFile));
+    // 失效时 tryLoad 内部会删除该视频的 DB 记录（无散落 .json 文件可查，不再做文件级断言）。
 
     // 4) 重写（新 size）→ 命中；文本仅一个无效 cue 时整批拒绝
     QVector<Subtitle::Cue> cues2{cues};
-    const bool w2 = SubtitleCache::write(video, cues2, QStringLiteral("whisper"));
+    const bool w2 = SubtitleCache::write(video, cues2, QStringLiteral("testmodel"));
     check("rewrite ok", w2);
     back.clear();
     model.clear();
     check("new hit", SubtitleCache::tryLoad(video, &back, &model));
-    check("model switched", model == QLatin1String("whisper"), model.toUtf8().constData());
+    check("model switched", model == QLatin1String("testmodel"), model.toUtf8().constData());
 
     // 5) 空 cues = 清除
     SubtitleCache::write(video, {}, QString());

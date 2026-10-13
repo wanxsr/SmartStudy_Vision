@@ -1,5 +1,7 @@
 #include "courselistview.h"
 
+#include "theme.h"
+
 #include <QDateTime>
 #include <QFileInfo>
 #include <QIcon>
@@ -60,20 +62,21 @@ void CourseListView::buildUi()
 
 QIcon CourseListView::statusIcon(Status status) const
 {
+    // 语义色统一取自 theme.h（此前与任务面板各自一套红绿，同义不同色）
     QColor color;
     switch (status) {
     case Processing:
-        color = QColor(QStringLiteral("#FFB020"));
+        color = Theme::colorPending();
         break;
     case Done:
-        color = QColor(QStringLiteral("#53C24A"));
+        color = Theme::colorSuccess();
         break;
     case Failed:
-        color = QColor(QStringLiteral("#FF5A5A"));
+        color = Theme::colorDanger();
         break;
     case Normal:
     default:
-        color = QColor(QStringLiteral("#9E9E9E"));
+        color = Theme::colorHint();
         break;
     }
     QPixmap pm(14, 14);
@@ -243,14 +246,17 @@ void CourseListView::showContextMenu(const QPoint &pos)
 
     QMenu menu(this);
     if (multi) {
-        menu.addAction(QStringLiteral("批量处理（生成字幕+断点）"))->setData(QStringLiteral("batch"));
+        menu.addAction(QStringLiteral("批量处理（生成字幕+标签）"))->setData(QStringLiteral("batch"));
+        menu.addAction(QStringLiteral("批量生成思维导图"))->setData(QStringLiteral("mindmapMulti"));
         menu.addSeparator();
         menu.addAction(QStringLiteral("移除所选"))->setData(QStringLiteral("removeMulti"));
     } else {
         menu.addAction(QStringLiteral("播放"))->setData(QStringLiteral("play"));
         menu.addSeparator();
         menu.addAction(QStringLiteral("生成字幕"))->setData(QStringLiteral("subtitle"));
-        menu.addAction(QStringLiteral("检测断点"))->setData(QStringLiteral("detect"));
+        menu.addAction(QStringLiteral("检测标签"))->setData(QStringLiteral("detect"));
+        menu.addAction(QStringLiteral("抽取知识点"))->setData(QStringLiteral("knowledge"));
+        menu.addAction(QStringLiteral("生成知识卡片"))->setData(QStringLiteral("cards"));
         menu.addAction(QStringLiteral("去静音分析"))->setData(QStringLiteral("silence"));
         menu.addAction(QStringLiteral("应用画质增强"))->setData(QStringLiteral("enhance"));
         menu.addSeparator();

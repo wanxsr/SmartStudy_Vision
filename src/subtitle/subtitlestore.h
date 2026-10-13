@@ -20,15 +20,18 @@ public:
     bool hasCues(const QString &videoPath) const;
     void removeCues(const QString &videoPath);
 
-    // 两级状态：
+    // 三级状态：
     //   recognized = 识别完毕（整片覆盖完成，时间轴/文本已定）
     //   complete   = 已保存 = 识别完毕 **且** 优化（AI 校对）完毕。
-    // 只有 complete 的字幕才视为成稿——重开视频不再做任何识别与优化；
-    // recognized 而未 complete 的（优化被取消/中途关程序）只补跑优化，不重复识别。
+    //   polished   = AI 校对已在该稿上完整跑过一轮（即使一字未改）。
+    // complete 且 !polished 的旧稿 = “无优化可跑时被固化为已保存”的未校对文本，
+    // 优化器就绪后打开视频会自动补跑一轮校对；只有 complete 的字幕重开不做识别。
     void setRecognized(const QString &videoPath, bool recognized);
     bool isRecognized(const QString &videoPath) const;
     void setComplete(const QString &videoPath, bool complete);
     bool isComplete(const QString &videoPath) const;
+    void setPolished(const QString &videoPath, bool polished);
+    bool isPolished(const QString &videoPath) const;
 
     bool loadFromSrt(const QString &videoPath, const QString &srtPath);
     bool saveToSrt(const QString &videoPath, const QString &srtPath) const;
@@ -47,6 +50,7 @@ private:
     QMap<QString, QString> m_model;
     QMap<QString, bool> m_complete;
     QMap<QString, bool> m_recognized;
+    QMap<QString, bool> m_polished;
 };
 
 #endif // SUBTITLESTORE_H

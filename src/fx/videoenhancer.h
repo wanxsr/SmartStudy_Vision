@@ -1,22 +1,42 @@
-// ===== 实时画质增强滤镜(纯 C++/Qt)：鲜明增强(饱和度/对比度)与高斯降噪，逐帧处理供 QVideoSink 帧流调用。
+// ===== 实时画质增强（OpenCV 实现）：色彩鲜明 → 降噪(引导滤波) → 亮度(CLAHE+Gamma+去色带) → 锐化(运动自适应)。
+//        逐帧处理，供 QVideoSink 帧流调用；由 VideoFxWorker 在后台线程执行（latest-wins）。
+//        各段独立开关 + 强度 0~100；工作分辨率可随负载自适应（见 setWorkResolution）。
 #ifndef VIDEOENHANCER_H
 #define VIDEOENHANCER_H
 
 #include <QImage>
+#include <QString>
 
-// 实时画质增强（纯 C++/Qt，逐帧处理，供 QVideoSink 帧流调用）。
-// - vivid   ：对比度 + 饱和度微调（查表点运算，便宜）
-// - denoise ：可分离 [1,2,1] 高斯，轻量去噪
-// 算法刻意轻量，避免高清视频逐帧处理拖慢播放；后续可替换为更强实现。
 namespace VideoFx {
+
+// 一个增强段：开关 + 强度 0~100（0 等效关闭，跳过该段以省时）
+struct Stage
+{
+    bool on = false;
+    int strength = 50;
+};
 
 struct Options
 {
-    bool vivid = false;
-    bool denoise = false;
+    Stage vivid;   // 色彩：对比度 + 饱和度（仿射点运算，SIMD）
+    Stage denoise; // 降噪：快速引导滤波（全分辨率，边保持）
+    Stage tone;    // 亮度：CLAHE(L通道) + 暗部优先提亮曲线（白底/高光不动）+ 暗部去色带
+    Stage sharpen; // 锐化：unsharp mask（运动自适应抑制）
+
+    bool anyOn() const { return vivid.on || denoise.on || tone.on || sharpen.on; }
 };
 
+// 返回增强后的帧（BGR888/RGB888 与输入同格式）；无任何段开启时原样返回
 QImage apply(const QImage &src, const Options &opt);
+
+// 参数 → 等价 FFmpeg 滤镜串（eq/hqdn3d/unsharp，映射与 apply 各段一致）。
+// 实时链是 OpenCV 实现；此串用于状态提示/日志展示，导出端将来可直接复用。
+QString toFfmpegChain(const Options &opt);
+
+// ---- 负载自适应工作分辨率 ----
+// 滤镜链的长边工作上限（默认 1920）。处理跟不上丢帧时由 VideoFxWorker 临时降到
+// 1280（降质不降帧率），负载恢复后升回。线程安全（原子量）。
+void setWorkResolution(int longSide);
 
 } // namespace VideoFx
 

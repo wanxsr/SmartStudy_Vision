@@ -53,41 +53,6 @@ inline qint64 srtTimeToMs(const QString &s)
     return h * 3600000LL + mi * 60000LL + se * 1000LL + mil;
 }
 
-// 简单关键词启发式：拉丁词长度>=3 / 数字段；供文本被编辑后刷新用。
-inline QStringList extractKeywords(const QString &text)
-{
-    QStringList out;
-    static const QRegularExpression tokenRe(QStringLiteral("[\\p{L}\\p{N}_]{2,}"));
-    auto it = tokenRe.globalMatch(text);
-    while (it.hasNext()) {
-        const QString tok = it.next().captured(0);
-        if (out.contains(tok) || tok.size() > 40)
-            continue;
-        out << tok;
-    }
-    return out.mid(0, 4);
-}
-
-// 用关键词高亮把字幕文本渲染成富文本。
-// 透明背景：高亮只改文字前景色(不加底色，避免整句糊成色块)。
-// 关键词几乎占满整句(如中文整句被当作一个词)时不着色，避免整行变色。
-inline QString cueToHtml(const Cue &cue, const QColor &hlColor, bool highlightOn)
-{
-    QString html = cue.text.toHtmlEscaped();
-    if (highlightOn && !cue.keywords.isEmpty()) {
-        const int total = cue.text.size();
-        for (const QString &kw : cue.keywords) {
-            if (kw.size() * 2 >= total)
-                continue;
-            const QString esc = kw.toHtmlEscaped();
-            html.replace(esc,
-                         QStringLiteral("<span style=\"color:%1;\">%2</span>")
-                             .arg(hlColor.name(), esc));
-        }
-    }
-    return html;
-}
-
 inline QVector<Cue> parseSrt(const QByteArray &data)
 {
     QVector<Cue> cues;
@@ -122,7 +87,7 @@ inline QVector<Cue> parseSrt(const QByteArray &data)
             body << lines.at(i);
         }
         cue.text = body.join(QLatin1Char(' ')).trimmed();
-        cue.keywords = extractKeywords(cue.text);
+        // 关键词留空由用户手动标注：自动填词会让"关键词高亮"变成整句变色
         if (cue.isValid())
             cues << cue;
     }

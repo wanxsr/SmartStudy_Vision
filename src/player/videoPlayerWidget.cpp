@@ -2,6 +2,7 @@
 
 #include "clipdetector.h"
 #include "logger.h"
+#include "mediautils.h"
 #include "processregistry.h"
 #include "silencedetector.h"
 #include "denoisepreset.h"
@@ -15,7 +16,10 @@
 #include <QComboBox>
 #include <QCoreApplication>
 #include <QDeadlineTimer>
+#include <QDragEnterEvent>
+#include <QDropEvent>
 #include <QEventLoop>
+#include <QMimeData>
 #include <QThread>
 #include <QCryptographicHash>
 #include <QDir>
@@ -43,9 +47,11 @@
 #endif
 #include <QToolButton>
 #include <QVBoxLayout>
+#include <QVector>
 #include <QVideoFrame>
 #include <QVideoSink>
 
+#include <algorithm>
 #include <functional>
 
 namespace {
@@ -82,7 +88,54 @@ inline QStringList wrapCueLines(const QString &text, int maxPx, const QFontMetri
     return lines;
 }
 
-// 把一条字幕折成若干 HTML 行：`<br/>` 分列、可对短关键词着高亮色，返回(html, 最宽像素)
+// 在已转义的整行文本里，把关键词的出现处包成高亮色 span（其余文字保持字幕色）。
+// 关键词与正文用同一套 toHtmlEscaped，故直接在转义后的串上匹配——若先匹配原文再转义，
+// 转义会改变偏移量（`<` 变 `&lt;` 等），位置会错位。
+inline QString markKeywords(const QString &escaped, const QStringList &keywords,
+                            const QColor &color)
+{
+    struct Hit
+    {
+        int pos = 0;
+        int len = 0;
+    };
+    QVector<Hit> hits;
+    for (const QString &kw : keywords) {
+        if (kw.isEmpty())
+            continue;
+        const QString needle = kw.toHtmlEscaped();
+        const int len = static_cast<int>(needle.size());
+        int from = 0;
+        while (true) {
+            // 大小写不敏感便于英文关键词命中（中文无影响）
+            const int at = escaped.indexOf(needle, from, Qt::CaseInsensitive);
+            if (at < 0)
+                break;
+            hits.append({at, len});
+            from = at + len;
+        }
+    }
+    if (hits.isEmpty())
+        return escaped;
+    // 长词优先、按位置排序；重叠（如同时标了"二叉"和"二叉树"）只取先到的那段
+    std::sort(hits.begin(), hits.end(), [](const Hit &a, const Hit &b) {
+        return a.pos != b.pos ? a.pos < b.pos : a.len > b.len;
+    });
+    QString out;
+    int cursor = 0;
+    for (const Hit &h : hits) {
+        if (h.pos < cursor)
+            continue;
+        out += escaped.mid(cursor, h.pos - cursor);
+        out += QStringLiteral("<span style=\"color:%1;\">%2</span>")
+                   .arg(color.name(), escaped.mid(h.pos, h.len));
+        cursor = h.pos + h.len;
+    }
+    out += escaped.mid(cursor);
+    return out;
+}
+
+// 把一条字幕折成若干 HTML 行：`<br/>` 分列、关键词着高亮色，返回(html, 最宽像素)
 inline QPair<QString, int> cueHtmlWrapped(const QString &text, const QStringList &keywords,
                                           const QColor &hlColor, bool hlOn, int maxPx,
                                           const QFontMetrics &fm)
@@ -93,10 +146,8 @@ inline QPair<QString, int> cueHtmlWrapped(const QString &text, const QStringList
     for (const QString &line : lines) {
         widest = qMax(widest, fm.horizontalAdvance(line));
         QString esc = line.toHtmlEscaped();
-        if (hlOn) {
-            // 整句强调：本句有关键词时全句用高亮色，删除关键词后自动恢复普通色
-            esc = QStringLiteral("<span style=\"color:%1;\">%2</span>").arg(hlColor.name(), esc);
-        }
+        if (hlOn)
+            esc = markKeywords(esc, keywords, hlColor); // 只给关键词本身着色
         parts << esc;
     }
     return qMakePair(parts.join(QStringLiteral("<br/>")), widest + 8);
@@ -120,19 +171,10 @@ inline QStringList rateOptionStrings()
 
 inline QString markerTime(qint64 ms)
 {
-    if (ms < 0)
-        ms = 0;
-    const qint64 secs = ms / 1000;
-    const int h = static_cast<int>(secs / 3600);
-    const int m = static_cast<int>((secs % 3600) / 60);
-    const int s = static_cast<int>(secs % 60);
-    return QStringLiteral("%1:%2:%3")
-        .arg(h, 2, 10, QLatin1Char('0'))
-        .arg(m, 2, 10, QLatin1Char('0'))
-        .arg(s, 2, 10, QLatin1Char('0'));
+    return MediaUtils::formatHms(ms); // 统一口径：进度条/断点时间显示
 }
 
-// 带断点标记的进度条：在原生滑条上叠加金色竖刻度，悬停刻度显示断点标签。
+// 带断点标记的进度条：在原生滑条上叠加类型色竖刻度（与断点管理面板同色），悬停刻度显示断点标签。
 class SeekBar : public QSlider
 {
 public:
@@ -147,19 +189,9 @@ public:
         m_markers = markers;
         update();
     }
-    void setMarkersVisible(bool visible)
-    {
-        m_visible = visible;
-        update();
-    }
     void setDurationMs(qint64 duration)
     {
         m_dur = duration;
-        update();
-    }
-    void setMarkerColor(const QColor &color)
-    {
-        m_markerColor = color;
         update();
     }
     // 静音区间色块：让“哪里会被自动跳过/导出切掉”在进度条上一目了然
@@ -210,7 +242,8 @@ protected:
                                    * (groove.width() - 1));
             const int top = qMax(0, groove.top() - 3);
             const int bot = qMin(height(), groove.bottom() + 4);
-            p.fillRect(QRect(x - 1, top, 3, bot - top), m_markerColor);
+            const QColor color = mk.color.isValid() ? mk.color : QColor(255, 215, 0, 215);
+            p.fillRect(QRect(x - 1, top, 3, bot - top), color);
         }
     }
 
@@ -246,17 +279,9 @@ protected:
 private:
     QVector<ClipMarker> m_markers;
     QVector<QPair<qint64, qint64>> m_silence; // 静音区间色块
-    QColor m_markerColor = QColor(255, 215, 0, 215); // 断点标记颜色(可设置)
     bool m_visible = true;
     qint64 m_dur = 0;
 };
-
-// ←/→ 快退/快进按钮文案：步长跟随设置（5~30 秒，默认 10）
-inline QString skipLabel(int dir, int sec)
-{
-    return (dir > 0 ? QStringLiteral("+%1s") : QStringLiteral("-%1s"))
-        .arg(qBound(5, sec, 30));
-}
 
 // 字幕叠层统一样式（普通窗口与全屏 OSD 共用，保证两处观感一致）：
 // 文字色/字号/字族/字重 + 可选描边（多向 text-shadow）+ 可选半透明底条
@@ -295,7 +320,8 @@ public:
                     std::function<void(int)> onVolume,
                     std::function<void(qreal)> onRate,
                     std::function<void(bool)> onSubtitleToggle,
-                    std::function<int()> onSeekStep)
+                    std::function<int()> onSeekStep,
+                    std::function<void()> onAddMarker)
         : QWidget(nullptr, Qt::Window | Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint)
         , m_onExit(std::move(onExit))
         , m_onTogglePlay(std::move(onTogglePlay))
@@ -304,6 +330,7 @@ public:
         , m_onRate(std::move(onRate))
         , m_onSubtitleToggle(std::move(onSubtitleToggle))
         , m_onSeekStep(std::move(onSeekStep))
+        , m_onAddMarker(std::move(onAddMarker))
     {
         setStyleSheet(QStringLiteral("background:#000000;"));
         setMouseTracking(true);
@@ -332,10 +359,10 @@ public:
                            "border-radius:6px;padding:2px 6px;font-size:13px;}"
                            "QComboBox::drop-down{border:none;}"
                            "QComboBox QAbstractItemView{background:#2D2D2D;color:white;"
-                           "selection-background-color:#40C4FF;}"
+                           "selection-background-color:#4A90D9;}"
                            "QSlider::groove:horizontal{height:4px;background:rgba(255,255,255,90);"
                            "border-radius:2px;}"
-                           "QSlider::sub-page:horizontal{background:#40C4FF;border-radius:2px;}"
+                           "QSlider::sub-page:horizontal{background:#4A90D9;border-radius:2px;}"
                            "QSlider::handle:horizontal{width:12px;height:12px;margin:-4px 0;"
                            "background:#ffffff;border-radius:6px;}"));
         auto *row = new QHBoxLayout(m_bar);
@@ -346,17 +373,7 @@ public:
         m_playBtn->setText(QStringLiteral("播放"));
         m_playBtn->setCursor(Qt::PointingHandCursor);
 
-        // 快退/快进按钮：步长 = onSeekStep()（设置 5~30，默认 10），←/→ 亦可
-        const int fsStep = m_onSeekStep ? qMax(1, m_onSeekStep()) : 10;
-        m_btnSkipBack = new QToolButton(m_bar);
-        m_btnSkipBack->setText(skipLabel(-1, fsStep));
-        m_btnSkipBack->setCursor(Qt::PointingHandCursor);
-        m_btnSkipBack->setToolTip(QStringLiteral("快退 %1 秒（←）").arg(fsStep));
-        m_btnSkipFwd = new QToolButton(m_bar);
-        m_btnSkipFwd->setText(skipLabel(1, fsStep));
-        m_btnSkipFwd->setCursor(Qt::PointingHandCursor);
-        m_btnSkipFwd->setToolTip(QStringLiteral("快进 %1 秒（→）").arg(fsStep));
-
+        // 快进/快退只保留 ←/→ 快捷键（步长 = onSeekStep()，设置 5~30，默认 10）
         m_pos = new QLabel(QStringLiteral("00:00:00"), m_bar);
 
         m_seek = new QSlider(Qt::Horizontal, m_bar);
@@ -392,8 +409,6 @@ public:
         m_exitBtn->setCursor(Qt::PointingHandCursor);
 
         row->addWidget(m_playBtn);
-        row->addWidget(m_btnSkipBack);
-        row->addWidget(m_btnSkipFwd);
         row->addWidget(m_pos);
         row->addWidget(m_seek, 1);
         row->addWidget(m_dur);
@@ -424,8 +439,6 @@ public:
         connect(m_toastTimer, &QTimer::timeout, this, [this]() { m_toast->hide(); });
 
         connect(m_playBtn, &QToolButton::clicked, this, [this]() { m_onTogglePlay(); });
-        connect(m_btnSkipBack, &QToolButton::clicked, this, [this]() { stepSkip(-1); });
-        connect(m_btnSkipFwd, &QToolButton::clicked, this, [this]() { stepSkip(1); });
         connect(m_exitBtn, &QToolButton::clicked, this, [this]() { m_onExit(); });
         connect(m_subBtn, &QToolButton::toggled, this, [this](bool on) { m_onSubtitleToggle(on); });
         connect(m_rateCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
@@ -503,17 +516,6 @@ public:
         m_onSeek(target);
         showSeekToast((dir > 0 ? QStringLiteral("快进 %1 秒 »")
                                : QStringLiteral("« 快退 %1 秒")).arg(stepSec));
-    }
-
-    // 步长变化时刷新 −N/+N 按钮文案（普通窗口 setSeekStepSeconds 会同步进来）
-    void setStepText(int sec)
-    {
-        if (!m_btnSkipBack || !m_btnSkipFwd)
-            return;
-        m_btnSkipBack->setText(skipLabel(-1, sec));
-        m_btnSkipFwd->setText(skipLabel(1, sec));
-        m_btnSkipBack->setToolTip(QStringLiteral("快退 %1 秒（←）").arg(sec));
-        m_btnSkipFwd->setToolTip(QStringLiteral("快进 %1 秒（→）").arg(sec));
     }
 
     // 瞬态提示：快进/快退时显示步长，1 秒内自动消失
@@ -650,6 +652,10 @@ protected:
         case Qt::Key_Down:
             m_onVolume(qMax(0, m_vol->value() - 1));
             return;
+        case Qt::Key_B:
+            if (m_onAddMarker)
+                m_onAddMarker(); // 全屏下 B = 在当前时刻加断点（与普通窗口一致）
+            return;
         default:
             break;
         }
@@ -784,8 +790,6 @@ private:
     VideoFrameView *m_view = nullptr;
     QWidget *m_bar = nullptr;
     QToolButton *m_playBtn = nullptr;
-    QToolButton *m_btnSkipBack = nullptr; // −N 秒 快退
-    QToolButton *m_btnSkipFwd = nullptr;  // ＋N 秒 快进
     QToolButton *m_exitBtn = nullptr;
     QToolButton *m_subBtn = nullptr;
     QComboBox *m_rateCombo = nullptr;
@@ -808,7 +812,7 @@ private:
     QVector<Subtitle::Cue> m_cues;
     bool m_subEnabled = false;
     bool m_hlOn = true;
-    QColor m_hlColor = QColor(QStringLiteral("#FFD700"));
+    QColor m_hlColor = Theme::colorGold(); // 关键词高亮默认金
     QString m_lastHtml;
     int m_lastWrapW = 0; // 上次折行所用舞台宽度，宽度变化时强制重算
 
@@ -819,6 +823,7 @@ private:
     std::function<void(qreal)> m_onRate;
     std::function<void(bool)> m_onSubtitleToggle;
     std::function<int()> m_onSeekStep;
+    std::function<void()> m_onAddMarker;
 };
 
 } // namespace
@@ -827,18 +832,8 @@ VideoPlayerWidget::VideoPlayerWidget(QWidget *parent)
     : QWidget(parent)
 {
     setFocusPolicy(Qt::StrongFocus); // 让 ←/→ 在视频区域可做快退快进
+    setAcceptDrops(true);            // 拖视频文件到画面直接播放（不必拖进课程列表）
     buildUi();
-
-    // 单击视频 = 播放/暂停。延迟到双击判定窗口结束再触发，
-    // 这样快速双击仍只进/出全屏，不会先误切换一次播放状态。
-    m_clickTimer = new QTimer(this);
-    m_clickTimer->setSingleShot(true);
-    connect(m_clickTimer, &QTimer::timeout, this, [this]() {
-        m_suppressClickRelease = false;
-        if (hasMedia())
-            togglePlayPause();
-    });
-
     connect(m_player, &QMediaPlayer::playbackStateChanged, this,
             &VideoPlayerWidget::onPlayerStateChanged);
     connect(m_player, &QMediaPlayer::mediaStatusChanged, this,
@@ -852,17 +847,24 @@ VideoPlayerWidget::VideoPlayerWidget(QWidget *parent)
     connect(m_sink, &QVideoSink::videoFrameChanged, this, [this](const QVideoFrame &frame) {
         if (!frame.isValid())
             return;
+        // 最小化/隐藏时不做任何处理（增强链/场景采样全部跳过，省 CPU），恢复显示后自动继续。
+        // 全屏例外：全屏时本部件是 hide() 的（画面挂在全屏舞台），不能误判为隐藏
+        const bool fullscreen = m_fullscreenStage != nullptr;
+        if (!fullscreen && (isMinimized() || !isVisible()))
+            return;
         QImage img = frame.toImage();
         if (img.isNull())
             return;
         m_lastRaw = img;
-        if (m_enhanceOn && m_fxWorker)
-            m_fxWorker->submit(img); // 滤镜在后台线程执行，结果异步回画
+        // 视频未加载不进行画质调整（理论上无帧时回调不触发，这里双保险）
+        if (m_enhanceOn && m_fxWorker && hasMedia())
+            m_fxWorker->submit(img, m_player ? m_player->position() : 0); // 滤镜/Agent 在后台线程执行
         else
             m_view->setImage(img);   // 未开滤镜：原帧直通，保证流畅
 
-        // 实时场景断点：播放中定时对小图做 HSV 直方图比较
-        if (!m_sceneDetect || !m_sceneDetector)
+        // 实时场景帧差采样（350ms 一次，64px 小图 HSV 直方图）——断点检测与画质 Agent 共用
+        // 这一次分析：Agent 拿"场景突变"重置状态机，断点检测按门限+去重发候选
+        if (!m_sceneDetector)
             return;
         const qint64 pos = m_player->position();
         const qint64 dur = m_player->duration();
@@ -878,10 +880,16 @@ VideoPlayerWidget::VideoPlayerWidget(QWidget *parent)
 
         const QImage small = img.scaled(64, 64, Qt::KeepAspectRatio, Qt::FastTransformation);
         const float diff = m_sceneDetector->addFrame(small);
-        if (diff >= 0.5f && pos - m_lastSceneEmitMs >= 8000) {
-            m_lastSceneEmitMs = pos;
-            emit sceneClipCandidate(pos);
-        }
+        if (diff >= 0.5f) {
+            // 画质 Agent：场景突变 → 评估中重置计数 / 已锁定回评估中
+            m_enhanceAgent.notifySceneChange();
+            // 断点场景检测：开关 + 距上次发出 ≥8s
+            // 断点场景候选：距上次发出 ≥8s（常开——场景断点是文档化功能，此前开关从未被
+            // 调用过导致从未生效，现随检测器常驻一并修复）
+            if (pos - m_lastSceneEmitMs >= 8000) {
+                m_lastSceneEmitMs = pos;
+                emit sceneClipCandidate(pos);
+            }        }
     });
 
     // 滤镜后台线程：结果经队列回到 GUI 线程画到画面
@@ -890,7 +898,26 @@ VideoPlayerWidget::VideoPlayerWidget(QWidget *parent)
         QMetaObject::invokeMethod(this, [this, out]() { m_view->setImage(out); },
                                   Qt::QueuedConnection);
     });
-    m_fxWorker->configure(false, false);
+    m_fxWorker->configure(VideoFx::Options{}); // 默认全关（设置页四段参数随后推入）
+
+    // 画质 Agent 状态流转：工作线程回调 → 队列回 GUI → 信号（主窗口刷徽章/日志）
+    m_enhanceAgent.setStateCallback(
+        [this](int state, const VideoFx::Options &params, const QString &reason) {
+            const QString summary = QStringLiteral("%1 ｜ 色彩%2 降噪%3 亮度%4 锐化%5 ｜ ffmpeg: %6")
+                                        .arg(reason)
+                                        .arg(params.vivid.strength)
+                                        .arg(params.denoise.strength)
+                                        .arg(params.tone.strength)
+                                        .arg(params.sharpen.strength)
+                                        .arg(VideoFx::toFfmpegChain(params));
+            QMetaObject::invokeMethod(
+                this,
+                [this, state, summary]() {
+                    m_enhanceAgentSummary = summary;
+                    emit enhanceAgentStateChanged(state, summary);
+                },
+                Qt::QueuedConnection);
+        });
     applySubtitleStyle(); // 用默认文字颜色/字号刷新普通叠加样式
 }
 
@@ -956,6 +983,16 @@ void VideoPlayerWidget::buildUi()
     root->setContentsMargins(0, 0, 0, 0);
     root->setSpacing(0);
 
+    // ---- 窗口模式底部控制栏（进度条+控制栏）：浮层**常显**（2026-09-27 用户要求取消
+    // 自动隐藏；此前为“播放中鼠标静止 2s → 整条隐藏，移动显形”的 FullscreenStage 同款节奏）。
+    // 保留浮层（而非布局子项）：hide 引发的视频区拉伸重排问题不再存在，但布局不动最稳。
+    m_lowerBar = new QWidget(this);
+    m_lowerBar->setObjectName(QStringLiteral("lowerBar"));
+    auto *lowerLay = new QVBoxLayout(m_lowerBar);
+    lowerLay->setContentsMargins(0, 0, 0, 0);
+    lowerLay->setSpacing(0);
+    m_lowerBar->installEventFilter(this); // 控制栏内鼠标事件仍走过滤器（常显后仅兜底保显）
+
     // 视频舞台 + 叠加层
     m_stage = new QWidget(this);
     m_stage->setObjectName(QStringLiteral("videoSurface"));
@@ -964,8 +1001,7 @@ void VideoPlayerWidget::buildUi()
     m_view = new VideoFrameView(m_stage);
     stageLay->addWidget(m_view);
 
-    m_labelPos = new QLabel(QStringLiteral("00:00:00"), m_stage);
-    m_labelDur = new QLabel(QStringLiteral("00:00:00"), m_stage);
+    // 画面叠加层：字幕 + 状态角标（时间只在进度条两侧显示，不占画面）
     m_labelSubtitle = new QLabel(m_stage);
     m_labelSubtitle->hide();
     m_labelSubtitle->setAttribute(Qt::WA_TransparentForMouseEvents, false);
@@ -977,41 +1013,46 @@ void VideoPlayerWidget::buildUi()
     m_labelBadge->setAttribute(Qt::WA_TransparentForMouseEvents, true);
     m_labelBadge->setStyleSheet(QStringLiteral("color:#E6FFB0;background:rgba(30,30,30,150);"
                                                "padding:2px 8px;border-radius:3px;font-size:12px;"));
-    m_labelPos->setAttribute(Qt::WA_TransparentForMouseEvents, true);
-    m_labelDur->setAttribute(Qt::WA_TransparentForMouseEvents, true);
-    m_labelPos->setStyleSheet(QStringLiteral("color:white;background:rgba(0,0,0,120);"
-                                             "padding:2px 6px;border-radius:3px;font-size:13px;"));
-    m_labelDur->setStyleSheet(QStringLiteral("color:white;background:rgba(0,0,0,120);"
-                                             "padding:2px 6px;border-radius:3px;font-size:13px;"));
     m_labelSubtitle->setStyleSheet(QStringLiteral("color:white;font-size:18px;font-weight:600;"
                                                   "background:transparent;"));
 
     root->addWidget(m_stage, 1);
 
-    // 进度条（自绘断点标记）
+    // 进度条（自绘断点标记）+ 两侧时间：左=当前观看位置，右=总时长
+    // （快进/快退只保留 ←/→ 快捷键，不再占控制栏）
     m_seek = new SeekBar(Qt::Horizontal, this);
     m_seek->setRange(0, kSliderMax);
     m_seek->setValue(0);
     m_seek->setEnabled(false);
-    root->addWidget(m_seek);
+
+    auto *seekRow = new QWidget(this);
+    auto *seekLay = new QHBoxLayout(seekRow);
+    seekLay->setContentsMargins(10, 2, 10, 2);
+    seekLay->setSpacing(8);
+    m_seekPosLabel = new QLabel(QStringLiteral("00:00:00"), seekRow);
+    m_seekDurLabel = new QLabel(QStringLiteral("00:00:00"), seekRow);
+    // 定宽：秒数变化时进度条不被挤动。按 13px 字号量宽（此时 QSS 字号尚未应用到控件字体，
+    // 直接取 fontMetrics() 会偏窄把末尾数字裁掉）
+    QFont timeFont = QApplication::font();
+    timeFont.setPixelSize(13);
+    const int timeW = QFontMetrics(timeFont).horizontalAdvance(QStringLiteral("00:00:00")) + 6;
+    for (QLabel *lab : {m_seekPosLabel, m_seekDurLabel}) {
+        lab->setStyleSheet(QStringLiteral("color:#CFCFCF;font-size:13px;background:transparent;"));
+        lab->setFixedWidth(timeW);
+    }
+    seekLay->addWidget(m_seekPosLabel);
+    seekLay->addWidget(m_seek, 1);
+    seekLay->addWidget(m_seekDurLabel);
+    lowerLay->addWidget(seekRow);
 
     // 控制栏
-    auto *controlBar = new QWidget(this);
+    auto *controlBar = new QWidget(m_lowerBar);
     auto *ctrl = new QHBoxLayout(controlBar);
     ctrl->setContentsMargins(10, 4, 10, 4);
     ctrl->setSpacing(10);
 
     m_btnPlay = new QToolButton(controlBar);
     m_btnPlay->setText(QStringLiteral("播放"));
-
-    // 快退/快进：步长 = seekStepSeconds()（设置 5~30，默认 10），←/→ 亦可
-    m_btnSkipBack = new QToolButton(controlBar);
-    m_btnSkipBack->setCursor(Qt::PointingHandCursor);
-    m_btnSkipBack->setToolTip(QStringLiteral("快退 %1 秒（←）").arg(m_seekStepSec));
-    m_btnSkipFwd = new QToolButton(controlBar);
-    m_btnSkipFwd->setCursor(Qt::PointingHandCursor);
-    m_btnSkipFwd->setToolTip(QStringLiteral("快进 %1 秒（→）").arg(m_seekStepSec));
-    applySkipStepUi();
 
     m_rateCombo = new QComboBox(controlBar);
     m_rateCombo->setFixedWidth(64);
@@ -1031,24 +1072,30 @@ void VideoPlayerWidget::buildUi()
     m_subtitleCombo->setFixedWidth(84);
     m_subtitleCombo->setToolTip(QStringLiteral("是否在画面上叠加字幕（本地中文识别）"));
 
+    // 字幕面板开关（勾选后主窗口在视频下方展开字幕编辑面板），放在「全屏」左边
+    m_btnSubtitlePanel = new QToolButton(controlBar);
+    m_btnSubtitlePanel->setText(QStringLiteral("字幕面板"));
+    m_btnSubtitlePanel->setCheckable(true);
+    m_btnSubtitlePanel->setToolTip(
+        QStringLiteral("在视频下方展开/收起字幕编辑面板（逐句改词、标关键词、SRT 导入导出）"));
+
     m_btnFullscreen = new QToolButton(controlBar);
     m_btnFullscreen->setText(QStringLiteral("全屏"));
 
     ctrl->addWidget(m_btnPlay);
-    ctrl->addWidget(m_btnSkipBack);
-    ctrl->addWidget(m_btnSkipFwd);
     ctrl->addWidget(m_rateCombo);
     ctrl->addWidget(m_volumeSlider);
     ctrl->addWidget(m_subtitleCombo);
     ctrl->addStretch();
+    ctrl->addWidget(m_btnSubtitlePanel);
     ctrl->addWidget(m_btnFullscreen);
-    root->addWidget(controlBar);
+    lowerLay->addWidget(controlBar);
 
     // 交互连接
     connect(m_btnPlay, &QToolButton::clicked, this, &VideoPlayerWidget::togglePlayPause);
-    connect(m_btnSkipBack, &QToolButton::clicked, this, [this]() { seekByStep(-1); });
-    connect(m_btnSkipFwd, &QToolButton::clicked, this, [this]() { seekByStep(1); });
     connect(m_btnFullscreen, &QToolButton::clicked, this, &VideoPlayerWidget::toggleFullscreen);
+    connect(m_btnSubtitlePanel, &QToolButton::toggled, this,
+            &VideoPlayerWidget::subtitlePanelToggled);
     connect(m_rateCombo, &QComboBox::currentIndexChanged, this, [this](int) {
         if (m_rateCombo->currentData().isValid())
             setRate(m_rateCombo->currentData().toDouble());
@@ -1082,6 +1129,13 @@ void VideoPlayerWidget::buildUi()
             fs->setPlaying(st == QMediaPlayer::PlayingState);
         }
     });
+
+    // 浮层控制栏内所有后代控件装过滤：Qt 事件不冒泡，鼠标在滑杆/按钮上移动时
+    // 否则收不到 Move，会在用户操作控制栏时被 2s 计时藏掉
+    for (QWidget *child : m_lowerBar->findChildren<QWidget *>())
+        child->installEventFilter(this);
+    m_lowerBar->raise();
+    repositionLowerBar();
 }
 
 bool VideoPlayerWidget::openMedia(const QString &filePath)
@@ -1096,6 +1150,9 @@ bool VideoPlayerWidget::openMedia(const QString &filePath)
     m_logicalPath = info.absoluteFilePath();
     m_loadedPath = m_logicalPath;
     m_denoiseActiveFile.clear();
+    // 换片后画面特性全变：画质 Agent 清空场景记忆、重回评估中
+    m_enhanceAgent.clearSceneMemory();
+    m_enhanceAgent.reset(QStringLiteral("打开新视频，重新评估"));
     // 续播：加载完成（LoadedMedia）时由 onMediaStatusChanged 统一恢复位置并开播——
     // 与降噪换源的恢复共用同一机制，避免“LoadedMedia 时机 seek 丢失”的问题
     m_pendingRestorePos = m_resumePosMs > 5000 ? m_resumePosMs : -1;
@@ -1230,28 +1287,21 @@ void VideoPlayerWidget::setVolume(int percent)
 
 void VideoPlayerWidget::seekToMs(qint64 ms)
 {
+    // 显式跳转让位两段式恢复校验：武装期内用户/指令 seek 后若被校验强拉回恢复目标，
+    // 手动跳转就失效了（理论边界，恢复窗口通常 <1s，防御性消除）。恢复链路自身的
+    // 补 seek 直调 m_player->setPosition，不经本函数，不受影响。
+    m_restoreTarget = -1;
     m_player->setPosition(ms);
     m_endReached = false;
     m_endPaused = false;
+    // 跳转后画面/重点片段环境都变了，画质 Agent 重回评估中
+    m_enhanceAgent.reset(QStringLiteral("播放跳转，重新评估"));
 }
 
 void VideoPlayerWidget::setSeekStepSeconds(int seconds)
 {
     m_seekStepSec = qBound(5, seconds, 30);
     Logger::instance().info(QStringLiteral("快进/快退步长：%1 秒").arg(m_seekStepSec));
-    applySkipStepUi();
-    if (m_fullscreenStage)
-        static_cast<FullscreenStage *>(m_fullscreenStage)->setStepText(m_seekStepSec);
-}
-
-void VideoPlayerWidget::applySkipStepUi()
-{
-    if (!m_btnSkipBack || !m_btnSkipFwd)
-        return;
-    m_btnSkipBack->setText(skipLabel(-1, m_seekStepSec));
-    m_btnSkipFwd->setText(skipLabel(1, m_seekStepSec));
-    m_btnSkipBack->setToolTip(QStringLiteral("快退 %1 秒（←）").arg(m_seekStepSec));
-    m_btnSkipFwd->setToolTip(QStringLiteral("快进 %1 秒（→）").arg(m_seekStepSec));
 }
 
 // 普通窗口 ←/→ 快退快进（全屏由 FullscreenStage 自己的键盘处理）
@@ -1290,16 +1340,7 @@ void VideoPlayerWidget::seekByStep(int direction)
 
 QString VideoPlayerWidget::formatMs(qint64 ms)
 {
-    if (ms < 0)
-        ms = 0;
-    const qint64 secs = ms / 1000;
-    const int h = static_cast<int>(secs / 3600);
-    const int m = static_cast<int>((secs % 3600) / 60);
-    const int s = static_cast<int>(secs % 60);
-    return QStringLiteral("%1:%2:%3")
-        .arg(h, 2, 10, QLatin1Char('0'))
-        .arg(m, 2, 10, QLatin1Char('0'))
-        .arg(s, 2, 10, QLatin1Char('0'));
+    return MediaUtils::formatHms(ms); // 统一口径：状态栏/全屏时间显示
 }
 
 void VideoPlayerWidget::updatePlayButton()
@@ -1326,16 +1367,22 @@ void VideoPlayerWidget::onMediaStatusChanged(QMediaPlayer::MediaStatus status)
         // 恢复校验补一次（m_restoreTarget）
         if (m_pendingRestorePos >= 0) {
             const qint64 target = m_pendingRestorePos;
+            const bool shouldPlay = m_pendingRestorePlay;
             m_pendingRestorePos = -1;
-            if (m_pendingRestorePlay)
-                m_player->play();
-            else
-                m_player->pause();
+            m_pendingRestorePlay = false;
+            // 先 seek 到目标位置、再进播放/暂停态——让“播放态”最后生效，
+            // 否则降噪换源后容易停在暂停态等用户点播放；位置被 ffmpeg 后端吞掉时
+            // 由 onPositionChanged 的 m_restoreTarget 校验补 seek。
             m_player->setPosition(target);
             if (target > 0)
                 m_restoreTarget = target; // 武装位置校验
-            Logger::instance().info(QStringLiteral("已恢复播放位置：%1")
-                                        .arg(formatMs(target)));
+            if (shouldPlay)
+                m_player->play();
+            else
+                m_player->pause();
+            Logger::instance().info(QStringLiteral("已恢复播放位置：%1（%2）")
+                                        .arg(formatMs(target),
+                                             shouldPlay ? QStringLiteral("播放") : QStringLiteral("暂停")));
         }
         Logger::instance().info(QStringLiteral("媒体就绪，时长 %1").arg(formatMs(durationMs())));
     } else if (status == QMediaPlayer::InvalidMedia) {
@@ -1346,7 +1393,7 @@ void VideoPlayerWidget::onMediaStatusChanged(QMediaPlayer::MediaStatus status)
 
 void VideoPlayerWidget::onDurationChanged(qint64 ms)
 {
-    m_labelDur->setText(formatMs(ms));
+    m_seekDurLabel->setText(formatMs(ms));
     if (auto *bar = static_cast<SeekBar *>(m_seek))
         bar->setDurationMs(ms);
     if (m_fullscreenStage) {
@@ -1365,33 +1412,6 @@ void VideoPlayerWidget::setClipMarkers(const QVector<ClipMarker> &markers)
         bar->setMarkers(markers);
 }
 
-void VideoPlayerWidget::setClipMarkersVisible(bool visible)
-{
-    m_markersVisible = visible;
-    if (auto *bar = static_cast<SeekBar *>(m_seek))
-        bar->setMarkersVisible(visible);
-}
-
-void VideoPlayerWidget::setClipMarkerColor(const QColor &color)
-{
-    if (auto *bar = static_cast<SeekBar *>(m_seek))
-        bar->setMarkerColor(color);
-}
-
-void VideoPlayerWidget::setSceneDetectEnabled(bool on)
-{
-    m_sceneDetect = on;
-    if (on && !m_sceneDetector)
-        m_sceneDetector = std::make_unique<SceneChangeDetector>(0.55f);
-    if (!on) {
-        m_lastSceneSampleMs = -1000;
-        m_lastSceneEmitMs = -100000;
-        m_lastSceneFrameMs = -1;
-        if (m_sceneDetector)
-            m_sceneDetector->reset();
-    }
-}
-
 void VideoPlayerWidget::onPositionChanged(qint64 ms)
 {
     // 换源/续播恢复校验：LoadedMedia 时的 setPosition 可能被 ffmpeg 后端吞掉
@@ -1404,7 +1424,8 @@ void VideoPlayerWidget::onPositionChanged(qint64 ms)
         }
         m_restoreTarget = -1;
     }
-    m_labelPos->setText(formatMs(ms));
+    if (!m_seeking)
+        m_seekPosLabel->setText(formatMs(ms)); // 拖动中让位给目标时间预览
     if (!m_seeking && durationMs() > 0)
         m_seek->setValue(static_cast<int>(ms * kSliderMax / durationMs()));
     if (m_fullscreenStage) {
@@ -1457,15 +1478,131 @@ void VideoPlayerWidget::setDenoiseEnabled(bool on)
     }
 }
 
+void VideoPlayerWidget::setEnhanceSettings(const VideoFx::Options &opt)
+{
+    m_enhanceOpt = opt;
+    applyFxConfig();
+}
+
+// ---- 画质 Agent（智能增强模式）----
+
+void VideoPlayerWidget::setEnhanceAgentMode(bool on)
+{
+    if (m_enhanceAgentMode == on)
+        return;
+    m_enhanceAgentMode = on;
+    Logger::instance().info(QStringLiteral("画质增强模式：%1")
+                                .arg(on ? QStringLiteral("智能 Agent") : QStringLiteral("手动")));
+    applyFxConfig();
+}
+
+void VideoPlayerWidget::setKeySegments(const QVector<QPair<qint64, qint64>> &segments)
+{
+    m_enhanceAgent.setKeySegments(segments); // 协作接口：内容 Agent 的重点片段时间戳
+}
+
+void VideoPlayerWidget::applyEnhanceUserOffsets(int vivid, int denoise, int tone, int sharpen)
+{
+    // 用户微调：AI 冻结当前基调，应用 基调+偏移；画面大变后 AI 重检测并叠加偏移
+    m_enhanceAgent.applyUserOffsets(vivid, denoise, tone, sharpen);
+    // 暂停/无新帧时也要立即可见：重投当前帧让微调结果马上显示
+    if (m_enhanceOn && !m_lastRaw.isNull() && hasMedia())
+        m_fxWorker->submit(m_lastRaw, m_player ? m_player->position() : 0);
+}
+
+void VideoPlayerWidget::clearEnhanceUserOffsets()
+{
+    m_enhanceAgent.clearUserOffsets(); // 恢复 AI 全自动
+    if (m_enhanceOn && !m_lastRaw.isNull() && hasMedia())
+        m_fxWorker->submit(m_lastRaw, m_player ? m_player->position() : 0);
+}
+
+// 当前生效参数的等价 FFmpeg 滤镜串（导出联动：导出与播放所见一致）。
+// 智能模式用 Agent 最近应用的参数（锁定后即锁定参数），手动模式用四段滑杆参数。
+QString VideoPlayerWidget::enhanceFfmpegChain() const
+{
+    if (!m_enhanceOn)
+        return {};
+    const VideoFx::Options cur = m_enhanceAgentMode ? m_enhanceAgent.lastApplied() : m_enhanceOpt;
+    return VideoFx::toFfmpegChain(cur);
+}
+
+QString VideoPlayerWidget::enhancePreferenceJson() const
+{
+    return m_enhanceAgent.preferenceJson();
+}
+
+void VideoPlayerWidget::loadEnhancePreferenceJson(const QString &json)
+{
+    m_enhanceAgent.loadPreferenceJson(json);
+}
+
+// 画质 Agent 实时状态文本（设置页 0.5s 轮询展示）；未加载视频时不显示运行参数
+QString VideoPlayerWidget::enhanceAgentStatusText() const
+{
+    if (!hasMedia())
+        return QStringLiteral("待视频：未加载视频，不进行画质调整。\n"
+                              "打开视频并开启工具栏「画质增强」后，这里实时显示 Agent 的评估与调参。");
+    if (!m_enhanceOn)
+        return QStringLiteral("未开启：视频已加载，但工具栏「画质增强」总开关未打开。");
+    if (!m_enhanceAgentMode)
+        return QStringLiteral("手动模式：参数由设置页滑杆直接控制，Agent 未运行。");
+
+    const VideoFx::Options cur = m_enhanceAgent.lastApplied(); // 无锁快照，不阻塞工作线程
+    const QString stateText =
+        m_enhanceAgent.state() == EnhanceAgent::Locked
+            ? QStringLiteral("已锁定（参数固定，仅低频心跳监测画面变化）")
+            : QStringLiteral("评估中（逐帧感知→决策→执行→自检）");
+    QString text = QStringLiteral("状态：%1\n"
+                                  "当前参数：色彩 %2 ｜ 降噪 %3 ｜ 亮度 %4 ｜ 锐化 %5"
+                                  "（强度 0~100，0=该段不调整）\n"
+                                  "优化方式：按信息区（非白底区域）特征自动调参——信息区偏暗→"
+                                  "提亮暗部（白底/高光不动），灰淡→色彩，噪多→降噪，模糊→锐化；"
+                                  "课件/白底画面自动克制色彩防染色；画质越差力度越放开；"
+                                  "AI/手动断点的重点片段内更激进")
+                       .arg(stateText)
+                       .arg(cur.vivid.strength)
+                       .arg(cur.denoise.strength)
+                       .arg(cur.tone.strength)
+                       .arg(cur.sharpen.strength);
+    const QString chain = VideoFx::toFfmpegChain(cur);
+    if (!chain.isEmpty())
+        text += QStringLiteral("\n等价滤镜：%1").arg(chain);
+    if (!m_enhanceAgentSummary.isEmpty())
+        text += QStringLiteral("\n最近流转：%1").arg(m_enhanceAgentSummary);
+    return text;
+}
+
+QWidget *VideoPlayerWidget::videoSurfaceWidget() const
+{
+    return m_view; // 视频画面区域（主窗口的切换按钮与其等高对齐）
+}
+
+int VideoPlayerWidget::lowerBarHeight() const
+{
+    // 窗口模式浮层控制栏（进度条+控制栏）的高度；主窗口的右栏面板底部垫条与
+    // 切换条底边都截止在它的顶线，实现"面板与视频等高"的对齐
+    return m_lowerBar ? m_lowerBar->sizeHint().height() : 0;
+}
+
 void VideoPlayerWidget::applyFxConfig()
 {
     if (!m_fxWorker)
         return;
-    // 降噪已改为音频处理，画面滤镜只剩画质增强
-    m_fxWorker->configure(m_enhanceOn, false);
-    // 暂停时开/关滤镜也能立刻在当前帧上看到效果
-    if (m_enhanceOn && !m_lastRaw.isNull())
-        m_fxWorker->submit(m_lastRaw);
+    if (m_enhanceOn && m_enhanceAgentMode) {
+        // 智能 Agent 模式：worker 逐帧走 Agent（感知→决策→约束→执行→自检）
+        m_fxWorker->setProcessHook([this](const QImage &f, qint64 pos) {
+            return m_enhanceAgent.process(f, pos);
+        });
+        m_fxWorker->configure(VideoFx::Options{}); // 钩子接管执行，固定参数不用
+    } else {
+        // 手动模式：四段固定参数直通滤镜链
+        m_fxWorker->setProcessHook({});
+        m_fxWorker->configure(m_enhanceOn ? m_enhanceOpt : VideoFx::Options{});
+    }
+    // 暂停时开/关滤镜也能立刻在当前帧上看到效果（视频未加载则不动）
+    if (m_enhanceOn && !m_lastRaw.isNull() && hasMedia())
+        m_fxWorker->submit(m_lastRaw, m_player ? m_player->position() : 0);
 }
 
 // ---- 音频降噪（副本由任务队列生成，本控件负责换源与应用） ----
@@ -1546,14 +1683,21 @@ void VideoPlayerWidget::setBadgeText(const QString &text)
     placeStageOverlays(m_stage);
 }
 
+// 徽章悬浮详情（画质 Agent：触发原因/当前参数/等价 ffmpeg 链）
+void VideoPlayerWidget::setBadgeToolTip(const QString &tip)
+{
+    if (m_labelBadge)
+        m_labelBadge->setToolTip(tip);
+}
+
 void VideoPlayerWidget::setSubtitles(const QVector<Subtitle::Cue> &cues)
 {
     m_cues = cues;
     std::sort(m_cues.begin(), m_cues.end(),
               [](const Subtitle::Cue &a, const Subtitle::Cue &b) { return a.start < b.start; });
+    m_activeCueStartMs = -1; // 字幕集变化即作废同句守卫（同 start 的文本可能已被编辑）
     if (m_cues.isEmpty() || !m_subEnabled) {
         m_labelSubtitle->hide();
-        m_activeCueStartMs = -1;
     } else {
         updateSubtitle(positionMs());
     }
@@ -1577,16 +1721,6 @@ void VideoPlayerWidget::setSubtitleEnabled(bool enabled)
         m_labelSubtitle->hide();
         m_activeCueStartMs = -1;
     }
-    syncFullscreenSubtitleState();
-}
-
-void VideoPlayerWidget::setSubtitleHighlight(bool enabled, const QColor &color)
-{
-    m_highlightOn = enabled;
-    m_highlightColor = color;
-    applySubtitleStyle(); // 立即按高亮/文字颜色刷新样式
-    if (m_subEnabled && !m_cues.isEmpty())
-        updateSubtitle(positionMs());
     syncFullscreenSubtitleState();
 }
 
@@ -1629,18 +1763,21 @@ void VideoPlayerWidget::setSubtitleWeight(int weight)
 {
     m_subWeight = qBound(400, weight, 700);
     applySubtitleStyle();
+    refreshSubtitleNow(); // 字重影响字宽：同句守卫下立即按新字重重渲染
 }
 
 void VideoPlayerWidget::setSubtitleFontSize(int px)
 {
     m_subFontPx = qMax(8, px);
     applySubtitleStyle();
+    refreshSubtitleNow(); // 字号影响折行：同句守卫下立即按新字号重渲染
 }
 
 void VideoPlayerWidget::setSubtitleFontFamily(const QString &family)
 {
     m_subFontFamily = family;
     applySubtitleStyle();
+    refreshSubtitleNow();
 }
 
 void VideoPlayerWidget::applySubtitleStyle()
@@ -1649,12 +1786,20 @@ void VideoPlayerWidget::applySubtitleStyle()
     const QColor color = m_subTextColor;
     m_labelSubtitle->setStyleSheet(subtitleLabelCss(color, m_subFontPx, m_subFontFamily,
                                                     m_subWeight, m_subOutline, m_subBgOpacity));
+    m_lastSubHtml.clear(); // 样式变了：同句守卫失效，下一帧按新样式重渲染
     if (m_fullscreenStage) {
         auto *fs = static_cast<FullscreenStage *>(m_fullscreenStage);
         fs->setTextStyle(color, m_subFontPx, m_subFontFamily, m_subWeight, m_subOutline,
                          m_subBgOpacity);
         fs->setBottomMargin(m_subBottomMargin);
     }
+}
+
+// 样式/字号变化后立即刷新当前句（不等下一个 positionChanged tick）
+void VideoPlayerWidget::refreshSubtitleNow()
+{
+    if (m_subEnabled && !m_cues.isEmpty())
+        updateSubtitle(positionMs());
 }
 
 void VideoPlayerWidget::syncFullscreenSubtitleState()
@@ -1685,31 +1830,45 @@ void VideoPlayerWidget::updateSubtitle(qint64 positionMs)
 
 void VideoPlayerWidget::applySubtitleAt(qint64 positionMs)
 {
+    // m_cues 按 start 升序：二分定位最后一个 start<=position 的条目。
+    // positionChanged 每 tick 都进来，线性扫描在数千条字幕时是持续开销
     int active = -1;
-    for (int i = 0; i < m_cues.size(); ++i) {
-        if (positionMs >= m_cues.at(i).start && positionMs < m_cues.at(i).end) {
-            active = i;
-            break;
+    int lo = 0;
+    int hi = m_cues.size() - 1;
+    while (lo <= hi) {
+        const int mid = (lo + hi) / 2;
+        if (m_cues.at(mid).start <= positionMs) {
+            active = mid;
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
         }
     }
-    if (active < 0) {
+    if (active < 0 || !(positionMs < m_cues.at(active).end)) {
         if (!m_labelSubtitle->isHidden()) {
             m_labelSubtitle->hide();
             m_activeCueStartMs = -1;
+            m_lastSubHtml.clear();
+            m_lastSubWrapW = 0;
         }
         return;
     }
     const Subtitle::Cue &cue = m_cues.at(active);
     const int avail = m_stage ? m_stage->width() : width();
-    const int maxPx = (avail > 0) ? qMax(120, int(qMin(avail * 0.9, double(m_subFontPx) * 34)))
-                                  : 760;
-    const QFontMetrics fm = subFontMetrics(m_labelSubtitle->font(), m_subFontPx);
-    const auto hw = cueHtmlWrapped(cue.text, cue.keywords, m_highlightColor,
-                                   m_highlightOn && !cue.keywords.isEmpty(), maxPx, fm);
-    m_labelSubtitle->setTextFormat(Qt::RichText);
-    m_labelSubtitle->setWordWrap(false); // 手动折行，避免 Qt 断行把行折得过碎
-    m_labelSubtitle->setMaximumWidth(hw.second + 24); // 留足边距，防最右侧字被裁
-    m_labelSubtitle->setText(hw.first);
+    // 同句且宽度未变：跳过重折行/重设富文本（与全屏层 m_lastHtml 守卫同款）
+    if (cue.start != m_activeCueStartMs || avail != m_lastSubWrapW) {
+        const int maxPx = (avail > 0) ? qMax(120, int(qMin(avail * 0.9, double(m_subFontPx) * 34)))
+                                      : 760;
+        const QFontMetrics fm = subFontMetrics(m_labelSubtitle->font(), m_subFontPx);
+        const auto hw = cueHtmlWrapped(cue.text, cue.keywords, m_highlightColor,
+                                       m_highlightOn && !cue.keywords.isEmpty(), maxPx, fm);
+        m_labelSubtitle->setTextFormat(Qt::RichText);
+        m_labelSubtitle->setWordWrap(false); // 手动折行，避免 Qt 断行把行折得过碎
+        m_labelSubtitle->setMaximumWidth(hw.second + 24); // 留足边距，防最右侧字被裁
+        m_labelSubtitle->setText(hw.first);
+        m_lastSubHtml = hw.first;
+        m_lastSubWrapW = avail;
+    }
     m_activeCueStartMs = cue.start;
     m_labelSubtitle->show();
     placeStageOverlays(m_stage);
@@ -1720,11 +1879,49 @@ void VideoPlayerWidget::onSeekPressed()
     m_seeking = true;
 }
 
+// ---- 窗口模式底部控制栏（常显）：定位与兜底保显 ----
+
+// lowerBar 贴播放器底部；stage 每次 Resize（含窗口缩放/字幕面板开合）都会走到这里重排
+void VideoPlayerWidget::repositionLowerBar()
+{
+    if (!m_lowerBar)
+        return;
+    const int w = width();
+    const int h = m_lowerBar->sizeHint().height();
+    m_lowerBar->setGeometry(0, height() - h, w, h);
+    m_lowerBar->raise();
+    if (m_fullscreenStage)
+        m_lowerBar->hide(); // 全屏中主窗口浮层不可见（画面挂在全屏舞台）
+}
+
+// 显隐接口保留（全屏进出等流程仍可能调用）：常显模式下 false 不再被任何流程触发，
+// true 时确保可见并贴底重排；不再做光标隐藏与计时
+void VideoPlayerWidget::setLowerBarVisible(bool on)
+{
+    if (!m_lowerBar)
+        return;
+    m_lowerBar->setVisible(on);
+    if (on)
+        repositionLowerBar();
+}
+
+// 兜底保显：控制栏若因任何流程被隐藏（如全屏切换残留），鼠标活动时拉回
+void VideoPlayerWidget::wakeLowerBar()
+{
+    if (!m_lowerBar || m_fullscreenStage)
+        return;
+    if (!m_lowerBar->isVisible())
+        setLowerBarVisible(true);
+}
+
 void VideoPlayerWidget::onSeekMoved(int value)
 {
     m_seeking = true;
-    if (durationMs() > 0)
-        m_seek->setToolTip(formatMs(static_cast<qint64>(value) * durationMs() / kSliderMax));
+    if (durationMs() > 0) {
+        const qint64 ms = static_cast<qint64>(value) * durationMs() / kSliderMax;
+        m_seekPosLabel->setText(formatMs(ms)); // 拖动时预览目标时间
+        m_seek->setToolTip(formatMs(ms));
+    }
 }
 
 void VideoPlayerWidget::placeStageOverlays(QWidget *stage)
@@ -1734,12 +1931,6 @@ void VideoPlayerWidget::placeStageOverlays(QWidget *stage)
     if (w <= 0 || h <= 0)
         return;
     const int margin = 16;
-    m_labelPos->adjustSize();
-    m_labelDur->adjustSize();
-    m_labelPos->move(margin, h - m_labelPos->height() - margin);
-    m_labelDur->move(w - m_labelDur->width() - margin, h - m_labelDur->height() - margin);
-    m_labelDur->raise();
-
     if (!m_labelBadge->isHidden() && !m_labelBadge->text().isEmpty()) {
         m_labelBadge->adjustSize();
         m_labelBadge->move(margin, margin);
@@ -1748,8 +1939,11 @@ void VideoPlayerWidget::placeStageOverlays(QWidget *stage)
 
     if (!m_labelSubtitle->isHidden() && !m_labelSubtitle->text().isEmpty()) {
         m_labelSubtitle->adjustSize();
-        // 贴画面底部放置(小窗也靠下)；顶部最低贴 4px，避免超高字幕跑出画面
-        const int y = h - m_labelSubtitle->height() - (16 + m_subBottomMargin);
+        // 贴画面底部放置：小窗贴**常显控制栏**上沿（与全屏“字幕在控制条上方”同口径），
+        // 否则控制栏常显后会把贴底字幕永远压在控件后面；顶部最低贴 4px，避免超高字幕跑出画面
+        const int barH = (m_lowerBar && !m_lowerBar->isHidden()) ? m_lowerBar->sizeHint().height()
+                                                                 : 0;
+        const int y = h - m_labelSubtitle->height() - (16 + m_subBottomMargin) - barH;
         m_labelSubtitle->move((w - m_labelSubtitle->width()) / 2, qMax(4, y));
         m_labelSubtitle->raise();
     }
@@ -1766,6 +1960,16 @@ bool VideoPlayerWidget::eventFilter(QObject *obj, QEvent *event)
         if (m_subEnabled && !m_cues.isEmpty())
             updateSubtitle(positionMs()); // 窗口变窄时按新宽度重新折行
         placeStageOverlays(m_stage);
+        repositionLowerBar(); // 浮层控制栏跟随播放器高度（窗口缩放/字幕面板开合）
+        return false;
+    }
+    if (m_lowerBar && (obj == m_lowerBar || m_lowerBar->isAncestorOf(static_cast<const QWidget *>(obj)))
+        && event->type() == QEvent::MouseMove) {
+        wakeLowerBar(); // 鼠标在控制栏内（含滑杆/按钮上）活动：保持显形
+        return false;
+    }
+    if ((obj == m_view || obj == m_stage) && event->type() == QEvent::MouseMove) {
+        wakeLowerBar(); // 鼠标在视频区活动：显形控制栏并重启隐藏计时
         return false;
     }
     if (obj == m_view) {
@@ -1777,14 +1981,17 @@ bool VideoPlayerWidget::eventFilter(QObject *obj, QEvent *event)
                     m_suppressClickRelease = false;
                     return true;
                 }
-                if (!m_clickTimer->isActive())
-                    m_clickTimer->start(QApplication::doubleClickInterval() + 60);
+                // 单击立即切换播放/暂停（旧实现要等双击判定窗 ~460ms，点画面暂停明显迟滞）。
+                // 双击序列必先经过一次本回调：双击处理里会切换回来抵消，播放状态不受影响。
+                if (hasMedia())
+                    togglePlayPause();
             }
             return false;
         }
         if (event->type() == QEvent::MouseButtonDblClick) {
-            if (m_clickTimer->isActive())
-                m_clickTimer->stop(); // 这次是双击，取消待触发的“单击切换播放”
+            // 抵消双击序列第一次 Release 已做的播放切换（还原状态），再进/出全屏
+            if (hasMedia())
+                togglePlayPause();
             m_suppressClickRelease = true;
             toggleFullscreen();
             return true;
@@ -1797,6 +2004,45 @@ bool VideoPlayerWidget::eventFilter(QObject *obj, QEvent *event)
         }
     }
     return QWidget::eventFilter(obj, event);
+}
+
+// ---- 拖拽视频文件到画面：直接播放（不必拖进课程列表再双击）----
+void VideoPlayerWidget::dragEnterEvent(QDragEnterEvent *event)
+{
+    if (event->mimeData()->hasUrls()) {
+        for (const QUrl &u : event->mimeData()->urls()) {
+            if (u.isLocalFile()) {
+                event->acceptProposedAction();
+                return;
+            }
+        }
+    }
+    event->ignore();
+}
+
+void VideoPlayerWidget::dragMoveEvent(QDragMoveEvent *event)
+{
+    if (event->mimeData()->hasUrls())
+        event->acceptProposedAction();
+    else
+        event->ignore();
+}
+
+void VideoPlayerWidget::dropEvent(QDropEvent *event)
+{
+    QStringList files;
+    if (event->mimeData()->hasUrls()) {
+        for (const QUrl &u : event->mimeData()->urls()) {
+            if (u.isLocalFile())
+                files << u.toLocalFile();
+        }
+    }
+    if (files.isEmpty()) {
+        event->ignore();
+        return;
+    }
+    event->acceptProposedAction();
+    emit filesDropped(files); // 主窗口过滤扩展名并分发（播放/入课程列表/自动字幕）
 }
 
 void VideoPlayerWidget::showVideoContextMenu(const QPoint &globalPos)
@@ -1826,7 +2072,8 @@ void VideoPlayerWidget::enterFullscreen()
                                        // → 主窗口统一处理（含生成字幕等逻辑），状态再同步回全屏
                                        m_subtitleCombo->setCurrentIndex(on ? 1 : 0);
                                    },
-                                   [this]() { return m_seekStepSec; });
+                                   [this]() { return m_seekStepSec; },
+                                   [this]() { emit addMarkerRequested(); });
     fs->setPlaying(isPlaying());
     fs->setVolume(m_volumeSlider ? m_volumeSlider->value() : 70);
     fs->setDuration(durationMs());

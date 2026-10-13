@@ -12,8 +12,7 @@
 
 // 关键词断点：把"包含用户关键词的字幕句"转成断点；关键词为空时按段落间隔(空档>1.5s)
 // 产生"场景/小节"断点。纯文本计算，离线即时。
-QVector<Clip> detectKeywordClips(const QString &videoPath,
-                                 const QVector<Subtitle::Cue> &cues,
+QVector<Clip> detectKeywordClips(const QVector<Subtitle::Cue> &cues,
                                  const QStringList &keywords);
 
 // HSV 场景切换检测器：逐帧喂入小尺寸缩略图，返回相邻帧差异分(0~1)。

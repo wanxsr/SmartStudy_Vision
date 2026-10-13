@@ -9,6 +9,8 @@
 #include <QList>
 #include <QStringList>
 
+#include <functional>
+
 class QCheckBox;
 class QLabel;
 class QLineEdit;
@@ -25,6 +27,12 @@ class ExportDialog : public QDialog
 public:
     // durationMs 为 0 表示未知（用于整段导出时的进度估算）
     ExportDialog(const QString &srcPath, qint64 durationMs, QWidget *parent = nullptr);
+    // 画质增强滤镜串来源（主窗口注入：返回播放器 Agent/手动参数的等价 FFmpeg 链，
+    // 空 = 无可用参数，退回内置默认增强）
+    void setEnhanceChainProvider(std::function<QString()> provider)
+    {
+        m_enhanceChainProvider = std::move(provider);
+    }
 
 private:
     struct Plan
@@ -50,6 +58,7 @@ private:
     qint64 m_srcDurationMs = 0;
     bool m_hasCues = false;
     bool m_hasRanges = false;
+    int m_probedHeight = 0; // 后台预探测的画面高度（烧录字幕字号换算用；<=0 回退 720）
 
     QLineEdit *m_outEdit = nullptr;
     QRadioButton *m_allRadio = nullptr;
@@ -81,6 +90,7 @@ private:
     QByteArray m_errBuf;
     bool m_cancelled = false;
     bool m_finished = false;
+    std::function<QString()> m_enhanceChainProvider; // 播放器参数 → 等价滤镜串（导出联动）
 };
 
 #endif // EXPORTDIALOG_H

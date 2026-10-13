@@ -13,15 +13,17 @@
 namespace SubtitleCache {
 
 // 将视频当前内存字幕固化入库（cues 为空则清除该视频记录）。model 为空时写空串。
-// recognized=识别完毕；complete=已保存（识别+优化都完毕）。部分进度也落盘供断点续识别。
+// recognized=识别完毕；complete=已保存（识别+优化都完毕）；polished=AI 校对已完整跑过一轮。
+// 部分进度也落盘供断点续识别。
 bool write(const QString &videoPath, const QVector<Subtitle::Cue> &cues, const QString &model,
-           bool complete = true, bool recognized = true);
+           bool complete = true, bool recognized = true, bool polished = true);
 
 // 尝试装载：仅当记录存在且视频文件 size/mtime 未变时才返回 true；
-// 命中则填充 outCues/outModel/outComplete/outRecognized（均可为 nullptr）；
+// 命中则填充 outCues/outModel/outComplete/outRecognized/outPolished（均可为 nullptr）；
 // 视频已变化则删除失效记录并返回 false。
 bool tryLoad(const QString &videoPath, QVector<Subtitle::Cue> *outCues, QString *outModel,
-             bool *outComplete = nullptr, bool *outRecognized = nullptr);
+             bool *outComplete = nullptr, bool *outRecognized = nullptr,
+             bool *outPolished = nullptr);
 
 // 删除某视频的字幕成稿（覆盖重生成/移除课程时调用）
 bool remove(const QString &videoPath);

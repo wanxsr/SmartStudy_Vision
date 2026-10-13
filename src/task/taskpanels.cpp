@@ -1,20 +1,21 @@
 #include "taskpanels.h"
 
 #include "taskmanager.h"
+#include "theme.h"
+#include "uihelpers.h"
 
 #include <QColor>
-#include <QComboBox>
 #include <QDropEvent>
 #include <algorithm>
 #include <QEvent>
 #include <QFileInfo>
 #include <QFontMetrics>
 #include <QHeaderView>
-#include <QHBoxLayout>
-#include <QLabel>
 #include <QMenu>
-#include <QPushButton>
+#include <QScrollBar>
+#include <QSet>
 #include <QTableWidget>
+#include <QTableWidgetItem>
 #include <QTimer>
 #include <QVBoxLayout>
 
@@ -45,6 +46,8 @@ QString wrapToWidth(const QString &text, int px, const QFontMetrics &fm)
 } // namespace
 
 // ---------------- TaskQueuePanel ----------------
+// 只展示任务信息本身：顶部控件行（操作下拉/+所选课程/+当前视频/提示）已删除，
+// 加队入口在课程列表右键与各功能按钮；取消/清空已完成/开始执行在表格右键菜单。
 
 TaskQueuePanel::TaskQueuePanel(TaskManager *manager, QWidget *parent)
     : QWidget(parent)
@@ -54,38 +57,11 @@ TaskQueuePanel::TaskQueuePanel(TaskManager *manager, QWidget *parent)
     lay->setContentsMargins(6, 6, 6, 6);
     lay->setSpacing(6);
 
-    // 操作类型 + 提示 + 加队入口（提示文字在中间自动伸缩，按钮与下拉框同宽风格）
-    auto *row1 = new QHBoxLayout;
-    m_opCombo = new QComboBox(this);
-    m_opCombo->addItems({QStringLiteral("识别字幕"), QStringLiteral("检测断点(段落)"),
-                         QStringLiteral("分析静音")});
-    m_opCombo->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed); // 不再整行拉伸
-    m_opCombo->setSizeAdjustPolicy(QComboBox::AdjustToContents);
-    m_opCombo->setMaximumWidth(150);
-    auto *btnAddSel = new QPushButton(QStringLiteral("+所选课程"), this);
-    btnAddSel->setToolTip(QStringLiteral("把课程列表中已选中的视频加入队列（正在播放的视频除外）"));
-    btnAddSel->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed); // 与下拉框一致：按内容宽
-    auto *btnAddCur = new QPushButton(QStringLiteral("+当前视频"), this);
-    btnAddCur->setToolTip(QStringLiteral("对当前播放的视频直接执行：生成字幕=实时识别，不进任务队列"));
-    btnAddCur->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
-    m_hint = new QLabel(this);
-    m_hint->setStyleSheet(QStringLiteral("color:#9E9E9E;"));
-    row1->addWidget(m_opCombo);
-    row1->addWidget(m_hint, 1); // 提示占据中间剩余空间
-    row1->addWidget(btnAddSel);
-    row1->addWidget(btnAddCur);
-    lay->addLayout(row1);
-
     // 任务表：编号 / 文件 / 操作 / 状态 / 说明
     m_table = new QTableWidget(0, 5, this);
-    m_table->setHorizontalHeaderLabels({QStringLiteral("编号"), QStringLiteral("文件"),
-                                        QStringLiteral("操作"), QStringLiteral("状态"),
-                                        QStringLiteral("说明")});
-    m_table->verticalHeader()->setVisible(false);
-    m_table->setEditTriggers(QAbstractItemView::NoEditTriggers);
-    m_table->setSelectionBehavior(QAbstractItemView::SelectRows);
-    m_table->setSelectionMode(QAbstractItemView::ExtendedSelection);
-    m_table->setAlternatingRowColors(true);
+    UiHelpers::setupTable(m_table, {QStringLiteral("编号"), QStringLiteral("文件"),
+                                    QStringLiteral("操作"), QStringLiteral("状态"),
+                                    QStringLiteral("说明")});
     m_table->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff); // 比例列铺满，不出现右侧空滚动区
     m_table->installEventFilter(this); // 尺寸变化时按比例重排列宽
     // 拖拽排序：拖动排队中的任务行到目标位置调整优先级（Drop 事件在 eventFilter 里接管）
@@ -104,7 +80,7 @@ TaskQueuePanel::TaskQueuePanel(TaskManager *manager, QWidget *parent)
     m_relayoutTimer->setSingleShot(true);
     connect(m_relayoutTimer, &QTimer::timeout, this, [this]() { layoutColumns(); });
 
-    // 任务表右键菜单：移除/清空已完成/开始/取消（原底部控制行已并入）
+    // 任务表右键菜单：取消所选/清空已完成/开始执行
     m_table->setContextMenuPolicy(Qt::CustomContextMenu);
     connect(m_table, &QTableWidget::customContextMenuRequested, this,
             [this](const QPoint &pos) {
@@ -116,8 +92,8 @@ TaskQueuePanel::TaskQueuePanel(TaskManager *manager, QWidget *parent)
                 const bool anyQueued = m_mgr->totalCount() > 0;
                 bool anyFinished = false;
                 for (const TaskItem &t : m_mgr->tasks()) {
-                    if (t.state == TaskState::ok() || t.state == TaskState::fail()
-                        || t.state == TaskState::cancelled()) {
+                    if (t.state == TaskState::Ok || t.state == TaskState::Failed
+                        || t.state == TaskState::Cancelled) {
                         anyFinished = true;
                         break;
                     }
@@ -150,60 +126,126 @@ TaskQueuePanel::TaskQueuePanel(TaskManager *manager, QWidget *parent)
                 }
             });
 
-    // 加队入口
-    connect(btnAddSel, &QPushButton::clicked, this, [this]() {
-        emit addSelectedRequested(static_cast<TaskOp>(m_opCombo->currentIndex()));
-    });
-    connect(btnAddCur, &QPushButton::clicked, this, [this]() {
-        emit addCurrentRequested(static_cast<TaskOp>(m_opCombo->currentIndex()));
-    });
-
     // 队列状态变化 -> 重载表格
     connect(m_mgr, &TaskManager::tasksChanged, this, [this]() { reload(); });
     connect(m_mgr, &TaskManager::taskChanged, this, [this](int) { reload(); });
-    connect(m_mgr, &TaskManager::runningChanged, this,
-            [this](bool) { updateHint(); reload(); });
-    connect(m_mgr, &TaskManager::queueFinished, this, [this](bool) { updateHint(); reload(); });
+    connect(m_mgr, &TaskManager::runningChanged, this, [this](bool) { reload(); });
+    connect(m_mgr, &TaskManager::queueFinished, this, [this](bool) { reload(); });
 
     reload();
+}
+
+// 任务状态文字的语义色（统一取自 theme.h，与课程列表状态点同口径）；非终态恢复默认色
+static void applyStateColor(QTableWidgetItem *stateItem, TaskState state)
+{
+    if (state == TaskState::Failed)
+        stateItem->setForeground(Theme::colorDanger());
+    else if (state == TaskState::Ok)
+        stateItem->setForeground(Theme::colorSuccess());
+    else if (state == TaskState::Cancelled)
+        stateItem->setForeground(Theme::colorWarning());
+    else
+        stateItem->setData(Qt::ForegroundRole, QVariant()); // 清除覆盖，回到默认
 }
 
 void TaskQueuePanel::reload()
 {
     const QList<TaskItem> &items = m_mgr->tasks();
-    m_table->setRowCount(items.size());
-    for (int i = 0; i < items.size(); ++i) {
-        const TaskItem &t = items.at(i);
-        // 编号显示队列中的位次(移除后自动重排 1..N)；真实 id 存在 UserRole 供移除
-        auto *id = new QTableWidgetItem(QString::number(i + 1));
-        id->setData(Qt::UserRole, t.id);
-        id->setTextAlignment(Qt::AlignCenter);
-        auto *file = new QTableWidgetItem(QFileInfo(t.path).fileName());
-        file->setToolTip(t.path);
-        file->setData(Qt::UserRole + 1, file->text()); // 原始文件名，供按宽换行
-        auto *op = new QTableWidgetItem(t.live ? QStringLiteral("实时字幕")
-                                               : taskOpName(t.op));
-        op->setData(Qt::UserRole + 1, op->text()); // 原始文本，供按列宽换行
-        op->setTextAlignment(Qt::AlignCenter);
-        auto *state = new QTableWidgetItem(t.state);
-        state->setData(Qt::UserRole + 1, t.state);
-        state->setTextAlignment(Qt::AlignCenter);
-        if (t.state == TaskState::fail())
-            state->setForeground(QColor(QStringLiteral("#EF5350")));
-        else if (t.state == TaskState::ok())
-            state->setForeground(QColor(QStringLiteral("#66BB6A")));
-        else if (t.state == TaskState::cancelled())
-            state->setForeground(QColor(QStringLiteral("#FFB74D")));
-        auto *info = new QTableWidgetItem(t.info);
-        info->setData(Qt::UserRole + 1, t.info);
-        m_table->setItem(i, 0, id);
-        m_table->setItem(i, 1, file);
-        m_table->setItem(i, 2, op);
-        m_table->setItem(i, 3, state);
-        m_table->setItem(i, 4, info);
+
+    // 选区按任务 id 记录、刷新后恢复；滚动位置一并保留——
+    // taskChanged 心跳（识别进行中约 400ms 一次）不该打断用户的选中与浏览
+    QSet<int> selectedIds;
+    for (const QModelIndex &ix : m_table->selectionModel()->selectedRows()) {
+        if (auto *it = m_table->item(ix.row(), 0))
+            selectedIds.insert(it->data(Qt::UserRole).toInt());
     }
+    const int scrollY = m_table->verticalScrollBar()->value();
+
+    const int newCount = items.size();
+    const int oldCount = m_table->rowCount();
+    m_table->setRowCount(newCount);
+    for (int i = 0; i < newCount; ++i) {
+        const TaskItem &t = items.at(i);
+        QTableWidgetItem *idItem = (i < oldCount) ? m_table->item(i, 0) : nullptr;
+        if (idItem && idItem->data(Qt::UserRole).toInt() == t.id) {
+            updateRow(i, t); // 同一任务：就地刷新（状态/说明变了才写）
+        } else {
+            // 该行的任务变了（新增/移除/重排）：清旧格整体重建
+            for (int c = 0; c < 5; ++c) {
+                if (QTableWidgetItem *old = m_table->item(i, c))
+                    delete m_table->takeItem(i, c);
+            }
+            const auto cells = makeRowItems(t, i);
+            for (int c = 0; c < 5; ++c)
+                m_table->setItem(i, c, cells.at(c));
+        }
+    }
+
+    if (!selectedIds.isEmpty()) {
+        for (int r = 0; r < newCount; ++r) {
+            if (auto *it = m_table->item(r, 0)) {
+                if (selectedIds.contains(it->data(Qt::UserRole).toInt()))
+                    m_table->selectRow(r);
+            }
+        }
+    }
+    m_table->verticalScrollBar()->setValue(scrollY);
+
     layoutColumns(); // 列宽与文件换行依赖布局，排在填表之后
-    updateHint();
+}
+
+QList<QTableWidgetItem *> TaskQueuePanel::makeRowItems(const TaskItem &t, int row)
+{
+    // 编号显示队列中的位次(移除后自动重排 1..N)；真实 id 存在 UserRole 供移除/取消
+    auto *id = new QTableWidgetItem(QString::number(row + 1));
+    id->setData(Qt::UserRole, t.id);
+    id->setTextAlignment(Qt::AlignCenter);
+    auto *file = new QTableWidgetItem(QFileInfo(t.path).fileName());
+    file->setToolTip(t.path);
+    file->setData(Qt::UserRole + 1, file->text()); // 原始文件名，供按宽换行
+    // 实时字幕行仍显示「实时字幕」；其他实时监视行（实时 AI 优化字幕等）按操作名显示
+    auto *op = new QTableWidgetItem(
+        (t.live && t.op == TaskOp::Subtitle) ? QStringLiteral("实时字幕") : taskOpName(t.op));
+    op->setData(Qt::UserRole + 1, op->text()); // 原始文本，供按列宽换行
+    op->setTextAlignment(Qt::AlignCenter);
+    auto *state = new QTableWidgetItem(taskStateName(t.state));
+    state->setData(Qt::UserRole + 1, state->text()); // 原始文本，供按列宽换行
+    state->setData(Qt::UserRole + 2, int(t.state));  // 状态枚举，供变更比对
+    state->setTextAlignment(Qt::AlignCenter);
+    applyStateColor(state, t.state);
+    auto *info = new QTableWidgetItem(t.info);
+    info->setData(Qt::UserRole + 1, t.info);
+    return {id, file, op, state, info};
+}
+
+void TaskQueuePanel::updateRow(int row, const TaskItem &t)
+{
+    if (auto *id = m_table->item(row, 0)) {
+        const QString n = QString::number(row + 1);
+        if (id->text() != n)
+            id->setText(n); // 位次可能因上方移除而变；UserRole 的任务 id 未变无需重设
+    }
+    // 比对口径用 UserRole+1（未折行的原文）：折行文本由 refreshCellWrap 按列宽生成
+    auto setFull = [this](int row, int col, const QString &full) {
+        QTableWidgetItem *it = m_table->item(row, col);
+        if (!it || it->data(Qt::UserRole + 1) == full)
+            return;
+        it->setData(Qt::UserRole + 1, full);
+        it->setText(full);
+    };
+    setFull(row, 1, QFileInfo(t.path).fileName());
+    setFull(row, 2, (t.live && t.op == TaskOp::Subtitle) ? QStringLiteral("实时字幕")
+                                                         : taskOpName(t.op));
+    setFull(row, 4, t.info);
+    if (QTableWidgetItem *st = m_table->item(row, 3)) {
+        if (st->data(Qt::UserRole + 2).toInt() != int(t.state)) {
+            st->setData(Qt::UserRole + 2, int(t.state));
+            const QString text = taskStateName(t.state);
+            st->setData(Qt::UserRole + 1, text);
+            st->setText(text);
+            applyStateColor(st, t.state);
+        }
+    }
 }
 
 void TaskQueuePanel::layoutColumns()
@@ -293,16 +335,4 @@ bool TaskQueuePanel::eventFilter(QObject *obj, QEvent *event)
         }
     }
     return QWidget::eventFilter(obj, event);
-}
-
-void TaskQueuePanel::updateHint()
-{
-    const bool running = m_mgr->isRunning();
-    const bool anyQueued = m_mgr->totalCount() > 0;
-    if (running)
-        m_hint->setText(QStringLiteral("任务执行中…可随时取消"));
-    else if (anyQueued)
-        m_hint->setText(QStringLiteral("队列已就绪，右键任务行可开始执行"));
-    else
-        m_hint->setText(QStringLiteral("在右上课程列表多选视频，选择操作后加入队列"));
 }

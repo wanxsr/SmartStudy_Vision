@@ -12,6 +12,11 @@
 
 namespace AsrHelpers {
 
+// 探测媒体是否含有音频流（ffmpeg -i 输出解析 "Audio:"）。识别入口预检用：
+// 无音轨的视频切片必失败，与其空转出"假成功"不如一开始就明确报错。
+// ffmpeg 缺失/探测超时返回 true（放行，让后续路径给出具体错误）。
+bool hasAudioStream(const QString &mediaPath, const QString &ffmpeg);
+
 // 返回缓存的 16k wav 全路径；失败返回空串（调用方回退为直接从媒体抽取）。
 // 写入采用"临时文件+原子重命名"，并在完整性校验失败时自动重建。
 QString ensureCachedWav(const QString &mediaPath, qint64 durationMs);
@@ -30,9 +35,11 @@ QString sliceWindow(const QString &sourcePath, qint64 startMs, qint64 durationMs
                     const QString &ffmpeg, bool fromCache, bool *ok);
 
 // 对音频做 silencedetect，返回人声(非静音)区间（秒）。
-// 供 ASR 剔除配乐/片头音乐区的幻觉 token；解析失败返回空表（调用方不过滤）。
+// 供 ASR 剔除配乐/片头音乐区的幻觉 token；noiseDb 为判定门限（-40 保留弱人声 /
+// -30 标准 / -20 强过滤，见设置「人声判定灵敏度」）；解析失败返回空表（调用方不过滤）。
 QVector<QPair<double, double>> speechSpansOfAudio(const QString &audioPath,
-                                                  const QString &ffmpeg);
+                                                  const QString &ffmpeg,
+                                                  double noiseDb = -30.0);
 
 } // namespace AsrHelpers
 

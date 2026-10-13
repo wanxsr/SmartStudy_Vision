@@ -1,19 +1,27 @@
-// ===== 本地大模型(llama.cpp)路径定位 =====
-//        集中"找 llama-cli / 按关键词找 GGUF 模型"逻辑：
-//        设置项(llm/cli、llm/polishModel、llm/summaryModel)优先，
-//        留空则在程序目录 tools/llama 自动发现，便于换模型不必改程序。
+// ===== 本地大模型(llama.cpp)路径定位 + 在线大模型(OpenAI 兼容)请求封装 =====
+//        路径定位：设置项优先，留空则在程序目录 tools/llama 自动发现，便于换模型不必改程序。
+//        在线请求：内容总结 / AI 断点 / 知识点抽取 / 答疑等所有云端调用共用同一套
+//        "构造请求 + 解析响应与错误体"逻辑，避免各处重复（见 postChat/postVisionChat）。
 #ifndef LLMUTILS_H
 #define LLMUTILS_H
 
+#include <QByteArray>
 #include <QHash>
 #include <QString>
 #include <QStringList>
 #include <QVector>
 
+#include <functional>
+
+class QNetworkReply;
+
 namespace LlmUtils {
 
 // 找 llama-cli.exe：设置 override 优先，其次 tools/llama 各候选目录（含打包后的 exe 旁布局）
 QString locateLlamaCli();
+
+// 找 llama-server.exe（常驻本地服务的二进制）：定位规则与 llama-cli 相同
+QString locateLlamaServer();
 
 // 找 GGUF 模型文件：
 //   override 非空且存在 → 直接返回；
@@ -22,16 +30,77 @@ QString locateLlamaCli();
 QString locateGguf(const QString &overridePath, const QStringList &priorityKeywords,
                    const QStringList &discardKeywords = {});
 
+// 在线大模型（OpenAI 兼容 chat/completions）公共参数：默认智谱免费 GLM-4-Flash。
+// 供内容总结 / 断点 AI 等云端调用共用，避免各处重复端点补全与默认模型逻辑。
+QString onlineChatEndpoint(); // 用户 llm/apiBase（空=智谱默认）补全为完整 chat/completions 端点
+QString onlineChatModel();    // 用户 llm/apiModel（空=glm-4-flash）
+
+// 秒 → "H:MM:SS"（不足 1 小时为 "MM:SS"）。提示词时间戳展示共用（总结/断点）。
+QString formatDuration(qint64 totalSeconds);
+
+// 列出本机可用的本地模型文件（供设置页下拉选择，空=自动找）：
+QStringList availableGgufModels();   // tools/llama 下所有 *.gguf 绝对路径
+QStringList availableOnnxModels();   // tools/sherpa 下所有 *.onnx 绝对路径（递归）
+
 // 剥掉 llama-cli 输出里的 ANSI 颜色码（答案首行前会出现 ESC[0m，不剥会挡掉首行匹配）
 QString stripAnsi(const QString &s);
 
-// 收集 llama-cli 输出里所有"行号. 文本"（同号取最后一次，防提示词回显干扰；允许缺行）。
-// 供 AI 断点识别(aiclipdetector) 过滤"无"等子集使用。
+// 收集在线/本地 LLM 输出里所有"行号. 文本"（同号取最后一次，防提示词回显干扰；允许缺行）。
+// 供 AI 自动断点(clipfinder) 过滤"无"等子集使用。
 QHash<int, QString> parseNumberedLineMap(const QString &out);
 
 // 从 "行号. 文本" 映射里筛 1..expected 全齐才返回（缺任意行返回空列表表示该批不可信）。
-// 供 字幕校对(textpolisher) / 断点打关键词(cliplabeler) 共用。
+// 供 字幕校对(textpolisher) 使用。
 QVector<QString> parseNumberedLines(const QString &out, int expected);
+
+// ---------- 在线对话请求（OpenAI 兼容 chat/completions） ----------
+// 仅在 GUI 线程调用（QNetworkAccessManager 归属 GUI 线程）。返回的 reply 可 abort() 中止；
+// 对象由本函数在 finished 后 deleteLater 释放（调用方接 QObject::destroyed 做自己的记账）。
+// ok 收到模型文本，fail 收到可直接展示的中文原因（含 HTTP 状态与错误体 message）；
+// 调用方主动 abort() 时两个回调都不触发。
+struct ChatParams
+{
+    int maxNewTokens = 2048;
+    double temperature = 0.3;
+    int timeoutMs = 120000;
+    QString model; // 空 = onlineChatModel()
+    // 默认流式。非流式下服务端要等整篇生成完才吐第一个字节，此时传输超时等价于总超时，
+    // 长生成会被误杀（实测有 >180s 的挂起）；流式下数据持续在流，超时只用于判定"停滞"。
+    bool stream = true;
+    // 显式端点（空 = 在线 chat/completions）。常驻 llama-server 等本地服务指向
+    // http://127.0.0.1:<port>/v1/chat/completions，与云端共用同一套请求/解析代码。
+    QString endpoint;
+    // 鉴权 Key（空 = AppSettings::llmApiKey()；本地服务免鉴权，留空且云端未配 Key 则不发头）
+    QString apiKey;
+    // 错误信息里的服务名（空 = "在线 API"；本地服务传"本地 llama-server"便于排查）
+    QString serviceLabel;
+};
+
+// onDelta 可选：流式时每收到一段增量就回调**累积到当前的全文**（消费端无需自己拼接）。
+QNetworkReply *postChat(const QString &prompt, const ChatParams &params,
+                        const std::function<void(const QString &)> &ok,
+                        const std::function<void(const QString &)> &fail,
+                        const std::function<void(const QString &)> &onDelta = {});
+
+// 多模态单次对话：文本 + 逐帧本地 JPEG（base64 data URL，OpenAI 兼容 content 数组）。
+// 打不开的图片跳过；model 须显式给（如 glm-4v-flash），空则退回在线文本模型。
+QNetworkReply *postVisionChat(const QString &prompt, const QStringList &jpegPaths,
+                              const ChatParams &params,
+                              const std::function<void(const QString &)> &ok,
+                              const std::function<void(const QString &)> &fail,
+                              const std::function<void(const QString &)> &onDelta = {});
+
+// 解析一帧 SSE（两条空行之间的原始字节，可含多行；空行/注释行跳过）。
+// 取出 delta 文本、是否收到 [DONE]、帧内错误信息。返回该帧是否含 data: 行
+// （调用方据此判断响应究竟是不是 SSE）。纯协议解析、不做 IO，便于离线单测。
+bool parseSseFrame(const QByteArray &frame, QString *delta, bool *done, QString *error);
+
+// 从 buf 的 [*pos, ...) 起，切出以空行分隔的完整帧逐帧回调，并把 *pos 推进到已消费处；
+// 末尾没有空行收尾的残段**不**消费，留到下次——网络分包会把一帧从中间截断，
+// 这是 SSE 解析最容易出错的地方。返回本次切出的帧数。
+// 注意：只推进游标、不改 buf，故调用方仍可用整包做非 SSE 的兜底解析。
+int drainSseFrames(const QByteArray &buf, int *pos,
+                   const std::function<void(const QByteArray &)> &onFrame);
 
 } // namespace LlmUtils
 

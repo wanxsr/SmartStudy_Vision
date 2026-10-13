@@ -8,12 +8,12 @@
 #include <QWidget>
 #include <QVector>
 
-class QCheckBox;
 class QLabel;
 class QPushButton;
 class QTableWidget;
+class QTimer;
 
-// 底部“字幕编辑”视图：表格化编辑字幕 + 关键词高亮开关 + SRT 导入/导出。
+// 字幕面板（工具栏「字幕面板」开关控制显隐）：表格化编辑字幕 + 关键词高亮开关 + SRT 导入/导出。
 // 高亮颜色由「设置→字体」的关键词颜色统一控制。
 class SubtitleEditorWidget : public QWidget
 {
@@ -32,7 +32,6 @@ public:
 signals:
     void contentChanged();
     void seekRequested(qint64 ms);
-    void highlightChanged(const QColor &color, bool enabled); // 颜色参数占位，颜色以设置为主
 
 private:
     void buildUi();
@@ -40,12 +39,15 @@ private:
     void onCellChanged(int row, int column);
     void importSrt();
     void exportSrt();
+    void insertRowAfter(int row);       // 所选行后插入空白字幕行
+    void deleteSelectedRows();          // 删除所选字幕行
+    void flashHint(const QString &msg); // 提示行短暂变红显示错误信息
 
     QPushButton *m_importBtn = nullptr;
     QPushButton *m_exportBtn = nullptr;
-    QCheckBox *m_highlightCheck = nullptr;
     QLabel *m_hintLabel = nullptr;
     QTableWidget *m_table = nullptr;
+    QTimer *m_hintResetTimer = nullptr; // 错误提示恢复常驻文案（单次）
     QString m_path;
     bool m_loading = false;
 };

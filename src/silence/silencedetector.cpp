@@ -1,14 +1,12 @@
 #include "silencedetector.h"
 
+#include "mediautils.h"
 #include "settingsdialog.h"
 
-#include <QCoreApplication>
-#include <QDir>
 #include <QFileInfo>
 #include <QProcess>
 #include "processregistry.h"
 #include <QRegularExpression>
-#include <QStandardPaths>
 
 namespace {
 inline qint64 secsToMs(double sec)
@@ -31,47 +29,12 @@ SilenceDetector::~SilenceDetector()
     }
 }
 
-QString SilenceDetector::findFfmpeg()
-{
-    const QString env = qEnvironmentVariable("FFMPEG_BIN");
-    if (!env.isEmpty() && QFileInfo::exists(env))
-        return env;
-
-    const QString byPath = QStandardPaths::findExecutable(QStringLiteral("ffmpeg"));
-    if (!byPath.isEmpty())
-        return byPath;
-
-    // exe 旁（绿色打包布局）：ffmpeg.exe 与主程序同目录或在 ffmpeg/bin、bin 子目录
-    const QString appDir = QCoreApplication::applicationDirPath();
-    const QStringList nearExe = {
-        QDir(appDir).absoluteFilePath(QStringLiteral("ffmpeg.exe")),
-        QDir(appDir).absoluteFilePath(QStringLiteral("ffmpeg/bin/ffmpeg.exe")),
-        QDir(appDir).absoluteFilePath(QStringLiteral("bin/ffmpeg.exe")),
-    };
-    for (const QString &c : nearExe) {
-        if (QFileInfo::exists(c))
-            return c;
-    }
-
-    const QStringList candidates = {
-        QStringLiteral("D:/Tools/ffmpeg/bin/ffmpeg.exe"),
-        QStringLiteral("D:/Tools/ffmpeg/ffmpeg.exe"),
-        QStringLiteral("C:/ffmpeg/bin/ffmpeg.exe"),
-        QStringLiteral("C:/Tools/ffmpeg/bin/ffmpeg.exe"),
-    };
-    for (const QString &c : candidates) {
-        if (QFileInfo::exists(c))
-            return c;
-    }
-    return QString();
-}
-
 void SilenceDetector::start(const QString &videoPath, const QString &ffmpegPath,
                             qint64 durationMs)
 {
     if (m_busy)
         return;
-    const QString ff = ffmpegPath.isEmpty() ? findFfmpeg() : ffmpegPath;
+    const QString ff = ffmpegPath.isEmpty() ? MediaUtils::findFfmpeg() : ffmpegPath;
     if (ff.isEmpty()) {
         emit finished(videoPath, {}, false,
                       QStringLiteral("未找到 ffmpeg，无法分析静音。请在设置中配置 ffmpeg 路径。"));
@@ -98,17 +61,19 @@ void SilenceDetector::start(const QString &videoPath, const QString &ffmpegPath,
         onFinished(code);
     });
     connect(m_proc, &QProcess::readyRead, this, [this]() {
-        m_outBuf += m_proc->readAll();
-        if (m_durationMs <= 0)
-            return;
-        // -progress pipe:1 的 key=value 行；取最后一个 out_time_us 换算百分比
-        static const QRegularExpression re(QStringLiteral("out_time_us=(-?\\d+)"));
-        qint64 last = -1;
-        auto it = re.globalMatch(QString::fromUtf8(m_outBuf));
-        while (it.hasNext())
-            last = it.next().captured(1).toLongLong();
-        if (last >= 0)
-            emit progress(qBound(0, int(last / 1000.0 * 100.0 / m_durationMs + 0.5), 99));
+        const QByteArray chunk = m_proc->readAll();
+        // 进度只需"最新位置"：只扫描本次新增的数据块。对全量累积输出反复跑正则
+        // 会在长视频（几十万行 progress 输出）下退化成 O(n²)
+        if (m_durationMs > 0) {
+            static const QRegularExpression re(QStringLiteral("out_time_us=(-?\\d+)"));
+            qint64 last = -1;
+            auto it = re.globalMatch(QString::fromUtf8(chunk));
+            while (it.hasNext())
+                last = it.next().captured(1).toLongLong();
+            if (last >= 0)
+                emit progress(qBound(0, int(last / 1000.0 * 100.0 / m_durationMs + 0.5), 99));
+        }
+        m_outBuf += chunk; // 完整解析（silencedetect 行）留给 onFinished
     });
 
     // 用 null muxer 只解码音频做检测，不落盘；噪声门限/最短时长来自「设置」。

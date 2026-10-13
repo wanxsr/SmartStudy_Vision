@@ -33,6 +33,7 @@ void SubtitleStore::removeCues(const QString &videoPath)
     m_model.remove(videoPath);
     m_complete.remove(videoPath);
     m_recognized.remove(videoPath);
+    m_polished.remove(videoPath);
     emit cuesChanged(videoPath);
 }
 
@@ -58,6 +59,17 @@ bool SubtitleStore::isComplete(const QString &videoPath) const
     return m_complete.value(videoPath, false);
 }
 
+void SubtitleStore::setPolished(const QString &videoPath, bool polished)
+{
+    if (!videoPath.isEmpty())
+        m_polished[videoPath] = polished;
+}
+
+bool SubtitleStore::isPolished(const QString &videoPath) const
+{
+    return m_polished.value(videoPath, false);
+}
+
 void SubtitleStore::setSubtitleModel(const QString &videoPath, const QString &model)
 {
     if (!videoPath.isEmpty())
@@ -80,6 +92,7 @@ bool SubtitleStore::loadFromSrt(const QString &videoPath, const QString &srtPath
     m_store.insert(videoPath, cues);
     m_complete[videoPath] = true;    // SRT 导入视为完整成稿（无需优化）
     m_recognized[videoPath] = true;
+    m_polished[videoPath] = true;    // 人工字幕无需 AI 校对，也不该被自动改写
     emit cuesChanged(videoPath);
     return true;
 }

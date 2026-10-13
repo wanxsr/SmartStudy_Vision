@@ -20,8 +20,6 @@ public:
     QString videoPath() const { return m_path; }
     void reload();
 
-    void setAnalyzing(bool on);
-    bool autoSkip() const;
     void setAutoSkip(bool on);
 
 signals:
@@ -36,7 +34,6 @@ private:
     QCheckBox *m_autoSkipChk = nullptr;
     QPushButton *m_btnAnalyze = nullptr;
     QLabel *m_info = nullptr;
-    bool m_analyzing = false;
 };
 
 #endif // SILENCEWIDGETS_H

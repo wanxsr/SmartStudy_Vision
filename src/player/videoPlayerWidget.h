@@ -10,7 +10,10 @@
 #include <QMediaPlayer>
 
 #include "clipdetector.h"
+#include "enhanceagent.h"
+#include "theme.h"
 #include "subtitletypes.h"
+#include "videoenhancer.h"
 #include <QPair>
 #include <QVector>
 
@@ -21,6 +24,9 @@ class QComboBox;
 class QKeyEvent;
 class QLabel;
 class QProcess;
+class QDragEnterEvent;
+class QDragMoveEvent;
+class QDropEvent;
 class QSlider;
 class QTimer;
 class QToolButton;
@@ -32,9 +38,9 @@ class VideoFxWorker;
 struct ClipMarker
 {
     qint64 startMs = 0;
-    qint64 endMs = 0;
-    int type = 0; // 0 手动 / 1 关键词 / 2 场景
+    int type = 0; // 0 手动 / 1 关键词 / 2 场景 / 3 AI
     QString label;
+    QColor color; // 标记颜色=类型色（手动用设置色），由 MainWindow 按 clipDisplayColor 统一填入，保证面板与进度条重合
 };
 
 // 视频播放器组件：真实播放(Qt Multimedia) + 自绘视频帧 + 进度条 + 控制栏 + OSD。
@@ -70,8 +76,7 @@ public:
     void setSubtitles(const QVector<Subtitle::Cue> &cues);
     void clearSubtitles();
     void setSubtitleEnabled(bool enabled);
-    void setSubtitleHighlight(bool enabled, const QColor &color);
-    void setSubtitleHighlightColor(const QColor &color); // 只改高亮色(不改变开关)
+    void setSubtitleHighlightColor(const QColor &color); // 高亮色（标注关键词即自动高亮，无开关）
     void setSubtitleTextColor(const QColor &color); // 字幕文字颜色(透明背景)
     void setSubtitleFontSize(int px);               // 字幕字号
     void setSubtitleOutline(bool on);               // 字幕描边
@@ -84,20 +89,36 @@ public:
     bool subtitleEnabled() const { return m_subEnabled; }
 
     // ---- M4 断点 ----
-    void setClipMarkers(const QVector<ClipMarker> &markers);
-    void setClipMarkersVisible(bool visible);
-    void setClipMarkerColor(const QColor &color); // 进度条断点标记颜色(设置可调)
-    void setSceneDetectEnabled(bool on);
-    bool sceneDetectEnabled() const { return m_sceneDetect; }
+    void setClipMarkers(const QVector<ClipMarker> &markers); // 标记颜色随类型（ClipMarker.color）
+    // 场景帧差采样常开：断点候选 + 画质 Agent 场景通知共用（无开关）
 
     // ---- M5 画质增强 / 智能去静音 ----
     void setEnhanceEnabled(bool on);
+    QWidget *videoSurfaceWidget() const; // 视频画面区域（切换按钮与其等高对齐用）
+    int lowerBarHeight() const;          // 浮层控制栏（进度条+控制栏）高度（面板底边对齐用）
+    // 画质增强四段参数（色彩/降噪/亮度/锐化，各段开关+强度），设置页保存后调用
+    void setEnhanceSettings(const VideoFx::Options &opt);
     void setDenoiseEnabled(bool on); // 音频降噪：有副本直接换源，无副本发 denoiseCopyRequested 请求生成
     void applyDenoiseCopyIfActive(const QString &logicalPath); // 副本就绪后应用（任务队列回调）
     void removeDenoiseCopy(const QString &logicalPath); // 删除该视频的降噪副本（清理数据用）
     void setSilenceSkipEnabled(bool on);
     void setSilenceRegions(const QVector<QPair<qint64, qint64>> &ranges);
     void setBadgeText(const QString &text);
+    void setBadgeToolTip(const QString &tip); // 徽章悬浮详情（画质 Agent 摘要）
+
+    // ---- 画质 Agent（增强模式/协作接口，见 EnhanceAgent）----
+    void setEnhanceAgentMode(bool on); // 智能模式开：滤镜线程经 Agent 自动调参
+    void setKeySegments(const QVector<QPair<qint64, qint64>> &segments); // 重点片段（来自断点库）
+    // 用户微调（设置页保存时下发）：offsets 为各段偏移量（用户值-AI基调），<0=该段无微调
+    void applyEnhanceUserOffsets(int vivid, int denoise, int tone, int sharpen);
+    void clearEnhanceUserOffsets(); // 恢复 AI 全自动
+    bool hasEnhanceUserOffsets() const { return m_enhanceAgent.hasUserOffsets(); }
+    QString enhanceAgentStatusText() const; // 实时状态文本（设置页轮询展示）
+    QString enhanceFfmpegChain() const;     // 当前生效参数的等价 FFmpeg 滤镜串（导出联动用）
+    QString enhancePreferenceJson() const;  // 用户偏好样本（持久化）
+    void loadEnhancePreferenceJson(const QString &json);
+    QImage lastRawFrame() const { return m_lastRaw; }        // 最近原帧（设置页预览用）
+    VideoFx::Options enhanceAgentOptions() const { return m_enhanceAgent.lastApplied(); } // Agent 当前参数
 
 public slots:
     bool openMedia(const QString &filePath);
@@ -113,12 +134,21 @@ signals:
     void fullscreenChanged(bool on);
     void statusMessage(const QString &message);
     void subtitleToggleRequested(bool enabled);
+    void subtitlePanelToggled(bool on); // 控制栏「字幕面板」开关（主窗口展开/收起字幕编辑面板）
     void denoiseCopyRequested(const QString &logicalPath); // 需要生成降噪音频副本（主窗口入任务队列）
     void sceneClipCandidate(qint64 positionMs);
+    void filesDropped(const QStringList &files); // 拖视频文件到画面（主窗口分发：播放/入课程列表）
+    // 全屏下按 B 请求在当前时刻加断点（FullscreenStage 键盘 → 主窗口 addManualClip）
+    void addMarkerRequested();
+    // 画质 Agent 状态流转（工作线程经队列回 GUI）：0 评估中 / 1 已锁定 + 参数摘要
+    void enhanceAgentStateChanged(int state, const QString &summary);
 
 protected:
     bool eventFilter(QObject *obj, QEvent *event) override;
     void keyPressEvent(QKeyEvent *event) override; // 普通窗口 ←/→ 快退快进
+    void dragEnterEvent(QDragEnterEvent *event) override; // 拖视频到画面直接播放
+    void dragMoveEvent(QDragMoveEvent *event) override;
+    void dropEvent(QDropEvent *event) override;
 
 private slots:
     void onPlayerStateChanged(QMediaPlayer::PlaybackState state);
@@ -131,8 +161,12 @@ private slots:
 private:
     void buildUi();
     void updatePlayButton();
-    void applySkipStepUi(); // 刷新 −N/+N 按钮文案（跟随步长设置）
     void placeStageOverlays(QWidget *stage);
+    // 窗口模式底部控制栏（进度条+控制栏）：常显（2026-09-27 用户要求取消自动隐藏）；
+    // 浮层定位随窗口缩放/字幕面板开合跟随，全屏期间整体随播放器隐藏
+    void repositionLowerBar();
+    void setLowerBarVisible(bool on);
+    void wakeLowerBar();
     void showVideoContextMenu(const QPoint &globalPos);
     void enterFullscreen();
     void exitFullscreen();
@@ -140,7 +174,8 @@ private:
     void updateSubtitle(qint64 positionMs);
     void applySubtitleAt(qint64 positionMs);
     void syncFullscreenSubtitleState(); // 全屏 OSD 字幕状态同步
-    void applySubtitleStyle();          // 把文字颜色/字号应用到普通与全屏叠加
+    void applySubtitleStyle();      // 字幕样式（颜色/字号/描边/底条）统一应用
+    void refreshSubtitleNow();      // 样式变化后立即重渲染当前句（同句守卫失效）
     void applyFxConfig();               // 滤镜开关变化时重配置工作线程并刷新当前帧
     // 音频输出设备选择：优先蓝牙，其次系统默认；设备热插拔时自动切换
     void applyPreferredAudioDevice();
@@ -149,7 +184,6 @@ private:
     // QMediaPlayer 无法实时插音频滤镜，改为后台用 ffmpeg 生成降噪副本
     // （-c:v copy + afftdn → aac），就绪后无缝换源：保存位置/播放态，LoadedMedia 后恢复。
     // 字幕/断点/静音继续挂在逻辑路径上，不受换源影响。
-    void loadSource(const QString &actualFile);
     QString denoisedCachePath(const QString &logicalPath) const;
     void swapPlaybackTo(const QString &actualFile, const QString &logicalPath);
 
@@ -158,18 +192,17 @@ private:
     QMediaDevices m_mediaDevices;
     QVideoSink *m_sink = nullptr;
     QWidget *m_stage = nullptr;
-    VideoFrameView *m_view = nullptr;
-    QLabel *m_labelPos = nullptr;
-    QLabel *m_labelDur = nullptr;
-    QLabel *m_labelSubtitle = nullptr;
+    QWidget *m_lowerBar = nullptr;   // 窗口模式底部控制栏（进度条+控制栏），常显
+    VideoFrameView *m_view = nullptr;    QLabel *m_labelSubtitle = nullptr;
     QLabel *m_labelBadge = nullptr;
     QSlider *m_seek = nullptr;
+    QLabel *m_seekPosLabel = nullptr; // 进度条左侧：当前观看时间
+    QLabel *m_seekDurLabel = nullptr; // 进度条右侧：总时长
     QToolButton *m_btnPlay = nullptr;
-    QToolButton *m_btnSkipBack = nullptr; // −N 秒 快退
-    QToolButton *m_btnSkipFwd = nullptr;  // ＋N 秒 快进
     QComboBox *m_rateCombo = nullptr;
     QSlider *m_volumeSlider = nullptr;
     QComboBox *m_subtitleCombo = nullptr;
+    QToolButton *m_btnSubtitlePanel = nullptr; // 「字幕面板」开关（全屏左边）
     QToolButton *m_btnFullscreen = nullptr;
 
     static constexpr int kSliderMax = 1000;
@@ -180,7 +213,6 @@ private:
     QString m_logicalPath;  // 逻辑路径（课程视频原路径，对外的 currentFilePath）
     qreal m_currentRate = 1.0;
     QWidget *m_fullscreenStage = nullptr;
-    QTimer *m_clickTimer = nullptr;          // 单击=播放/暂停 vs 双击=全屏 判定
     bool m_suppressClickRelease = false;     // 双击序列里第二次抬起的丢弃标记
 
     // ←/→ 快进快退步长（秒）
@@ -197,8 +229,8 @@ private:
     // 字幕
     QVector<Subtitle::Cue> m_cues;
     bool m_subEnabled = false;
-    bool m_highlightOn = false; // 字幕编辑器“关键词高亮”：开启则整句以高亮色强调
-    QColor m_highlightColor = QColor(QStringLiteral("#FFD700"));
+    bool m_highlightOn = true; // 关键词高亮恒开：本句标注了关键词就自动只给关键词着色（2026-09-18 起无开关）
+    QColor m_highlightColor = Theme::colorGold();
     QColor m_subTextColor = Qt::white; // 字幕文字颜色(透明背景)
     int m_subFontPx = 22;              // 字幕字号
     bool m_subOutline = false;         // 字幕描边
@@ -207,20 +239,26 @@ private:
     int m_subWeight = 600;             // 字幕字重
     QString m_subFontFamily;           // 字幕字体族(空=默认)
     qint64 m_activeCueStartMs = -1;
+    QString m_lastSubHtml;        // 同句守卫：已渲染的富文本（避免每 tick 重折行）
+    int m_lastSubWrapW = 0;       // 同句守卫：渲染时的可用宽度（窗口变化需重折行）
 
-    // 断点标记 + 实时场景检测
+    // 断点标记 + 实时场景检测（常开：断点候选 + Agent 场景通知共用）
     QVector<ClipMarker> m_clipMarkers;
-    bool m_markersVisible = true;
-    bool m_sceneDetect = false;
     qint64 m_lastSceneSampleMs = -1000;
     qint64 m_lastSceneEmitMs = -100000;
     qint64 m_lastSceneFrameMs = -1;
-    std::unique_ptr<SceneChangeDetector> m_sceneDetector;
+    std::unique_ptr<SceneChangeDetector> m_sceneDetector =
+        std::make_unique<SceneChangeDetector>(0.55f);
 
     // M5：滤镜 + 智能跳静音（降噪已改为音频降噪，见 m_denoiseAudioOn）
     bool m_enhanceOn = false;
+    VideoFx::Options m_enhanceOpt; // 画质增强各段参数（设置页可调，手动模式直通）
     VideoFxWorker *m_fxWorker = nullptr; // 滤镜后台线程(最新帧优先)
     QImage m_lastRaw;                    // 最近一帧原图，供开关滤镜时即时刷新
+    // 画质 Agent：智能模式下滤镜线程经它自动调参（规范见 enhanceagent.h）
+    EnhanceAgent m_enhanceAgent;
+    bool m_enhanceAgentMode = false;
+    QString m_enhanceAgentSummary; // 最近一次状态流转的摘要（徽章 tooltip）
     bool m_silenceSkip = false;
     QVector<QPair<qint64, qint64>> m_silenceRanges;
     qint64 m_lastSilenceSeekMs = -100000;

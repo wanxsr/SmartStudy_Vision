@@ -1,24 +1,33 @@
 // ===== 批量任务管理器：顺序执行任务队列，不占用主播放器。
-//        字幕/断点/静音分别复用 whisperengine / clipdetector / silencedetector 与各数据存储，
+//        字幕/断点/静音分别复用 asrengine / clipdetector / silencedetector 与各数据存储，
 //        重活放入 QtConcurrent 后台线程，结果经 invokeMethod 回到 GUI 线程写存储并推进队列。
 #ifndef TASKMANAGER_H
 #define TASKMANAGER_H
 
 #include <QList>
+#include <QMap>
 #include <atomic>
+#include <optional>
 #include <QObject>
 #include <QVector>
 
+#include "segmenter.h"   // ContentSegment（知识卡片管线的分段衔接状态）
 #include "subtitletypes.h"
 #include "tasktypes.h"
+#include "clipstore.h" // 断点结构 Clip（断点检测结果挂起等云端命名）
 
 class QProcess;
 class SilenceDetector;
 class SummaryGenerator;
-class ClipLabeler;
-class AiClipDetector;
+class AiClipFinder;
+class KnowledgeExtractor;
+class CardGenerator;
+class FrameOcr;
 class TextPolisher;
-class WhisperEngine;
+class AsrEngine;
+class MindMapGenerator;
+class KeyframePicker;
+class QuizGenerator;
 
 class TaskManager : public QObject
 {
@@ -30,24 +39,31 @@ public:
     bool isRunning() const { return m_runningId >= 0; }
     int doneCount() const { return m_done; }
     int totalCount() const;
-    // 查找某视频的监视型任务 id（找不到返回 -1）
-    int liveTaskId(const QString &path) const;
-    // 单条任务当前状态（找不到返回空串）
-    QString stateOf(int id) const
+    // 查找某视频的监视型任务 id（找不到返回 -1）。op 缺省查实时字幕行；
+    // 实时 AI 优化字幕等新的监视行按 op 区分（同视频可同时有多条监视行）
+    int liveTaskId(const QString &path, TaskOp op = TaskOp::Subtitle) const;
+    // 单条任务当前状态（找不到返回 nullopt）
+    std::optional<TaskState> stateOf(int id) const
     {
         const int idx = taskIndex(id);
-        return idx < 0 ? QString() : m_tasks.at(idx).state;
+        return idx < 0 ? std::nullopt : std::optional<TaskState>(m_tasks.at(idx).state);
     }
 
     // 加入一组相同类型的任务；队列空闲时自动开始执行。arg 为可选的附加参数
-    // （AI 断点识别用它携带用户关键词，空=默认主题切分）。
-    // 加入「识别字幕」时同时成对排一条「优化字幕」任务（识别完成才执行）。
-    void addTasks(const QStringList &paths, TaskOp op, const QString &arg = QString());
-    // 加入当前视频实时字幕的“监视型”任务行：只展示进度，不自动执行、不计入 totalCount。
-    // 同一 path 已存在 live 行则更新其说明后返回其 id。
-    int addLiveTask(const QString &path, const QString &info);
+    // （AI 断点识别用它携带用户关键词，空=默认主题切分）；waitOps 为前置等待门
+    // （同视频这些操作出队列前本任务不跑，知识链类任务用）。
+    // 返回入队结果（实际入队数 + 被跳过的原因计数），供调用方给出界面反馈。
+    // 去重规则见 repeatableAfterDone()：同项已在排队/执行中一律跳过；
+    // 已完成过的任务默认也跳过，仅断点类/总结/降噪/卡片/知识点/导图允许重跑。
+    TaskAddResult addTasks(const QStringList &paths, TaskOp op, const QString &arg = QString(),
+                           const QVector<TaskOp> &waitOps = QVector<TaskOp>());
+    // 加入当前视频实时工作的“监视型”任务行（实时字幕/实时 AI 优化字幕）：
+    // 只展示进度，不自动执行、不计入 totalCount。
+    // 同一 (path, op) 已存在 live 行则更新其说明后返回其 id。
+    int addLiveTask(const QString &path, const QString &info,
+                    TaskOp op = TaskOp::Subtitle);
     // 更新任意任务（含监视型）的状态与说明
-    void updateTask(int id, const QString &state, const QString &info);
+    void updateTask(int id, TaskState state, const QString &info);
 
 public slots:
     void start();   // 手动开始（队列非空且空闲时有效）
@@ -55,6 +71,9 @@ public slots:
     void cancelTask(int id); // 取消单条任务：排队的直接移除；正在执行的杀死其所有进度后继续下一任务
     void removeTasks(const QList<int> &ids); // 移除（跳过正在执行的任务；live/Summary 允许移除）
     void clearFinished();                     // 清空已结束的任务行
+    // 移除某视频指定类型的全部"已完成"行（含监视行）：用于已判定必须重新执行的场合
+    // （如字幕成稿为空但历史行记着"完成"），解开"已完成过不重复加入"的死锁。返回移除条数
+    int removeCompletedTasks(const QString &path, TaskOp op);
     // 拖拽排序：把一批排队中任务移动到目标行之前（保持相对顺序；运行中/live 行不可移动）
     void moveTasks(const QList<int> &ids, int targetRow);
     void stopAll();                           // closeEvent 用：无条件中止所有在跑子进程与留队任务
@@ -72,6 +91,8 @@ signals:
     void liveTaskRemoved(const QString &path);
     // 字幕生成中的流式片段（供主窗口把已识别部分实时叠加到当前播放画面）
     void subtitlePartial(const QString &path);
+    // 内容总结的流式片段（已累积到当前的全文，供主窗口边收边显示到总结面板）
+    void summaryPartial(const QString &path, const QString &markdown);
 
 private:
     void processNext();
@@ -80,8 +101,16 @@ private:
     void beginSilence(const TaskItem &item);
     void beginClip(const TaskItem &item);
     void beginSummary(const TaskItem &item);
-    void beginClipLabel(const TaskItem &item);
-    void beginAiDetect(const TaskItem &item);
+    void beginAiClip(const TaskItem &item);
+    void beginKnowledge(const TaskItem &item); // 抽取知识点：读总结+断点交云端，结果入知识点库
+    void beginCards(const TaskItem &item);   // 生成知识卡片：分段融合→云端逐段产卡→整批替换入库
+    void beginMindMap(const TaskItem &item); // 生成思维导图：总结+知识点+卡片+断点 → 云端整理层级导图
+    void beginKeyframes(const TaskItem &item); // 挑选关键画面：断点候选帧 → 视觉模型挑 3~5 张+说明 → doc_assets
+    void beginQuiz(const TaskItem &item);       // 生成自测题：整片字幕+卡片标题 → 云端问答题 → doc_assets
+    // beginCards 后半段：分段就绪后的截帧/生成（时长探测+融合在后台线程，回调回 GUI 进入）
+    void beginCardsWithSegments(int id, const QString &path, const QString &arg,
+                                const QVector<SegmentFusion::ContentSegment> &segments);
+    void proceedCards(); // 卡片管线的抓帧/OCR 就绪后：组帧便签并启动云端生成
     void beginPolish(const TaskItem &item);  // 优化字幕：分块交给 TextPolisher，按块计数推进
     void beginDenoise(const TaskItem &item); // 生成降噪音频副本（视频流复制，仅处理音轨）
     void runPolishNext();                   // 提交下一块（GUI 线程）
@@ -89,8 +118,10 @@ private:
                     const QString &resultText = QString());
     // 正在执行的任务被用户取消：状态记“已取消”后继续队列（区别于 fail）
     void finishCancelled(int id, const QString &message);
-    void setStatus(int id, const QString &state, const QString &info);
+    void setStatus(int id, TaskState state, const QString &info);
     bool hasPendingSubtitleFor(const QString &path) const;
+    // 同视频 waitOps 里任一操作仍有排队/执行中的任务 → 带等待门的任务须继续等
+    bool hasPendingOpFor(const QString &path, const QVector<TaskOp> &waitOps) const;
     // 回调守卫：仅当“当前运行任务”确为该类型时返回其 id，否则 -1
     // （单任务取消后的迟到信号不得误伤下一个任务）
     int runningIdIfOp(TaskOp op) const;
@@ -116,19 +147,35 @@ private:
 
     SilenceDetector *m_detector = nullptr;
     SummaryGenerator *m_summaryGen = nullptr; // 内容总结专用（同一时刻至多一个）
-    ClipLabeler *m_labeler = nullptr;         // AI 断点打关键词专用（同一时刻至多一个）
-    AiClipDetector *m_clipDetector = nullptr; // AI 断点识别专用（同一时刻至多一个）
+    AiClipFinder *m_clipFinder = nullptr;     // 断点云端识别/命名专用（同一时刻至多一个）
+    KnowledgeExtractor *m_knowledgeExtractor = nullptr; // 知识点抽取专用（同一时刻至多一个）
+    CardGenerator *m_cardGen = nullptr;       // 知识卡片生成专用（同一时刻至多一个）
+    MindMapGenerator *m_mindMapGen = nullptr; // 思维导图生成专用（同一时刻至多一个）
+    KeyframePicker *m_keyframePicker = nullptr; // 关键画面挑选专用（同一时刻至多一个）
+    QuizGenerator *m_quizGen = nullptr;         // 自测题生成专用（同一时刻至多一个）
+    QVector<QPair<qint64, QString>> m_kfCandidates; // 在跑挑选任务的候选帧（完成回调按下标取）
+    QString m_mindMapSrcHash;                 // 在跑导图任务的材料指纹（完成时随根节点入库）
+    FrameOcr *m_frameOcr = nullptr;           // 断点帧画面文字识别专用（同一时刻至多一个）
+    // 卡片管线的"抓帧→OCR→生成"三段异步衔接状态（同一时刻至多一个 Cards 任务在跑）
+    QVector<SegmentFusion::ContentSegment> m_cardSegments;
+    QVector<QPair<qint64, QString>> m_cardFrames;   // 抓到的帧 {断点时间ms, jpg}
+    QMap<qint64, QString> m_cardOcrTexts;           // 帧 OCR 文本（缓存命中+新识别合并）
     TextPolisher *m_polisher = nullptr;       // 优化字幕专用（与主窗口实时校对的实例分开）
     QProcess *m_denoiseProc = nullptr;        // 降噪音频生成进程（取消/收尾用）
-    WhisperEngine *m_subEngine = nullptr;     // 正在执行的批量识别引擎（cancelTask 杀进度用）
+    AsrEngine *m_subEngine = nullptr;       // 正在执行的批量识别引擎（cancelTask 杀进度用）
     std::atomic<bool> m_subCancelRequested{false}; // 识别任务取消已请求（引擎入口会重置自身标志，须另记）
+    // m_clipFinder 单实例复用，但它有两条线（自动识别 / 给本地检测结果起名）：
+    // finished/failed 回调要按当前跑的线分派，起名线还要把本地断点挂起等标签回来。
+    enum class ClipAiStage { Idle, AutoDetect, LabelLocal };
+    ClipAiStage m_clipAiStage = ClipAiStage::Idle;
+    QVector<Clip> m_pendingLocalClips;        // 起名线挂起的本地检测结果
+    Clip::Type m_pendingLocalType = Clip::Manual;
     // 优化字幕任务的分块推进状态
     QVector<QVector<Subtitle::Cue>> m_polishQueue;
     int m_polishTaskId = -1;
     int m_polishCueCount = 0;
     int m_polishBlockDone = 0;
     int m_polishBlockTotal = 0;
-    QVector<qint64> m_clipStartSnapshot;      // 打标签时的断点 start 序列（回填时对照）
     Q_DISABLE_COPY(TaskManager)
 };
 

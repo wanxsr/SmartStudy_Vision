@@ -31,9 +31,16 @@ bool HistoryStore::ensureDb()
 {
     if (m_dbOk)
         return true;
+    // 连接可能来自上一次 open() 失败的残留（已注册但未打开）——必须校验 isOpen，
+    // 否则会把死连接当可用连接，后续读写全部静默失败
     if (QSqlDatabase::contains(QStringLiteral("history"))) {
-        m_dbOk = true;
-        return true;
+        QSqlDatabase existing = QSqlDatabase::database(QStringLiteral("history"), false);
+        if (existing.isOpen()) {
+            m_dbOk = true;
+            m_dbPath = existing.databaseName();
+            return true;
+        }
+        QSqlDatabase::removeDatabase(QStringLiteral("history")); // 清掉死连接后重走创建流程
     }
 
     const QString dir = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
@@ -71,21 +78,49 @@ bool HistoryStore::ensureDb()
                   "cues_json TEXT NOT NULL DEFAULT '[]',"
                   "complete INTEGER NOT NULL DEFAULT 0,"
                   "recognized INTEGER NOT NULL DEFAULT 0,"
+                  "polished INTEGER NOT NULL DEFAULT 0,"
                   "updated_at INTEGER NOT NULL DEFAULT 0)"))) {
         Logger::instance().error(QStringLiteral("字幕成稿：建表失败：%1").arg(q.lastError().text()));
+        ok = false;
+    }
+    // 断点标签：ClipStore 序列化的 JSON 字符串，随视频走
+    if (ok && !q.exec(QStringLiteral(
+                  "CREATE TABLE IF NOT EXISTS clips("
+                  "path TEXT PRIMARY KEY,"
+                  "clips_json TEXT NOT NULL DEFAULT '[]',"
+                  "updated_at INTEGER NOT NULL DEFAULT 0)"))) {
+        Logger::instance().error(QStringLiteral("断点标签：建表失败：%1").arg(q.lastError().text()));
+        ok = false;
+    }
+    // 内容总结成稿：云端生成后落库，随视频走（size/mtime 新鲜度与字幕成稿一致）
+    if (ok && !q.exec(QStringLiteral(
+                  "CREATE TABLE IF NOT EXISTS summary("
+                  "path TEXT PRIMARY KEY,"
+                  "summary_text TEXT NOT NULL DEFAULT '',"
+                  "video_size INTEGER NOT NULL DEFAULT 0,"
+                  "video_mtime INTEGER NOT NULL DEFAULT 0,"
+                  "updated_at INTEGER NOT NULL DEFAULT 0)"))) {
+        Logger::instance().error(QStringLiteral("内容总结：建表失败：%1").arg(q.lastError().text()));
         ok = false;
     }
     // 旧库迁移：已有 subtitle_text 表补标记列（已存在时 ALTER 报错，忽略即可）。
     // recognized 列缺失 = “两级状态”功能上线前的旧表——旧行只会在成稿时刻写入
     //（识别完整/校对完/编辑），因此一次性补 recognized=1, complete=1，
     // 避免旧成稿被当成“未识别完整”而触发续接任务。迁移后新写入的行不受影响。
+    // polished 列缺失 = “已保存未校对可补跑”功能上线前的旧表——旧行保持 polished=0：
+    // 此前“无优化可跑即视为已保存”固化的成稿并未真正校对过（实测猴博士 227 条 0 标点），
+    // 优化器就绪后由协调器自动补跑一轮校对。
     if (ok) {
         bool hadRecognized = false;
+        bool hadPolished = false;
         QSqlQuery pi(db);
         if (pi.exec(QStringLiteral("PRAGMA table_info(subtitle_text)"))) {
             while (pi.next()) {
-                if (pi.value(1).toString() == QStringLiteral("recognized"))
+                const QString col = pi.value(1).toString();
+                if (col == QStringLiteral("recognized"))
                     hadRecognized = true;
+                else if (col == QStringLiteral("polished"))
+                    hadPolished = true;
             }
         }
         q.exec(QStringLiteral(
@@ -98,6 +133,12 @@ bool HistoryStore::ensureDb()
             Logger::instance().info(
                 QStringLiteral("字幕成稿：旧库标记迁移完成（%1 行视为已保存）")
                     .arg(q.numRowsAffected()));
+        }
+        if (!hadPolished) {
+            q.exec(QStringLiteral(
+                "ALTER TABLE subtitle_text ADD COLUMN polished INTEGER NOT NULL DEFAULT 0"));
+            Logger::instance().info(QStringLiteral(
+                "字幕成稿：已补 polished 列（旧成稿标记为未校对，将在打开时自动补跑优化）"));
         }
     }
     m_dbOk = ok;
@@ -214,7 +255,7 @@ bool HistoryStore::subtitleTextFor(const QString &path, SubtitleTextRecord *out)
         return false;
     QSqlQuery q(QSqlDatabase::database(QStringLiteral("history")));
     q.prepare(QStringLiteral(
-        "SELECT path,video_size,video_mtime,model,cues_json,complete,recognized "
+        "SELECT path,video_size,video_mtime,model,cues_json,complete,recognized,polished "
         "FROM subtitle_text WHERE path = ?"));
     q.addBindValue(path);
     if (!q.exec() || !q.next())
@@ -227,22 +268,23 @@ bool HistoryStore::subtitleTextFor(const QString &path, SubtitleTextRecord *out)
         out->cuesJson = q.value(4).toString();
         out->complete = q.value(5).toInt() != 0;
         out->recognized = q.value(6).toInt() != 0;
+        out->polished = q.value(7).toInt() != 0;
     }
     return true;
 }
 
 void HistoryStore::setSubtitleText(const QString &path, qint64 videoSize, qint64 videoMtimeMs,
                                    const QString &model, const QString &cuesJson, bool complete,
-                                   bool recognized)
+                                   bool recognized, bool polished)
 {
     if (!m_dbOk || path.isEmpty())
         return;
     QSqlQuery q(QSqlDatabase::database(QStringLiteral("history")));
     q.prepare(QStringLiteral(
-        "INSERT INTO subtitle_text(path,video_size,video_mtime,model,cues_json,complete,recognized,updated_at) "
-        "VALUES(?,?,?,?,?,?,?,?) "
+        "INSERT INTO subtitle_text(path,video_size,video_mtime,model,cues_json,complete,recognized,polished,updated_at) "
+        "VALUES(?,?,?,?,?,?,?,?,?) "
         "ON CONFLICT(path) DO UPDATE SET video_size=?, video_mtime=?, model=?, "
-        "cues_json=?, complete=?, recognized=?, updated_at=?"));
+        "cues_json=?, complete=?, recognized=?, polished=?, updated_at=?"));
     const qint64 now = QDateTime::currentMSecsSinceEpoch();
     q.addBindValue(path);
     q.addBindValue(videoSize);
@@ -251,6 +293,7 @@ void HistoryStore::setSubtitleText(const QString &path, qint64 videoSize, qint64
     q.addBindValue(cuesJson);
     q.addBindValue(complete ? 1 : 0);
     q.addBindValue(recognized ? 1 : 0);
+    q.addBindValue(polished ? 1 : 0);
     q.addBindValue(now);
     q.addBindValue(videoSize);
     q.addBindValue(videoMtimeMs);
@@ -258,6 +301,7 @@ void HistoryStore::setSubtitleText(const QString &path, qint64 videoSize, qint64
     q.addBindValue(cuesJson);
     q.addBindValue(complete ? 1 : 0);
     q.addBindValue(recognized ? 1 : 0);
+    q.addBindValue(polished ? 1 : 0);
     q.addBindValue(now);
     if (!q.exec())
         Logger::instance().warn(QStringLiteral("字幕成稿：写入失败：%1").arg(q.lastError().text()));
@@ -272,6 +316,101 @@ void HistoryStore::removeSubtitleText(const QString &path)
     q.addBindValue(path);
     if (!q.exec())
         Logger::instance().warn(QStringLiteral("字幕成稿：删除失败：%1").arg(q.lastError().text()));
+}
+
+QString HistoryStore::clipsJsonFor(const QString &path) const
+{
+    if (!m_dbOk || path.isEmpty())
+        return QString();
+    QSqlQuery q(QSqlDatabase::database(QStringLiteral("history")));
+    q.prepare(QStringLiteral("SELECT clips_json FROM clips WHERE path = ?"));
+    q.addBindValue(path);
+    if (!q.exec() || !q.next())
+        return QString();
+    return q.value(0).toString();
+}
+
+void HistoryStore::setClips(const QString &path, const QString &clipsJson)
+{
+    if (!m_dbOk || path.isEmpty())
+        return;
+    QSqlQuery q(QSqlDatabase::database(QStringLiteral("history")));
+    q.prepare(QStringLiteral(
+        "INSERT INTO clips(path,clips_json,updated_at) VALUES(?,?,?) "
+        "ON CONFLICT(path) DO UPDATE SET clips_json=?, updated_at=?"));
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    q.addBindValue(path);
+    q.addBindValue(clipsJson);
+    q.addBindValue(now);
+    q.addBindValue(clipsJson);
+    q.addBindValue(now);
+    if (!q.exec())
+        Logger::instance().warn(QStringLiteral("断点标签：写入失败：%1").arg(q.lastError().text()));
+}
+
+void HistoryStore::removeClips(const QString &path)
+{
+    if (!m_dbOk || path.isEmpty())
+        return;
+    QSqlQuery q(QSqlDatabase::database(QStringLiteral("history")));
+    q.prepare(QStringLiteral("DELETE FROM clips WHERE path = ?"));
+    q.addBindValue(path);
+    if (!q.exec())
+        Logger::instance().warn(QStringLiteral("断点标签：删除失败：%1").arg(q.lastError().text()));
+}
+
+bool HistoryStore::summaryTextFor(const QString &path, QString *out, qint64 *outVideoSize,
+                                  qint64 *outVideoMtime) const
+{
+    if (!m_dbOk || path.isEmpty())
+        return false;
+    QSqlQuery q(QSqlDatabase::database(QStringLiteral("history")));
+    q.prepare(QStringLiteral(
+        "SELECT summary_text, video_size, video_mtime FROM summary WHERE path = ?"));
+    q.addBindValue(path);
+    if (!q.exec() || !q.next())
+        return false;
+    if (out)
+        *out = q.value(0).toString();
+    if (outVideoSize)
+        *outVideoSize = q.value(1).toLongLong();
+    if (outVideoMtime)
+        *outVideoMtime = q.value(2).toLongLong();
+    return true;
+}
+
+void HistoryStore::setSummaryText(const QString &path, const QString &summaryText, qint64 videoSize,
+                                  qint64 videoMtime)
+{
+    if (!m_dbOk || path.isEmpty())
+        return;
+    QSqlQuery q(QSqlDatabase::database(QStringLiteral("history")));
+    q.prepare(QStringLiteral(
+        "INSERT INTO summary(path,summary_text,video_size,video_mtime,updated_at) VALUES(?,?,?,?,?) "
+        "ON CONFLICT(path) DO UPDATE SET summary_text=?, video_size=?, video_mtime=?, updated_at=?"));
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    q.addBindValue(path);
+    q.addBindValue(summaryText);
+    q.addBindValue(videoSize);
+    q.addBindValue(videoMtime);
+    q.addBindValue(now);
+    q.addBindValue(summaryText);
+    q.addBindValue(videoSize);
+    q.addBindValue(videoMtime);
+    q.addBindValue(now);
+    if (!q.exec())
+        Logger::instance().warn(QStringLiteral("内容总结：写入失败：%1").arg(q.lastError().text()));
+}
+
+void HistoryStore::removeSummary(const QString &path)
+{
+    if (!m_dbOk || path.isEmpty())
+        return;
+    QSqlQuery q(QSqlDatabase::database(QStringLiteral("history")));
+    q.prepare(QStringLiteral("DELETE FROM summary WHERE path = ?"));
+    q.addBindValue(path);
+    if (!q.exec())
+        Logger::instance().warn(QStringLiteral("内容总结：删除失败：%1").arg(q.lastError().text()));
 }
 
 void HistoryStore::shutdown()

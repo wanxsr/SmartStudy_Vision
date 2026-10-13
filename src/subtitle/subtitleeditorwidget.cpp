@@ -1,9 +1,10 @@
 #include "subtitleeditorwidget.h"
 
+#include "mediautils.h"
 #include "subtitlestore.h"
+#include "uihelpers.h"
 
 #include <QAbstractItemView>
-#include <QCheckBox>
 #include <QColor>
 #include <QComboBox>
 #include <QFileDialog>
@@ -11,10 +12,14 @@
 #include <QHeaderView>
 #include <QHBoxLayout>
 #include <QLabel>
+#include <QMenu>
 #include <QMessageBox>
+#include <QTimer>
 #include <QPushButton>
 #include <QTableWidget>
 #include <QVBoxLayout>
+#include <algorithm>
+#include <functional>
 
 namespace {
 enum Column { ColIndex = 0, ColStart, ColEnd, ColText, ColKeyword };
@@ -23,15 +28,25 @@ constexpr int kStartCol = ColStart;
 // 显示/编辑用：只到 时:分:秒，不带毫秒（内部仍按毫秒存储，保证对齐精确）
 inline QString hmsTime(qint64 ms)
 {
-    if (ms < 0)
-        ms = 0;
-    const int h = static_cast<int>(ms / 3600000);
-    const int m = static_cast<int>((ms % 3600000) / 60000);
-    const int s = static_cast<int>((ms % 60000) / 1000);
-    return QStringLiteral("%1:%2:%3")
-        .arg(h, 2, 10, QLatin1Char('0'))
-        .arg(m, 2, 10, QLatin1Char('0'))
-        .arg(s, 2, 10, QLatin1Char('0'));
+    return MediaUtils::formatHms(ms); // 统一口径：与断点/静音/进度条时间显示一致
+}
+
+// 单元格文本统一从这里生成：增量刷新的比对与写入共用同一定义，避免两处口径漂移
+QString cueCellText(const Subtitle::Cue &c, int col, int row)
+{
+    switch (col) {
+    case ColIndex:
+        return QString::number(row + 1);
+    case ColStart:
+        return hmsTime(c.start);
+    case ColEnd:
+        return hmsTime(c.end);
+    case ColText:
+        return c.text;
+    case ColKeyword:
+        return c.keywords.join(QStringLiteral("、"));
+    }
+    return QString();
 }
 }
 
@@ -40,12 +55,10 @@ SubtitleEditorWidget::SubtitleEditorWidget(QWidget *parent)
 {
     buildUi();
 
-    connect(m_highlightCheck, &QCheckBox::toggled, this, [this](bool on) {
-        // 颜色以「设置→字体」的关键词颜色为准，这里只发开关
-        emit highlightChanged(QColor(), on);
-    });
     connect(m_table, &QTableWidget::cellChanged, this, &SubtitleEditorWidget::onCellChanged);
     connect(m_table, &QTableWidget::cellDoubleClicked, this, [this](int row, int column) {
+        // 只读表（断点/静音）是"双击整行跳转"；本表的时间/文本列双击要进入编辑，
+        // 所以跳转只放在只读的序号列（右键菜单另提供增删行）
         if (column == ColIndex) {
             const QVector<Subtitle::Cue> cues = currentCues();
             if (row >= 0 && row < cues.size())
@@ -54,6 +67,29 @@ SubtitleEditorWidget::SubtitleEditorWidget(QWidget *parent)
     });
     connect(m_importBtn, &QPushButton::clicked, this, &SubtitleEditorWidget::importSrt);
     connect(m_exportBtn, &QPushButton::clicked, this, &SubtitleEditorWidget::exportSrt);
+
+    // 行右键：新增/删除字幕行（仅该视频字幕“已保存”后允许——识别/校对进行中改动会被覆盖）
+    m_table->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(m_table, &QTableWidget::customContextMenuRequested, this,
+            [this](const QPoint &pos) {
+                QTableWidgetItem *item = m_table->itemAt(pos);
+                if (item && m_table->selectionModel()->selectedRows().isEmpty())
+                    m_table->selectRow(item->row()); // 点中未选的行先单选它
+                const bool complete = !m_path.isEmpty()
+                                      && SubtitleStore::instance().isComplete(m_path);
+                QMenu menu(this);
+                QAction *addAct = menu.addAction(QStringLiteral("在此处新增字幕行"));
+                addAct->setEnabled(complete && item != nullptr);
+                QAction *delAct = menu.addAction(QStringLiteral("删除所选行"));
+                delAct->setEnabled(complete && !m_table->selectionModel()->selectedRows().isEmpty());
+                if (!complete)
+                    addAct->setToolTip(QStringLiteral("字幕识别/优化完成后才可增删行"));
+                const QAction *chosen = menu.exec(m_table->viewport()->mapToGlobal(pos));
+                if (chosen == addAct)
+                    insertRowAfter(item ? item->row() : -1);
+                else if (chosen == delAct)
+                    deleteSelectedRows();
+            });
 }
 
 void SubtitleEditorWidget::buildUi()
@@ -64,15 +100,14 @@ void SubtitleEditorWidget::buildUi()
 
     auto *top = new QHBoxLayout;
     top->setSpacing(10);
-    m_highlightCheck = new QCheckBox(QStringLiteral("关键词高亮"), this);
-    m_highlightCheck->setChecked(false);
     m_importBtn = new QPushButton(QStringLiteral("导入 SRT"), this);
     m_exportBtn = new QPushButton(QStringLiteral("导出 SRT"), this);
 
-    m_hintLabel = new QLabel(QStringLiteral("双击单元格可修改时间/文本/关键词；双击序号跳转"), this);
+    m_hintLabel = new QLabel(
+        QStringLiteral("双击单元格可修改时间/文本/关键词；双击序号跳转。填写关键词后播放即自动以高亮色显示关键词本身"),
+        this);
     m_hintLabel->setStyleSheet(QStringLiteral("color:#9E9E9E;"));
 
-    top->addWidget(m_highlightCheck);
     top->addStretch();
     top->addWidget(m_hintLabel);
     top->addStretch();
@@ -81,16 +116,14 @@ void SubtitleEditorWidget::buildUi()
     lay->addLayout(top);
 
     m_table = new QTableWidget(0, 5, this);
-    m_table->setHorizontalHeaderLabels({QStringLiteral("#"), QStringLiteral("开始"), QStringLiteral("结束"),
-                                        QStringLiteral("文本"), QStringLiteral("关键词")});
+    UiHelpers::setupTable(m_table, {QStringLiteral("#"), QStringLiteral("开始"), QStringLiteral("结束"),
+                                    QStringLiteral("文本"), QStringLiteral("关键词")},
+                          QAbstractItemView::ExtendedSelection, true); // 字幕表可编辑
     m_table->horizontalHeader()->setSectionResizeMode(ColText, QHeaderView::Stretch);
     m_table->horizontalHeader()->setSectionResizeMode(ColKeyword, QHeaderView::ResizeToContents);
     m_table->horizontalHeader()->setSectionResizeMode(ColStart, QHeaderView::ResizeToContents);
     m_table->horizontalHeader()->setSectionResizeMode(ColEnd, QHeaderView::ResizeToContents);
     m_table->horizontalHeader()->setSectionResizeMode(ColIndex, QHeaderView::ResizeToContents);
-    m_table->verticalHeader()->setVisible(false);
-    m_table->setSelectionBehavior(QAbstractItemView::SelectRows);
-    m_table->setAlternatingRowColors(true);
     lay->addWidget(m_table, 1);
 }
 
@@ -131,20 +164,41 @@ void SubtitleEditorWidget::refreshTable()
     m_loading = true;
     const QVector<Subtitle::Cue> cues = currentCues();
     m_hintLabel->setText(QStringLiteral("双击单元格可修改时间/文本/关键词；双击序号跳转"));
-    m_table->setRowCount(cues.size());
-    for (int i = 0; i < cues.size(); ++i) {
+
+    // 增量刷新：实时识别每 400ms 高频写库，而每次通常只有尾部追加少量行。
+    // 逐行比对找出第一个变化行，前缀行零改动（不重建 QTableWidgetItem），
+    // 消除长视频下数千行 × 5 列的全表重建开销
+    const int newRows = cues.size();
+    const int common = qMin(m_table->rowCount(), newRows);
+    int firstDiff = 0;
+    while (firstDiff < common) {
+        bool same = true;
+        const Subtitle::Cue &c = cues.at(firstDiff);
+        for (int col = ColIndex; col <= ColKeyword && same; ++col) {
+            const QTableWidgetItem *it = m_table->item(firstDiff, col);
+            if (!it || it->text() != cueCellText(c, col, firstDiff))
+                same = false;
+        }
+        if (!same)
+            break;
+        ++firstDiff;
+    }
+
+    m_table->setRowCount(newRows); // 行数变少时同步截断（行内容已比对过，无需逐格清）
+    for (int i = firstDiff; i < newRows; ++i) {
         const Subtitle::Cue &c = cues.at(i);
-        auto makeItem = [](const QString &text, bool editable = true) {
-            auto *it = new QTableWidgetItem(text);
-            if (!editable)
-                it->setFlags(it->flags() & ~Qt::ItemIsEditable);
-            return it;
-        };
-        m_table->setItem(i, ColIndex, makeItem(QString::number(i + 1), false));
-        m_table->setItem(i, ColStart, makeItem(hmsTime(c.start)));
-        m_table->setItem(i, ColEnd, makeItem(hmsTime(c.end)));
-        m_table->setItem(i, ColText, makeItem(c.text));
-        m_table->setItem(i, ColKeyword, makeItem(c.keywords.join(QStringLiteral("、"))));
+        for (int col = ColIndex; col <= ColKeyword; ++col) {
+            QTableWidgetItem *it = m_table->item(i, col);
+            const QString text = cueCellText(c, col, i);
+            if (!it) {
+                it = new QTableWidgetItem(text);
+                if (col == ColIndex)
+                    it->setFlags(it->flags() & ~Qt::ItemIsEditable);
+                m_table->setItem(i, col, it);
+            } else if (it->text() != text) {
+                it->setText(text); // m_loading=true 期间 onCellChanged 不动作
+            }
+        }
     }
     m_loading = false;
 }
@@ -163,8 +217,21 @@ void SubtitleEditorWidget::onCellChanged(int row, int column)
     if (!startItem || !endItem || !textItem)
         return;
 
-    cues[row].start = Subtitle::srtTimeToMs(startItem->text());
-    cues[row].end = Subtitle::srtTimeToMs(endItem->text());
+    // 时间格式校验：非法输入不再静默吞掉（曾解析成 -1 破坏时间轴排序），
+    // 回退单元格为原值并给出可见提示
+    const qint64 startMs = Subtitle::srtTimeToMs(startItem->text());
+    const qint64 endMs = Subtitle::srtTimeToMs(endItem->text());
+    if (startMs < 0 || endMs < 0) {
+        m_loading = true;
+        startItem->setText(Subtitle::msToSrtTime(cues.at(row).start));
+        endItem->setText(Subtitle::msToSrtTime(cues.at(row).end));
+        m_loading = false;
+        flashHint(QStringLiteral("时间格式应为 HH:MM:SS（如 00:03:25），已还原"));
+        return;
+    }
+
+    cues[row].start = startMs;
+    cues[row].end = endMs;
     cues[row].text = textItem->text();
 
     if (kwItem)
@@ -176,6 +243,64 @@ void SubtitleEditorWidget::onCellChanged(int row, int column)
         return;
     // 若本视频没有内容了，仍发信号让画面层清理
     emit contentChanged();
+}
+
+// 在所选行的下一行插入一条空白字幕（起始=所选行结束，2 秒长，可再编辑）
+void SubtitleEditorWidget::insertRowAfter(int row)
+{
+    if (m_path.isEmpty())
+        return;
+    QVector<Subtitle::Cue> cues = currentCues();
+    const int at = qBound(-1, row, cues.size() - 1); // -1 = 插到开头
+    const qint64 start = (at >= 0 && at < cues.size()) ? cues.at(at).end
+                                                       : (cues.isEmpty() ? 0 : cues.first().start);
+    Subtitle::Cue c;
+    c.start = qMax<qint64>(0, start);
+    c.end = c.start + 2000;
+    cues.insert(at + 1, c);
+    SubtitleStore::instance().setCues(m_path, cues);
+    refreshTable();
+    emit contentChanged();
+}
+
+// 删除当前选中的字幕行
+void SubtitleEditorWidget::deleteSelectedRows()
+{
+    if (m_path.isEmpty())
+        return;
+    const auto rows = m_table->selectionModel()->selectedRows();
+    if (rows.isEmpty())
+        return;
+    QVector<Subtitle::Cue> cues = currentCues();
+    QList<int> toRemove;
+    for (const QModelIndex &ix : rows) {
+        if (ix.row() >= 0 && ix.row() < cues.size())
+            toRemove << ix.row();
+    }
+    if (toRemove.isEmpty())
+        return;
+    std::sort(toRemove.begin(), toRemove.end(), std::greater<int>());
+    for (int r : toRemove)
+        cues.removeAt(r);
+    SubtitleStore::instance().setCues(m_path, cues);
+    refreshTable();
+    emit contentChanged();
+}
+
+// 提示行短暂变红提示错误（2.5s 后恢复灰色的常驻提示文案）
+void SubtitleEditorWidget::flashHint(const QString &message)
+{
+    m_hintLabel->setStyleSheet(QStringLiteral("color:#EF5350;"));
+    m_hintLabel->setText(message);
+    if (!m_hintResetTimer) {
+        m_hintResetTimer = new QTimer(this);
+        m_hintResetTimer->setSingleShot(true);
+        connect(m_hintResetTimer, &QTimer::timeout, this, [this]() {
+            m_hintLabel->setStyleSheet(QStringLiteral("color:#9E9E9E;"));
+            m_hintLabel->setText(QStringLiteral("双击单元格可修改时间/文本/关键词；双击序号跳转"));
+        });
+    }
+    m_hintResetTimer->start(2500);
 }
 
 void SubtitleEditorWidget::importSrt()

@@ -1,4 +1,4 @@
-// ===== 外部进程注册表：跟踪所有由本程序启动的 ffmpeg/whisper-cli/sherpa-onnx 进程。
+// ===== 外部进程注册表：跟踪所有由本程序启动的 ffmpeg/sherpa-onnx/llama-cli 等进程。
 //        用户在识别/导出过程中关闭程序时，QProcess 的子进程不会随父进程退出而终止，
 //        会变成孤儿进程继续占用 CPU —— closeEvent 里调用 killAll() 统一补杀。
 #ifndef PROCESSREGISTRY_H

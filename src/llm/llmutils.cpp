@@ -1,12 +1,25 @@
 #include "llmutils.h"
 
+#include "devroot.h"
 #include "settingsdialog.h"
 
 #include <QCoreApplication>
 #include <QDir>
+#include <QDirIterator>
+#include <QFile>
 #include <QFileInfo>
 #include <QHash>
+#include <QIODevice>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QNetworkAccessManager>
+#include <QNetworkReply>
+#include <QNetworkRequest>
 #include <QRegularExpression>
+#include <QUrl>
+
+#include <memory>
 
 namespace LlmUtils {
 
@@ -26,7 +39,180 @@ QList<QDir> llamaDirs()
     add(QDir(app).absoluteFilePath(QStringLiteral("../tools/llama")));
     add(QDir(app).absoluteFilePath(QStringLiteral("tools/llama")));
     add(QStringLiteral("tools/llama")); // 从项目根启动（开发脚本等）
+    // 兜底：源码树（编译期注入，见 devroot.h）——exe 误落任何构建目录也能找到
+    const QString dev = DevRoot::candidate(QStringLiteral("tools/llama"));
+    if (!dev.isEmpty())
+        dirs << QDir(dev);
     return dirs;
+}
+
+// tools/sherpa 的候选目录（SenseVoice 模型与 sherpa-onnx 运行时）
+QList<QDir> sherpaDirs()
+{
+    QList<QDir> dirs;
+    const QString app = QCoreApplication::applicationDirPath();
+    auto add = [&dirs](const QString &p) {
+        const QDir d(p);
+        if (d.exists())
+            dirs << d;
+    };
+    add(QDir(app).absoluteFilePath(QStringLiteral("../../tools/sherpa")));
+    add(QDir(app).absoluteFilePath(QStringLiteral("../tools/sherpa")));
+    add(QDir(app).absoluteFilePath(QStringLiteral("tools/sherpa")));
+    add(QStringLiteral("tools/sherpa"));
+    // 兜底：源码树（编译期注入，见 devroot.h）——exe 误落任何构建目录也能找到
+    const QString dev = DevRoot::candidate(QStringLiteral("tools/sherpa"));
+    if (!dev.isEmpty())
+        dirs << QDir(dev);
+    return dirs;
+}
+
+// 默认在线服务：智谱开放平台 GLM-4-Flash 的 250414 快照（免费），OpenAI 兼容 chat/completions 端点。
+// 不用裸 "glm-4-flash" 别名：实测同一份输入（猴博士.mp4 6395 字转录）两者输出质量相当，
+// 但裸别名 37~81s 抖动，快照稳定在 ~17s 且输出更紧凑——别名背后是会变的路由池。
+constexpr const char *kDefaultApiBase =
+    "https://open.bigmodel.cn/api/paas/v4/chat/completions";
+constexpr const char *kDefaultApiModel = "glm-4-flash-250414";
+
+// 共用的在线访问管理器（懒建；单例复用连接。须在 GUI 线程首次调用）
+QNetworkAccessManager *sharedNam()
+{
+    static QNetworkAccessManager *nam = nullptr;
+    if (!nam)
+        nam = new QNetworkAccessManager(qApp);
+    return nam;
+}
+
+// 发一次 chat/completions 并接好响应处理；body 为已构造完整的请求体。
+// 端点/鉴权/服务名取自 params（云端在线 API 与本地 llama-server 共用本实现）。
+// SSE 增量读取：自己累积原始字节（readyRead 消费过的数据 finished 时 readAll 拿不到），
+// 帧可能被 readyRead 从中间截断，故按空行切分、残段留到下次；
+// 一帧 SSE 都没见到（代理忽略 stream 返回普通 JSON）则走 finished 的整包解析兜底。
+QNetworkReply *postChatImpl(const QJsonObject &body, const ChatParams &params,
+                            const std::function<void(const QString &)> &ok,
+                            const std::function<void(const QString &)> &fail,
+                            const std::function<void(const QString &)> &onDelta)
+{
+    const QString service = params.serviceLabel.isEmpty() ? QStringLiteral("在线 API")
+                                                          : params.serviceLabel;
+    const QString url = params.endpoint.isEmpty() ? onlineChatEndpoint() : params.endpoint;
+    QNetworkRequest req{QUrl(url)};
+    req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
+    const QString key = params.apiKey.isEmpty() ? AppSettings::llmApiKey() : params.apiKey;
+    if (!key.isEmpty())
+        req.setRawHeader("Authorization", "Bearer " + key.toUtf8());
+    req.setTransferTimeout(params.timeoutMs);
+
+    QNetworkReply *reply =
+        sharedNam()->post(req, QJsonDocument(body).toJson(QJsonDocument::Compact));
+
+    auto raw = std::make_shared<QByteArray>();   // 全部原始字节（兜底解析要用完整包）
+    auto parsed = std::make_shared<int>(0);      // 已切帧消费到的位置
+    auto sawSse = std::make_shared<bool>(false);
+    auto text = std::make_shared<QString>();
+    auto streamErr = std::make_shared<QString>();
+
+    // 处理一帧：取出增量累加、记录错误、判断是否 SSE
+    const auto eatFrame = [sawSse, text, streamErr, onDelta](const QByteArray &frame) {
+        QString delta;
+        QString err;
+        bool done = false;
+        if (!parseSseFrame(frame, &delta, &done, &err))
+            return; // 非 SSE 帧（如兜底的整包 JSON 被切成多段）
+        *sawSse = true;
+        if (!err.isEmpty()) {
+            *streamErr = err;
+            return;
+        }
+        if (delta.isEmpty())
+            return; // 首帧只有 role、末帧 content 为空串
+        *text += delta;
+        if (onDelta)
+            onDelta(*text); // 送累积全文，消费端无需自己拼接
+    };
+
+    QObject::connect(reply, &QIODevice::readyRead, reply,
+                     [reply, raw, parsed, eatFrame]() {
+                         raw->append(reply->readAll());
+                         drainSseFrames(*raw, parsed.get(), eatFrame);
+                     });
+
+    QObject::connect(
+        reply, &QNetworkReply::finished, reply,
+        [reply, raw, parsed, eatFrame, sawSse, text, streamErr, service, ok, fail]() {
+            reply->deleteLater();
+            if (reply->error() == QNetworkReply::OperationCanceledError)
+                return; // 调用方主动 abort()：不算失败，两个回调都不触发
+
+            // 末尾可能还剩一帧没被空行收尾
+            if (*parsed < raw->size()) {
+                const QByteArray tail = raw->mid(*parsed);
+                *parsed = raw->size();
+                eatFrame(tail);
+            }
+
+            const int status =
+                reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+
+            if (*sawSse) {
+                if (!streamErr->isEmpty()) {
+                    fail(QStringLiteral("%1：%2").arg(service, *streamErr));
+                    return;
+                }
+                if (reply->error() != QNetworkReply::NoError) {
+                    fail(QStringLiteral("网络错误（流式中断）：%1").arg(reply->errorString()));
+                    return;
+                }
+                const QString out = text->trimmed();
+                if (out.isEmpty())
+                    fail(QStringLiteral("%1 返回为空").arg(service));
+                else
+                    ok(out);
+                return;
+            }
+
+            // ---- 兜底：非 SSE 响应，按整包 JSON 解析 ----
+            const QByteArray data = *raw;
+            // OpenAI 兼容错误体：{"error":{"message":"…"}}
+            const QString errMsg = QJsonDocument::fromJson(data)
+                                       .object()
+                                       .value(QStringLiteral("error"))
+                                       .toObject()
+                                       .value(QStringLiteral("message"))
+                                       .toString();
+
+            if (reply->error() != QNetworkReply::NoError) {
+                fail(status > 0
+                         ? QStringLiteral("%1 HTTP %2：%3")
+                               .arg(service).arg(status)
+                               .arg(errMsg.isEmpty() ? reply->errorString() : errMsg)
+                         : QStringLiteral("网络错误：%1").arg(reply->errorString()));
+                return;
+            }
+            if (status != 200) {
+                fail(QStringLiteral("%1 HTTP %2：%3")
+                         .arg(service).arg(status)
+                         .arg(errMsg.isEmpty() ? QStringLiteral("服务异常") : errMsg));
+                return;
+            }
+
+            const QString out = QJsonDocument::fromJson(data)
+                                    .object()
+                                    .value(QStringLiteral("choices"))
+                                    .toArray()
+                                    .at(0)
+                                    .toObject()
+                                    .value(QStringLiteral("message"))
+                                    .toObject()
+                                    .value(QStringLiteral("content"))
+                                    .toString()
+                                    .trimmed();
+            if (out.isEmpty())
+                fail(QStringLiteral("%1 返回为空").arg(service));
+            else
+                ok(out);
+        });
+    return reply;
 }
 } // namespace
 
@@ -38,7 +224,27 @@ QString locateLlamaCli()
     if (!override.isEmpty())
         return override; // 显式配置但不存在：仍返回该值，由调用方按"未就绪"处理
     for (const QDir &d : llamaDirs()) {
+        // 二进制名按平台区分（Windows 带 .exe，Linux 无扩展名）
+#ifdef Q_OS_WIN
         const QString cand = d.absoluteFilePath(QStringLiteral("llama-cli.exe"));
+#else
+        const QString cand = d.absoluteFilePath(QStringLiteral("llama-cli"));
+#endif
+        if (QFileInfo::exists(cand))
+            return cand;
+    }
+    return QString();
+}
+
+// 常驻 llama-server 的定位：与 llama-cli 同目录布局（二进制名不同）
+QString locateLlamaServer()
+{
+    for (const QDir &d : llamaDirs()) {
+#ifdef Q_OS_WIN
+        const QString cand = d.absoluteFilePath(QStringLiteral("llama-server.exe"));
+#else
+        const QString cand = d.absoluteFilePath(QStringLiteral("llama-server"));
+#endif
         if (QFileInfo::exists(cand))
             return cand;
     }
@@ -85,6 +291,58 @@ QString locateGguf(const QString &overridePath, const QStringList &priorityKeywo
     return fallback;
 }
 
+QString onlineChatEndpoint()
+{
+    QString ep = AppSettings::llmApiBase();
+    if (ep.isEmpty())
+        ep = QString::fromLatin1(kDefaultApiBase);
+    if (!ep.contains(QStringLiteral("chat/completions"))) {
+        if (ep.endsWith(QLatin1Char('/')))
+            ep += QStringLiteral("chat/completions");
+        else
+            ep += QStringLiteral("/chat/completions");
+    }
+    return ep;
+}
+
+QString onlineChatModel()
+{
+    const QString m = AppSettings::llmApiModel();
+    return m.isEmpty() ? QString::fromLatin1(kDefaultApiModel) : m;
+}
+
+QString formatDuration(qint64 totalSeconds)
+{
+    const qint64 h = totalSeconds / 3600, m = (totalSeconds % 3600) / 60, s = totalSeconds % 60;
+    if (h > 0)
+        return QStringLiteral("%1:%2:%3")
+            .arg(h).arg(m, 2, 10, QLatin1Char('0')).arg(s, 2, 10, QLatin1Char('0'));
+    return QStringLiteral("%1:%2")
+        .arg(m, 2, 10, QLatin1Char('0')).arg(s, 2, 10, QLatin1Char('0'));
+}
+
+QStringList availableGgufModels()
+{
+    QStringList out;
+    for (const QDir &d : llamaDirs())
+        for (const QString &name : d.entryList(QStringList{QStringLiteral("*.gguf")}, QDir::Files))
+            out << d.absoluteFilePath(name);
+    return out;
+}
+
+QStringList availableOnnxModels()
+{
+    QStringList out;
+    for (const QDir &d : sherpaDirs()) {
+        QDirIterator it(d.absolutePath(), QStringList{QStringLiteral("*.onnx")}, QDir::Files,
+                        QDirIterator::Subdirectories);
+        while (it.hasNext())
+            out << it.next();
+    }
+    out.removeDuplicates();
+    return out;
+}
+
 QString stripAnsi(const QString &s)
 {
     static const QRegularExpression ansiRe(QStringLiteral("\\x1b\\[[0-9;]*m"));
@@ -122,6 +380,127 @@ QVector<QString> parseNumberedLines(const QString &out, int expected)
         result[i] = it.value();
     }
     return result;
+}
+
+namespace {
+// 请求体公共字段（文本/多模态共用）
+QJsonObject baseBody(const ChatParams &params)
+{
+    QJsonObject body;
+    body.insert(QStringLiteral("model"),
+                params.model.isEmpty() ? onlineChatModel() : params.model);
+    body.insert(QStringLiteral("temperature"), params.temperature);
+    body.insert(QStringLiteral("max_tokens"), params.maxNewTokens);
+    body.insert(QStringLiteral("stream"), params.stream);
+    return body;
+}
+} // namespace
+
+QNetworkReply *postChat(const QString &prompt, const ChatParams &params,
+                        const std::function<void(const QString &)> &ok,
+                        const std::function<void(const QString &)> &fail,
+                        const std::function<void(const QString &)> &onDelta)
+{
+    QJsonObject body = baseBody(params);
+    body.insert(QStringLiteral("messages"),
+                QJsonArray{QJsonObject{{QStringLiteral("role"), QStringLiteral("user")},
+                                       {QStringLiteral("content"), prompt}}});
+    return postChatImpl(body, params, ok, fail, onDelta);
+}
+
+QNetworkReply *postVisionChat(const QString &prompt, const QStringList &jpegPaths,
+                              const ChatParams &params,
+                              const std::function<void(const QString &)> &ok,
+                              const std::function<void(const QString &)> &fail,
+                              const std::function<void(const QString &)> &onDelta)
+{
+    QJsonObject body = baseBody(params);
+    // 多模态消息：文本 + 逐帧 base64 图片（OpenAI 兼容 content 数组格式）
+    QJsonArray content;
+    content.append(QJsonObject{{QStringLiteral("type"), QStringLiteral("text")},
+                               {QStringLiteral("text"), prompt}});
+    for (const QString &jpegPath : jpegPaths) {
+        QFile img(jpegPath);
+        if (!img.open(QIODevice::ReadOnly))
+            continue;
+        content.append(
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("image_url")},
+                        {QStringLiteral("image_url"),
+                         QJsonObject{{QStringLiteral("url"),
+                                      QStringLiteral("data:image/jpeg;base64,%1")
+                                          .arg(QString::fromUtf8(img.readAll().toBase64()))}}}});
+    }
+    body.insert(QStringLiteral("messages"),
+                QJsonArray{QJsonObject{{QStringLiteral("role"), QStringLiteral("user")},
+                                       {QStringLiteral("content"), content}}});
+    return postChatImpl(body, params, ok, fail, onDelta);
+}
+
+bool parseSseFrame(const QByteArray &frame, QString *delta, bool *done, QString *error)
+{
+    if (delta)
+        delta->clear();
+    if (done)
+        *done = false;
+    if (error)
+        error->clear();
+
+    bool sawData = false;
+    const QList<QByteArray> lines = frame.split('\n');
+    for (QByteArray line : lines) {
+        line = line.trimmed(); // 顺带吃掉 CRLF 的 \r
+        if (!line.startsWith(QByteArrayLiteral("data:")))
+            continue; // 空行、: 开头的 keep-alive 注释、event: 行都跳过
+        sawData = true;
+        const QByteArray payload = line.mid(5).trimmed();
+        if (payload.isEmpty())
+            continue;
+        if (payload == QByteArrayLiteral("[DONE]")) {
+            if (done)
+                *done = true;
+            continue;
+        }
+        const QJsonObject obj = QJsonDocument::fromJson(payload).object();
+        // 帧内错误：{"error":{"message":"…"}}
+        const QString errMsg = obj.value(QStringLiteral("error"))
+                                   .toObject()
+                                   .value(QStringLiteral("message"))
+                                   .toString();
+        if (!errMsg.isEmpty()) {
+            if (error)
+                *error = errMsg;
+            continue;
+        }
+        // 首个 delta 帧只有 role、末帧 content 为空串，都取不到内容 → 留空跳过
+        const QString piece = obj.value(QStringLiteral("choices"))
+                                  .toArray()
+                                  .at(0)
+                                  .toObject()
+                                  .value(QStringLiteral("delta"))
+                                  .toObject()
+                                  .value(QStringLiteral("content"))
+                                  .toString();
+        if (delta)
+            *delta += piece;
+    }
+    return sawData;
+}
+
+int drainSseFrames(const QByteArray &buf, int *pos,
+                   const std::function<void(const QByteArray &)> &onFrame)
+{
+    if (!pos)
+        return 0;
+    int count = 0;
+    int sep = -1;
+    while ((sep = buf.indexOf(QByteArrayLiteral("\n\n"), *pos)) >= 0) {
+        const QByteArray frame = buf.mid(*pos, sep - *pos);
+        *pos = sep + 2;
+        ++count;
+        if (onFrame)
+            onFrame(frame);
+    }
+    return count;
 }
 
 } // namespace LlmUtils

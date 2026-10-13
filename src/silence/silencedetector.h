@@ -19,11 +19,7 @@ public:
     explicit SilenceDetector(QObject *parent = nullptr);
     ~SilenceDetector() override;
 
-    bool busy() const { return m_busy; }
-    QString currentPath() const { return m_path; }
-
-    // 定位 ffmpeg：环境变量 FFMPEG_BIN → PATH → 常见安装位置
-    static QString findFfmpeg();
+    // ffmpeg 定位已上移 MediaUtils（公共层，多个模块共用）
 
 public slots:
     // durationMs 用于进度百分比（≤0 则不报进度）

@@ -1,5 +1,6 @@
 #include "fontlibrary.h"
 
+#include "devroot.h"
 #include "logger.h"
 
 #include <QCoreApplication>
@@ -65,10 +66,14 @@ const QStringList &riskyLegacyFamilies()
 void load()
 {
     const QString appDir = QCoreApplication::applicationDirPath();
-    const QStringList dirs = {
+    QStringList dirs = {
         QDir(appDir).absoluteFilePath(QStringLiteral("tools/fonts")),
         QDir::fromNativeSeparators(appDir + QStringLiteral("/../../tools/fonts")),
     };
+    // 兜底：源码树（编译期注入，见 devroot.h）——exe 误落任何构建目录也能找到
+    const QString devFonts = DevRoot::candidate(QStringLiteral("tools/fonts"));
+    if (!devFonts.isEmpty())
+        dirs << devFonts;
     for (const QString &dir : dirs) {
         QDir d(dir);
         if (!d.exists())

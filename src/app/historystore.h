@@ -25,10 +25,11 @@ struct SubtitleTextRecord
     QString path;
     qint64 videoSize = 0;    // 落库时的视频文件大小（新鲜度校验）
     qint64 videoMtimeMs = 0; // 落库时的视频修改时间（新鲜度校验）
-    QString model;           // 生成引擎标识（sensevoice/whisper/mock）
+    QString model;           // 生成引擎标识（sensevoice/mock）
     QString cuesJson;        // Cue 数组 JSON（s/e/t/k）
     bool complete = false;   // 已保存 = 识别+优化都完毕
     bool recognized = false; // 识别完毕（整片覆盖完成）
+    bool polished = false;   // AI 校对已在该稿上完整跑过一轮（即使一字未改）
 };
 
 // 观看历史存储单例（QSqlDatabase 非线程安全，全程在 GUI 线程使用）
@@ -54,8 +55,21 @@ public:
     bool subtitleTextFor(const QString &path, SubtitleTextRecord *out) const;
     void setSubtitleText(const QString &path, qint64 videoSize, qint64 videoMtimeMs,
                          const QString &model, const QString &cuesJson, bool complete,
-                         bool recognized);
+                         bool recognized, bool polished);
     void removeSubtitleText(const QString &path);
+
+    // 断点标签记录（ClipStore 序列化的 JSON 字符串；upsert，移除课程时显式调 removeClips）
+    QString clipsJsonFor(const QString &path) const;
+    void setClips(const QString &path, const QString &clipsJson);
+    void removeClips(const QString &path);
+
+    // 内容总结成稿记录（云端生成后落库，随视频走；videoSize/videoMtime 做新鲜度校验）
+    bool summaryTextFor(const QString &path, QString *out, qint64 *outVideoSize,
+                        qint64 *outVideoMtime) const;
+    void setSummaryText(const QString &path, const QString &summaryText, qint64 videoSize,
+                        qint64 videoMtime);
+    void removeSummary(const QString &path);
+
     // 退出前调用：显式关闭并归还 QSqlDatabase 连接，避免 Qt 退出清理阶段挂起
     void shutdown();
 

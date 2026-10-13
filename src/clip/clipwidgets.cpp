@@ -1,137 +1,59 @@
 #include "clipwidgets.h"
 
 #include "clipstore.h"
+#include "settingsdialog.h" // AppSettings::clipMarkerColor（手动断点展示色）
+#include "uihelpers.h"
 #include "logger.h"
 
-#include <QCheckBox>
 #include <QHBoxLayout>
 #include <QHeaderView>
-#include <QIcon>
-#include <QKeyEvent>
+#include <QInputDialog>
 #include <QLabel>
 #include <QLineEdit>
-#include <QListWidget>
 #include <QMenu>
 #include <QMouseEvent>
-#include <QPainter>
-#include <QPushButton>
+#include <QToolButton>
 #include <QTableWidget>
 #include <QVBoxLayout>
 
 #include <algorithm>
-
-// ============================ 圆点图标 ============================
-namespace {
-
-QPixmap dotPixmap(const QColor &color)
-{
-    QPixmap pm(12, 12);
-    pm.fill(Qt::transparent);
-    QPainter p(&pm);
-    p.setRenderHint(QPainter::Antialiasing);
-    p.setBrush(color);
-    p.setPen(Qt::NoPen);
-    p.drawEllipse(1, 1, 10, 10);
-    return pm;
-}
-
-} // namespace
-
-// ============================ ClipListPanel ============================
-ClipListPanel::ClipListPanel(QWidget *parent)
-    : QWidget(parent)
-{
-    auto *lay = new QVBoxLayout(this);
-    lay->setContentsMargins(6, 6, 6, 6);
-
-    auto *title = new QLabel(QStringLiteral("当前视频的断点（双击跳转，右键管理）"), this);
-    title->setStyleSheet(QStringLiteral("color:#9E9E9E;"));
-    lay->addWidget(title);
-
-    m_list = new QListWidget(this);
-    m_list->setContextMenuPolicy(Qt::CustomContextMenu);
-    lay->addWidget(m_list, 1);
-
-    connect(m_list, &QListWidget::itemDoubleClicked, this, [this](QListWidgetItem *item) {
-        if (!item)
-            return;
-        emit jumpRequested(item->data(Qt::UserRole).toLongLong());
-    });
-    connect(m_list, &QListWidget::customContextMenuRequested, this, [this](const QPoint &pos) {
-        QListWidgetItem *item = m_list->itemAt(pos);
-        QMenu menu(this);
-        QAction *jump = menu.addAction(QStringLiteral("跳到该断点"));
-        QAction *del = menu.addAction(QStringLiteral("删除该断点"));
-        menu.addSeparator();
-        QAction *clear = menu.addAction(QStringLiteral("清空当前视频断点"));
-        if (!item)
-            jump->setEnabled(false);
-        QAction *chosen = menu.exec(m_list->viewport()->mapToGlobal(pos));
-        if (!chosen)
-            return;
-        if (chosen == jump && item)
-            emit jumpRequested(item->data(Qt::UserRole).toLongLong());
-        else if (chosen == del && item)
-            emit deleteRequested(item->data(Qt::UserRole + 1).toInt());
-        else if (chosen == clear)
-            emit clearRequested();
-    });
-
-    connect(&ClipStore::instance(), &ClipStore::clipsChanged, this, [this](const QString &path) {
-        if (path == m_path)
-            reload();
-    });
-}
-
-void ClipListPanel::setVideoPath(const QString &path)
-{
-    m_path = path;
-    reload();
-}
-
-void ClipListPanel::reload()
-{
-    m_list->clear();
-    if (m_path.isEmpty())
-        return;
-    const QVector<Clip> clips = ClipStore::instance().clips(m_path);
-    for (int i = 0; i < clips.size(); ++i) {
-        const Clip &c = clips.at(i);
-        QString text = clipHms(c.start);
-        if (c.isRange())
-            text += QStringLiteral(" ~ ") + clipHms(c.end);
-        text += QStringLiteral("   ") + c.label;
-        auto *item = new QListWidgetItem(dotPixmap(c.typeColor()), text, m_list);
-        item->setData(Qt::UserRole, static_cast<qlonglong>(c.start));
-        item->setData(Qt::UserRole + 1, i);
-        item->setToolTip(QStringLiteral("%1断点 · %2").arg(c.typeName(), c.label));
-    }
-    m_list->setCurrentRow(0);
-}
 
 // ============================ ClipManagerWidget ============================
 ClipManagerWidget::ClipManagerWidget(QWidget *parent)
     : QWidget(parent)
 {
     auto *lay = new QVBoxLayout(this);
-    lay->setContentsMargins(6, 6, 6, 6);
-    lay->setSpacing(6);
+    // 控件行压到最矮：断点面板以表格为主，顶部一行只留必要入口
+    lay->setContentsMargins(4, 4, 4, 4);
+    lay->setSpacing(4);
 
-    // 第一行：手动添加断点（在关键词输入框左边）+ 关键词检测
+    // 单行控件：关键词/关注点输入 + 任务下拉（检测断点的入口已收敛：手动添加=工具栏，
+    // 检测/AI 任务=下拉选项）
     auto *row1 = new QHBoxLayout;
-    m_btnAdd = new QPushButton(QStringLiteral("＋ 在当前时刻添加断点"), this);
-    m_btnAdd->setToolTip(QStringLiteral("把播放头当前位置记为一个手动断点"));
-    row1->addWidget(m_btnAdd);
-    row1->addWidget(new QLabel(QStringLiteral("关键词:"), this));
+    row1->setSpacing(4);
+    const int compactH = 22; // 比默认按钮矮一截，把空间留给表格
     m_keywordEdit = new QLineEdit(this);
-    m_keywordEdit->setPlaceholderText(QStringLiteral("多个词用空格/逗号分隔，如：重点 公式 总结"));
+    m_keywordEdit->setPlaceholderText(QStringLiteral("关键词/关注点（空格分隔，留空=段落切分）"));
+    m_keywordEdit->setFixedHeight(compactH);
     row1->addWidget(m_keywordEdit, 1);
-    auto *btnDetect = new QPushButton(QStringLiteral("从字幕检测断点"), this);
-    btnDetect->setToolTip(QStringLiteral("在当前视频字幕中找含关键词的句子作为断点；关键词留空=按段落空档自动切分"));
-    row1->addWidget(btnDetect);
-    m_btnAiLabel = new QPushButton(QStringLiteral("AI 打关键词"), this);
-    m_btnAiLabel->setToolTip(QStringLiteral("用本地大模型为已有断点生成主题关键词标签（需先有字幕与本地模型）"));
-    row1->addWidget(m_btnAiLabel);
+
+    // 任务下拉：检测类任务统一收进菜单（面板只留一个入口，界面更干净）
+    auto *taskBtn = new QToolButton(this);
+    taskBtn->setText(QStringLiteral("检测任务"));
+    taskBtn->setPopupMode(QToolButton::InstantPopup);
+    taskBtn->setFixedHeight(compactH);
+    taskBtn->setToolTip(QStringLiteral(
+        "「关键词/段落检测」：在字幕里找含关键词的句子打标签（同一话题连续提及只记一次），"
+        "输入框留空=按段落空档自动切分；"
+        "「AI 自动标签」：云端大模型自动找关键位置并起名（需在线 API Key），"
+        "输入框内容作为关注点。重跑会替换上一次检测结果，手动标签保留"));
+    auto *taskMenu = new QMenu(taskBtn);
+    taskMenu->addAction(QStringLiteral("关键词/段落检测"), this,
+                        [this]() { emit keywordDetectRequested(m_keywordEdit->text()); });
+    taskMenu->addAction(QStringLiteral("AI 自动标签"), this,
+                        [this]() { emit aiClipRequested(m_keywordEdit->text()); });
+    taskBtn->setMenu(taskMenu);
+    row1->addWidget(taskBtn);
     lay->addLayout(row1);
 
     // 表格（跳转/删除/清空已移到表格行的右键菜单）
@@ -142,18 +64,24 @@ ClipManagerWidget::ClipManagerWidget(QWidget *parent)
             [this](const QPoint &pos) {
                 QTableWidgetItem *item = m_table->itemAt(pos);
                 QMenu menu(this);
-                QAction *jumpAct = menu.addAction(QStringLiteral("跳到该断点"));
+                QAction *jumpAct = menu.addAction(QStringLiteral("跳到该标签"));
                 jumpAct->setEnabled(item != nullptr);
-                QAction *delAct = menu.addAction(QStringLiteral("删除所选断点"));
+                QAction *renameAct = menu.addAction(QStringLiteral("重命名该标签（或双击标签列）"));
+                renameAct->setEnabled(item != nullptr);
+                QAction *delAct = menu.addAction(QStringLiteral("删除所选标签"));
                 delAct->setEnabled(item != nullptr);
                 menu.addSeparator();
-                QAction *clearAct = menu.addAction(QStringLiteral("清空全部断点"));
+                QAction *clearAct = menu.addAction(QStringLiteral("清空全部标签"));
                 clearAct->setEnabled(!m_path.isEmpty() && m_table->rowCount() > 0);
                 const QAction *chosen = menu.exec(m_table->viewport()->mapToGlobal(pos));
                 if (!chosen)
                     return;
                 if (chosen == jumpAct && item) {
-                    emit jumpRequested(item->data(Qt::UserRole).toLongLong());
+                    // 跳转时间存在「位置」列(0)的 UserRole；点中其他列时取同行位置列
+                    QTableWidgetItem *posIt = m_table->item(item->row(), 0);
+                    emit jumpRequested(posIt ? posIt->data(Qt::UserRole).toLongLong() : 0);
+                } else if (chosen == renameAct && item) {
+                    renameClipAt(item->row());
                 } else if (chosen == delAct) {
                     if (m_path.isEmpty())
                         return;
@@ -182,13 +110,6 @@ ClipManagerWidget::ClipManagerWidget(QWidget *parent)
                 }
             });
 
-    connect(m_btnAdd, &QPushButton::clicked, this, [this]() { emit manualAddRequested(); });
-    connect(btnDetect, &QPushButton::clicked, this,
-            [this]() { emit keywordDetectRequested(m_keywordEdit->text()); });
-    connect(m_keywordEdit, &QLineEdit::returnPressed, this,
-            [this]() { emit keywordDetectRequested(m_keywordEdit->text()); });
-    connect(m_btnAiLabel, &QPushButton::clicked, this, [this]() { emit aiLabelRequested(); });
-
     connect(&ClipStore::instance(), &ClipStore::clipsChanged, this, [this](const QString &path) {
         if (path == m_path)
             populate();
@@ -200,21 +121,37 @@ ClipManagerWidget::ClipManagerWidget(QWidget *parent)
 
 QTableWidget *ClipManagerWidget::makeTable()
 {
-    auto *table = new QTableWidget(0, 4, this);
+    // 只显示三列：位置（跳转用）/ 类型 / 标签（为什么记这个断点；双击可就地改名）
+    auto *table = new QTableWidget(0, 3, this);
     table->setObjectName(QStringLiteral("clipTable"));
-    table->setHorizontalHeaderLabels({QStringLiteral("类型"), QStringLiteral("标签"),
-                                      QStringLiteral("开始"), QStringLiteral("结束")});
-    table->verticalHeader()->setVisible(false);
-    table->setEditTriggers(QAbstractItemView::NoEditTriggers);
-    table->setSelectionBehavior(QAbstractItemView::SelectRows);
-    table->setSelectionMode(QAbstractItemView::ExtendedSelection);
-    table->setAlternatingRowColors(true);
-    table->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
+    UiHelpers::setupTable(table, {QStringLiteral("位置"), QStringLiteral("类型"),
+                                  QStringLiteral("标签")});
+    table->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Stretch);
     table->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
-    table->horizontalHeader()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
-    table->horizontalHeader()->setSectionResizeMode(3, QHeaderView::ResizeToContents);
+    table->horizontalHeader()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
     connect(table, &QTableWidget::cellDoubleClicked, this,
             &ClipManagerWidget::onCellDoubleClicked);
+    // 标签就地编辑写回（populate 期间 m_selfUpdate 守卫防反馈回路）
+    connect(table, &QTableWidget::itemChanged, this, [this](QTableWidgetItem *item) {
+        if (m_selfUpdate || item->column() != 2 || m_path.isEmpty())
+            return;
+        const int row = item->row();
+        QVector<Clip> list = ClipStore::instance().clips(m_path);
+        if (row < 0 || row >= list.size())
+            return;
+        QString label = item->text().trimmed();
+        if (label.isEmpty())
+            label = QStringLiteral("无"); // 用户清空 → 回落默认
+        if (label == list.at(row).label)
+            return;
+        list[row].label = label;
+        m_selfUpdate = true;
+        ClipStore::instance().setClips(m_path, list); // clipsChanged → populate（被守卫跳过）→ 此处自行还原
+        m_table->item(row, 2)->setText(label);        // 显示规范化后的文本（如回落"无"）
+        m_selfUpdate = false;
+        Logger::instance().info(QStringLiteral("断点管理：标签就地修改 @ %1 → %2")
+                                    .arg(clipHms(list.at(row).start), label));
+    });
     return table;
 }
 
@@ -229,8 +166,10 @@ void ClipManagerWidget::setVideoPath(const QString &path)
 
 void ClipManagerWidget::populate()
 {
+    m_selfUpdate = true; // 行构建期间的 itemChanged 是程序写入，不是用户编辑
     m_table->setRowCount(0);
     if (m_path.isEmpty()) {
+        m_selfUpdate = false;
         refreshEnabled();
         return;
     }
@@ -238,35 +177,58 @@ void ClipManagerWidget::populate()
     m_table->setRowCount(clips.size());
     for (int i = 0; i < clips.size(); ++i) {
         const Clip &c = clips.at(i);
+        // 位置（UserRole=开始毫秒，双击/右键跳转都取这）
+        auto *posItem = new QTableWidgetItem(clipHms(c.start));
+        posItem->setData(Qt::UserRole, static_cast<qlonglong>(c.start));
+        posItem->setTextAlignment(Qt::AlignCenter);
         auto *typeItem = new QTableWidgetItem(c.typeName());
-        typeItem->setForeground(c.typeColor());
+        typeItem->setForeground(clipDisplayColor(c, AppSettings::clipMarkerColor())); // 与进度条标记同色
         typeItem->setTextAlignment(Qt::AlignCenter);
+        // 标签（为什么记这个断点）：AI/关键词检测自动命名；手动=添加时输入（默认"无"）；双击就地改
         auto *labelItem = new QTableWidgetItem(c.label);
-        auto *startItem = new QTableWidgetItem(clipHms(c.start));
-        startItem->setData(Qt::UserRole, static_cast<qlonglong>(c.start));
-        auto *endItem = new QTableWidgetItem(c.isRange() ? clipHms(c.end) : QStringLiteral("—"));
-        endItem->setData(Qt::UserRole, static_cast<qlonglong>(c.end));
-        m_table->setItem(i, 0, typeItem);
-        m_table->setItem(i, 1, labelItem);
-        m_table->setItem(i, 2, startItem);
-        m_table->setItem(i, 3, endItem);
+        m_table->setItem(i, 0, posItem);
+        m_table->setItem(i, 1, typeItem);
+        m_table->setItem(i, 2, labelItem);
     }
     m_table->setCurrentCell(0, 0);
+    m_selfUpdate = false;
     refreshEnabled();
 }
 
 void ClipManagerWidget::refreshEnabled()
 {
     const bool hasVideo = !m_path.isEmpty();
-    m_btnAdd->setEnabled(hasVideo);
-    m_btnAiLabel->setEnabled(hasVideo);
     m_table->setEnabled(hasVideo);
 }
 
 void ClipManagerWidget::onCellDoubleClicked(int row, int col)
 {
-    Q_UNUSED(col);
-    QTableWidgetItem *it = m_table->item(row, 2);
+    if (col == 2) {
+        // 双击标签 = 就地编辑（全局 NoEditTriggers 下显式开编辑器；其他列双击=跳转）
+        if (QTableWidgetItem *it = m_table->item(row, 2))
+            m_table->editItem(it);
+        return;
+    }
+    QTableWidgetItem *it = m_table->item(row, 0);
     if (it)
         emit jumpRequested(it->data(Qt::UserRole).toLongLong());
+}
+
+void ClipManagerWidget::renameClipAt(int row)
+{
+    if (m_path.isEmpty() || row < 0 || row >= m_table->rowCount())
+        return;
+    QVector<Clip> list = ClipStore::instance().clips(m_path);
+    if (row >= list.size())
+        return;
+    bool ok = false;
+    const QString text = QInputDialog::getText(
+        this, QStringLiteral("重命名标签"), QStringLiteral("标签："),
+        QLineEdit::Normal, list.at(row).label, &ok);
+    if (!ok || text.trimmed().isEmpty())
+        return;
+    list[row].label = text.trimmed();
+    ClipStore::instance().setClips(m_path, list);
+    Logger::instance().info(QStringLiteral("断点管理：重命名 %1 → %2")
+                                .arg(clipHms(list.at(row).start), list.at(row).label));
 }

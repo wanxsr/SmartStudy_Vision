@@ -2,6 +2,7 @@
 
 #include "clipstore.h" // clipHms
 #include "silencestore.h"
+#include "uihelpers.h"
 
 #include <QCheckBox>
 #include <QHBoxLayout>
@@ -32,12 +33,9 @@ SilencePanelWidget::SilencePanelWidget(QWidget *parent)
     lay->addLayout(row1);
 
     m_table = new QTableWidget(0, 3, this);
-    m_table->setHorizontalHeaderLabels({QStringLiteral("开始"), QStringLiteral("结束"),
-                                        QStringLiteral("时长")});
-    m_table->verticalHeader()->setVisible(false);
-    m_table->setEditTriggers(QAbstractItemView::NoEditTriggers);
-    m_table->setSelectionBehavior(QAbstractItemView::SelectRows);
-    m_table->setAlternatingRowColors(true);
+    UiHelpers::setupTable(m_table, {QStringLiteral("开始"), QStringLiteral("结束"),
+                                    QStringLiteral("时长")},
+                          QAbstractItemView::SingleSelection);
     m_table->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
     // 跳转/清空已移到表格行的右键菜单
     m_table->setContextMenuPolicy(Qt::CustomContextMenu);
@@ -65,6 +63,7 @@ SilencePanelWidget::SilencePanelWidget(QWidget *parent)
     connect(m_autoSkipChk, &QCheckBox::toggled, this,
             [this](bool on) { emit autoSkipToggled(on); });
     connect(m_table, &QTableWidget::cellDoubleClicked, this, [this](int row, int) {
+        // 整行双击跳转：时间存于首列 UserRole，列位置无关（与断点表交互一致）
         QTableWidgetItem *it = m_table->item(row, 0);
         if (it)
             emit jumpRequested(it->data(Qt::UserRole).toLongLong());
@@ -83,21 +82,9 @@ void SilencePanelWidget::setVideoPath(const QString &path)
 {
     m_path = path;
     m_autoSkipChk->setEnabled(!path.isEmpty());
+    // 与断点面板同口径：无视频时「分析」不可点，而不是点了再报错
+    m_btnAnalyze->setEnabled(!path.isEmpty());
     reload();
-}
-
-void SilencePanelWidget::setAnalyzing(bool on)
-{
-    m_analyzing = on;
-    m_btnAnalyze->setText(on ? QStringLiteral("正在分析…") : QStringLiteral("分析当前视频静音"));
-    m_btnAnalyze->setEnabled(!on && !m_path.isEmpty());
-    if (on)
-        m_info->setText(QStringLiteral("分析中，请稍候…"));
-}
-
-bool SilencePanelWidget::autoSkip() const
-{
-    return m_autoSkipChk->isChecked();
 }
 
 void SilencePanelWidget::setAutoSkip(bool on)
@@ -133,6 +120,4 @@ void SilencePanelWidget::reload()
                                      : QStringLiteral("共 %1 段静音，合计约 %2 秒")
                                            .arg(ranges.size())
                                            .arg(static_cast<double>(total) / 1000.0, 0, 'f', 1));
-    if (!m_path.isEmpty())
-        m_btnAnalyze->setEnabled(!m_analyzing);
 }

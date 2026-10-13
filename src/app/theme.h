@@ -2,16 +2,20 @@
 #ifndef THEME_H
 #define THEME_H
 
+#include <QColor>
 #include <QString>
 
 namespace Theme {
 
-inline const QString kWindowBg    = QStringLiteral("#2D2D2D"); // 主窗口背景
-inline const QString kDarkBg      = QStringLiteral("#1A1A1A"); // 视频/左列背景
-inline const QString kAccent      = QStringLiteral("#4A90D9"); // 强调/开关按下
-inline const QString kClipMark    = QStringLiteral("#FFD700"); // 断点金色
-inline const QString kText        = QStringLiteral("#E6E6E6");
-inline const QString kTextDim     = QStringLiteral("#9E9E9E");
+// 语义状态色：任务队列/课程列表/播放器全屏层等共用一套，
+// 避免同一含义出现两种颜色（此前"失败"就有 #EF5350 与 #FF5A5A 两套）。
+inline QColor colorAccent()  { return QColor(QStringLiteral("#4A90D9")); } // 全局强调色
+inline QColor colorSuccess() { return QColor(QStringLiteral("#66BB6A")); } // 成功
+inline QColor colorDanger()  { return QColor(QStringLiteral("#EF5350")); } // 失败
+inline QColor colorWarning() { return QColor(QStringLiteral("#FFB74D")); } // 已取消/告警
+inline QColor colorPending() { return QColor(QStringLiteral("#FFB020")); } // 进行中
+inline QColor colorHint()    { return QColor(QStringLiteral("#9E9E9E")); } // 次要说明文字
+inline QColor colorGold()    { return QColor(QStringLiteral("#FFD700")); } // 断点标记默认金
 
 inline QString appStylesheet()
 {
@@ -131,6 +135,17 @@ QStatusBar { background: #333333; color: #BBBBBB; }
     font-size: 12px;
 }
 #placeholderTitle { color: #9E9E9E; font-size: 14px; }
+
+/* ---- 右栏浮层面板（#rightPanel）紧凑化：行高/内距收紧，同屏多信息 ---- */
+#rightPanel QTabWidget::pane { border: 1px solid #555555; border-top: none; }
+/* 标签水平 padding 22×2（2026-09-29 用户要求每标签再加宽 10px；改这里必须同步
+   panelFittedWidth 的"文本+47"公式，否则面板贴合宽算错） */
+#rightPanel QTabBar::tab { padding: 3px 22px; margin-right: 1px; }
+#rightPanel QTableWidget::item, #rightPanel QTreeWidget::item,
+#rightPanel QListWidget::item { padding: 0px 4px; }
+#rightPanel QTableWidget { gridline-color: #333333; }
+#rightPanel QHeaderView::section { padding: 2px 6px; font-size: 12px; }
+#rightPanel { border-left: 1px solid #555555; }
 )");
 }
 

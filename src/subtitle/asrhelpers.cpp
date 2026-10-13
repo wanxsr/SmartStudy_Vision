@@ -1,5 +1,7 @@
 #include "asrhelpers.h"
 
+#include "mediautils.h"
+
 #include "logger.h"
 #include "processregistry.h"
 #include "silencedetector.h"
@@ -19,21 +21,10 @@ namespace {
 // 16kHz 16bit 单声道 → 每秒 32000 字节（wav 头 ~44B 忽略）
 constexpr qint64 kBytesPerSec = 32000;
 
-// 缓存键：路径+大小+mtime 的哈希，媒体文件变了缓存自动失效
-QString cacheKey(const QString &mediaPath)
-{
-    const QFileInfo fi(mediaPath);
-    const QString basis = QStringLiteral("%1|%2|%3")
-                              .arg(fi.absoluteFilePath())
-                              .arg(fi.size())
-                              .arg(fi.lastModified().toMSecsSinceEpoch());
-    return QString::fromUtf8(
-        QCryptographicHash::hash(basis.toUtf8(), QCryptographicHash::Md5).toHex().left(16));
-}
-
 QString cachePath(const QString &mediaPath)
 {
-    return QDir::temp().filePath(QStringLiteral("ssv_asr_cache_%1.wav").arg(cacheKey(mediaPath)));
+    return QDir::temp().filePath(
+        QStringLiteral("ssv_asr_cache_%1.wav").arg(MediaUtils::cacheKey(mediaPath)));
 }
 
 // 缓存完整性：大小必须接近"时长×码率"（90% 下限），半截文件一律视为无效
@@ -48,9 +39,26 @@ bool cacheValid(const QString &wav, qint64 durationMs)
 }
 } // namespace
 
+bool hasAudioStream(const QString &mediaPath, const QString &ffmpeg)
+{
+    if (ffmpeg.isEmpty() || mediaPath.isEmpty())
+        return true; // 无 ffmpeg 无从判断：放行，让切片路径给出具体错误
+    QProcess p;
+    p.start(ffmpeg, {QStringLiteral("-hide_banner"), QStringLiteral("-i"), mediaPath});
+    if (!p.waitForFinished(10000)) {
+        p.kill();
+        return true;
+    }
+    // ffmpeg -i 把媒体信息打到 stderr，音频流形如 "Stream #0:1(...): Audio: aac ..."
+    const QString err = QString::fromLocal8Bit(p.readAllStandardError());
+    static const QRegularExpression audioRe(
+        QStringLiteral("Stream #\\d+:\\d+.*: Audio:"));
+    return audioRe.match(err).hasMatch();
+}
+
 QString ensureCachedWav(const QString &mediaPath, qint64 durationMs)
 {
-    const QString ff = SilenceDetector::findFfmpeg();
+    const QString ff = MediaUtils::findFfmpeg();
     if (ff.isEmpty() || mediaPath.isEmpty())
         return {};
     const QString wav = cachePath(mediaPath);
@@ -158,17 +166,18 @@ QString sliceWindow(const QString &sourcePath, qint64 startMs, qint64 durationMs
 }
 
 QVector<QPair<double, double>> speechSpansOfAudio(const QString &audioPath,
-                                                  const QString &ffmpeg)
+                                                  const QString &ffmpeg, double noiseDb)
 {
     QVector<QPair<double, double>> speech;
     if (ffmpeg.isEmpty() || audioPath.isEmpty())
         return speech;
-    // silencedetect 输出走 stderr；-30dB/0.5s 只排除明显的音乐/静音段，避免误伤弱人声
+    // 门限只排除明显的音乐/静音段，避免误伤弱人声；档位见设置「人声判定灵敏度」
     QProcess p;
     p.setProcessChannelMode(QProcess::MergedChannels);
     p.start(ffmpeg, {QStringLiteral("-hide_banner"), QStringLiteral("-nostats"),
                      QStringLiteral("-i"), audioPath,
-                     QStringLiteral("-af"), QStringLiteral("silencedetect=noise=-30dB:d=0.5"),
+                     QStringLiteral("-af"),
+                     QStringLiteral("silencedetect=noise=%1dB:d=0.5").arg(noiseDb),
                      QStringLiteral("-f"), QStringLiteral("null"), QStringLiteral("-")});
     ProcessRegistry::add(&p);
     if (!p.waitForFinished(60000)) {

@@ -1,16 +1,15 @@
-// ===== 内容总结面板 =====
-//        只做展示层：把当前视频字幕交给本地 LLM 生成结构化笔记，结果由主窗口/任务队列
-//        完成后再回填此处（绘制、复制/导出、时间戳跳转）。生成器移到 TaskManager，
-//        这样“内容总结”也成为任务队列里可见的一条操作，且能等该视频字幕识别完整再执行。
+// ===== 内容总结面板（纯展示视图）=====
+//        总结 = Markdown 渲染视图（时间戳/链接可点），与知识文档同源渲染。
+//        生成入口已收敛到左侧 AI 对话（说「生成内容总结」即可）——本面板不再放
+//        生成/编辑按钮（2026-10-08 用户定案：控件全删，对话即交互）。
+//        生成中/完成/失败状态由主窗口 setGenerating/presentResult/presentError 驱动。
 #ifndef VIDEOSUMMARYWIDGET_H
 #define VIDEOSUMMARYWIDGET_H
 
 #include <QString>
 #include <QWidget>
 
-class QCheckBox;
 class QLabel;
-class QPushButton;
 class QTextBrowser;
 
 class VideoSummaryWidget : public QWidget
@@ -22,33 +21,32 @@ public:
     QString videoPath() const { return m_path; }
     // 绑定视频（切换视频时调用）；durationMs<=0 表示未知。会清空上一份总结。
     void setVideo(const QString &path, qint64 durationMs);
-    // 生成中/排队中：禁用「生成总结」并显示状态（由主窗口驱动）
+    // 生成中/排队中：显示状态（由主窗口驱动）
     void setGenerating(bool busy, const QString &info);
     // 总结结果/失败回填（由主窗口在任务结束时调用）
     void presentResult(const QString &markdown);
+    // 流式增量（已累积到当前的全文）：渲染视图贴底跟随，节流由调用方（TaskManager 400ms）保证
+    void presentPartial(const QString &markdown);
     void presentError(const QString &reason);
 
 signals:
-    void generateRequested(const QString &path, bool withFrames); // 点「生成总结」→ 主窗口入任务队列（withFrames=附断点画面）
-    void seekRequested(qint64 ms);
+    // 点击 [时间戳] → 跳到该时刻（渲染视图锚点）
+    void seekRequested(qint64 startMs);
 
 private:
     void buildUi();
-    void renderMarkdown(const QString &raw);
+    void renderCurrent(); // m_savedText/流式文本 → MdRender 渲染
     void updateCoverage(); // 已识别字幕覆盖时长 vs 总时长
-    static QString toSummaryHtml(const QString &raw);
 
     QLabel *m_title = nullptr;
     QLabel *m_coverage = nullptr;
-    QTextBrowser *m_view = nullptr;
+    QTextBrowser *m_view = nullptr; // 内容区（Markdown 渲染；时间戳锚点可点）
     QLabel *m_status = nullptr;
-    QPushButton *m_genBtn = nullptr;
-    QCheckBox *m_framesChk = nullptr;   // 结合断点画面（用户自设断点处截图）
-    QPushButton *m_copyBtn = nullptr;
-    QPushButton *m_exportBtn = nullptr;
+
     QString m_path;
     qint64 m_durationMs = 0;
-    QString m_plainCache; // 最近一次总结的纯文本（复制/导出用）
+    QString m_savedText;  // 库内成稿（= 当前渲染的内容基线）
+    QString m_streamText; // 流式中的半成品（渲染用；成功/失败归宿见 presentResult/presentError）
 };
 
 #endif // VIDEOSUMMARYWIDGET_H

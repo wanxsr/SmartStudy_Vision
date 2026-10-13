@@ -3,7 +3,7 @@
 #include "asrhelpers.h"
 #include "logger.h"
 #include "subtitlestore.h"
-#include "whisperengine.h"
+#include "asrengine.h"
 
 #include <QFileInfo>
 #include <QtConcurrent>
@@ -47,12 +47,27 @@ void LiveSubtitleController::startFor(const QString &path, qint64 playheadMs,
         return;
     }
     stop();
+    // 引擎就绪预检：模型/CLI 不齐时此前会照常起会话，每个窗口空转失败一次、
+    // 无限重试刷屏（用户看到"一直识别中但永远没字幕"）。这里一次性快速失败，
+    // 给出明确的修复指引；手动重新生成（engineReady 恢复后）不受影响。
+    QString why;
+    if (!asrEngineReady(&why)) {
+        Logger::instance().warn(QStringLiteral("实时字幕：识别引擎未就绪（%1），已停止识别：%2")
+                                    .arg(why, QFileInfo(path).fileName()));
+        m_path = path;
+        m_active = false;
+        emit recognitionFailed(path,
+                               QStringLiteral("识别引擎未就绪：%1（请在 设置→引擎 检查模型路径）")
+                                   .arg(why));
+        return;
+    }
     m_path = path;
     m_durationMs = durationMs;
     m_active = true;
     m_nextStartMs = 0;
     m_covered.clear();
     m_emptyRuns = 0;
+    m_anyCues = false; // 全程零条字幕时 chainNext 要报失败而不是"识别完整"
     m_pushClock.start();
     // 断点续识别：存储里已有上次识别的部分字幕 → 由字幕条推导已覆盖区间，
     // chainNext 会自动跳过这些区间、只补未识别的部分（重复打开不再从头识别）
@@ -172,7 +187,7 @@ void LiveSubtitleController::recognizeFrom(qint64 anchorMs)
                           .arg((start + len) / 1000));
 
     // 每窗口独立引擎实例：重锚时直接弃用旧的，避免与新窗口互相打断
-    std::shared_ptr<WhisperEngine> engine(createWhisperEngine());
+    std::shared_ptr<AsrEngine> engine(createAsrEngine());
     m_engine = engine;
     engine->resetCancel();
 
@@ -214,6 +229,7 @@ void LiveSubtitleController::onWindowFinished(int gen, const QString &path, qint
 
     if (!cues.isEmpty()) {
         m_emptyRuns = 0;
+        m_anyCues = true;
         flushPending(true); // 先把窗口内逐条缓存一并落盘
         mergeIntoStore(cues, winStart, winEnd);
         markCovered(winStart, winEnd);
@@ -242,6 +258,17 @@ void LiveSubtitleController::chainNext()
     if (next < 0)
         next = nextUncoveredFrom(0);
     if (next < 0) {
+        if (!m_anyCues) {
+            // 全片覆盖完毕但一条字幕都没有：这是失败不是完成。不置 recognized，
+            // 让视频保持可重试（调门限/补引擎文件后重开即可再识别）
+            const QString reason = QStringLiteral(
+                "未识别到任何人声（可能无音轨、纯音乐或音量过低，也可能是引擎异常）");
+            Logger::instance().warn(QStringLiteral("实时字幕：整片零字幕：%1（详见日志）")
+                                        .arg(QFileInfo(m_path).fileName()));
+            emit stateChanged(QStringLiteral("识别失败：%1").arg(reason));
+            emit recognitionFailed(m_path, reason);
+            return;
+        }
         emit stateChanged(QStringLiteral("本视频字幕已识别完整"));
         Logger::instance().info(QStringLiteral("实时字幕：已覆盖全片 %1")
                                     .arg(QFileInfo(m_path).fileName()));
@@ -294,16 +321,34 @@ void LiveSubtitleController::mergeIntoStore(const QVector<Subtitle::Cue> &incomi
                                             qint64 winStart, qint64 winEnd)
 {
     QVector<Subtitle::Cue> all = SubtitleStore::instance().cues(m_path);
-    // 丢掉落在本窗口内的旧条目（含窗口前 1s 缓冲区），避免窗口重识别后出现重复
-    all.erase(std::remove_if(all.begin(), all.end(),
-                             [winStart, winEnd](const Subtitle::Cue &c) {
-                                 return c.start >= winStart - 1000 && c.start < winEnd;
-                             }),
-              all.end());
-    for (const Subtitle::Cue &c : incoming)
-        all.append(c);
-    std::sort(all.begin(), all.end(),
-              [](const Subtitle::Cue &a, const Subtitle::Cue &b) { return a.start < b.start; });
+    // 丢掉落在本窗口内的旧条目（含窗口前 1s 缓冲区），避免窗口重识别后出现重复。
+    // 存储按 start 有序 → 窗口内旧条目是一段连续区间，二分定边界后整段删除
+    const auto beginIt = std::lower_bound(all.begin(), all.end(), winStart - 1000,
+                                          [](const Subtitle::Cue &c, qint64 v) {
+                                              return c.start < v;
+                                          });
+    const auto endIt = std::lower_bound(beginIt, all.end(), winEnd,
+                                        [](const Subtitle::Cue &c, qint64 v) {
+                                            return c.start < v;
+                                        });
+    const auto insertAt = all.erase(beginIt, endIt); // 窗口内旧条目整段删除
+    Q_UNUSED(insertAt);
+    const auto byStart = [](const Subtitle::Cue &a, const Subtitle::Cue &b) {
+        return a.start < b.start;
+    };
+    if (std::is_sorted(incoming.cbegin(), incoming.cend(), byStart)) {
+        // 两段各自有序：std::merge 代替全量 sort（flushPending 每 400ms 一次，长视频下
+        // 全片 copy+sort 是持续开销；归并只要 O(n)）
+        QVector<Subtitle::Cue> merged;
+        merged.reserve(all.size() + incoming.size());
+        std::merge(all.cbegin(), all.cend(), incoming.cbegin(), incoming.cend(),
+                   std::back_inserter(merged), byStart);
+        all = std::move(merged);
+    } else {
+        for (const Subtitle::Cue &c : incoming)
+            all.append(c);
+        std::sort(all.begin(), all.end(), byStart);
+    }
     SubtitleStore::instance().setCues(m_path, all);
     emit cuesUpdated(m_path);
 }

@@ -1,8 +1,11 @@
 #include "sensevoiceengine.h"
 
 #include "asrhelpers.h"
+#include "devroot.h"
+#include "mediautils.h"
 #include "logger.h"
 #include "processregistry.h"
+#include "settingsdialog.h"
 #include "silencedetector.h"
 
 #include <QCoreApplication>
@@ -40,13 +43,18 @@ SenseVoicePaths locateSenseVoice()
     p.tokens = s.value(QStringLiteral("asr/tokens")).toString().trimmed();
 
     // exe 旁（绿色打包布局）优先，其次开发目录相对路径（build 目录上两级）
-    const QStringList dirs{
+    // Linux 包布局：运行时二进制在 tools/sherpa/bin（官方 Linux 包结构）
+    QStringList dirs{
         QDir(QCoreApplication::applicationDirPath())
             .absoluteFilePath(QStringLiteral("tools/sherpa")),
+        QDir(QCoreApplication::applicationDirPath())
+            .absoluteFilePath(QStringLiteral("tools/sherpa/bin")),
+#ifdef Q_OS_WIN
         QDir(QCoreApplication::applicationDirPath())
             .absoluteFilePath(QStringLiteral("tools/sherpa/"
                                              "sherpa-onnx-v1.13.7-win-x64-shared-MD-"
                                              "Release-no-tts/bin")),
+#endif
         QDir(QCoreApplication::applicationDirPath())
             .absoluteFilePath(QStringLiteral("../../tools/sherpa")),
         QDir(QCoreApplication::applicationDirPath())
@@ -54,10 +62,23 @@ SenseVoicePaths locateSenseVoice()
                                              "sherpa-onnx-v1.13.7-win-x64-shared-MD-"
                                              "Release-no-tts/bin")),
         QStringLiteral("tools/sherpa")};
+    // 兜底：源码树（编译期注入，见 devroot.h）——exe 误落任何构建目录也能找到
+    const QString devSherpa = DevRoot::candidate(QStringLiteral("tools/sherpa"));
+    if (!devSherpa.isEmpty()) {
+        dirs << devSherpa
+             << QDir(devSherpa).absoluteFilePath(QStringLiteral(
+                     "sherpa-onnx-v1.13.7-win-x64-shared-MD-Release-no-tts/bin"));
+    }
+    // 二进制名按平台区分（Windows 带 .exe，Linux 无扩展名）
+#ifdef Q_OS_WIN
+    const QString cliName = QStringLiteral("sherpa-onnx-offline.exe");
+#else
+    const QString cliName = QStringLiteral("sherpa-onnx-offline");
+#endif
     for (const QString &dir : dirs) {
         const QDir d(dir);
         if (p.cli.isEmpty()) {
-            const QString cand = d.absoluteFilePath(QStringLiteral("sherpa-onnx-offline.exe"));
+            const QString cand = d.absoluteFilePath(cliName);
             if (QFileInfo::exists(cand))
                 p.cli = cand;
         }
@@ -83,8 +104,17 @@ struct TokenItem
     double startSec = 0;
 };
 
-// 把 token 流切成字幕条：遇 0.6s 以上停顿、满 16 字、或单条超 8s 即断句。
-// 无标点输出也能得到自然的字幕节奏。
+// 模型事件标签是否为"背景音乐"。SenseVoice 对整段音频打一个事件标签（实测在本版导出里
+// 位于 JSON 顶层 event 字段，非 token 流内联）：event=<|BGM|> 即模型自己听出这是配乐，
+// 该窗任何文本都是幻觉，整体丢弃——语义级判定，比 silencedetect 音量门限可靠。
+// 注意 <|Sing|>(唱歌)不算：歌词转写是内容本质（音乐视频短字幕条为已确认的正确行为）。
+bool isBgmEventTag(const QString &eventTag)
+{
+    return eventTag == QStringLiteral("<|BGM|>");
+}
+
+// 把 token 流切成字幕条：遇 0.8s 以上停顿、满 18 字后遇 0.4s 中停顿、28 字硬上限，
+// 或单条超 10s 强制断句。无标点输出也能得到自然的字幕节奏。
 QVector<Subtitle::Cue> tokensToCues(const QVector<TokenItem> &tokens, qint64 startMs,
                                     qint64 windowMs)
 {
@@ -136,12 +166,18 @@ QVector<Subtitle::Cue> tokensToCues(const QVector<TokenItem> &tokens, qint64 sta
 
 } // namespace
 
-bool SenseVoiceEngine::available(QString *whyNot)
+bool senseVoiceEngineReady(QString *whyNot)
 {
     const SenseVoicePaths p = locateSenseVoice();
     if (p.cli.isEmpty() || p.model.isEmpty() || p.tokens.isEmpty()) {
-        if (whyNot)
-            *whyNot = QStringLiteral("未找到 sherpa-onnx-offline/model.int8.onnx/tokens.txt");
+        if (whyNot) {
+            if (p.cli.isEmpty())
+                *whyNot = QStringLiteral("未找到 sherpa-onnx-offline 可执行程序");
+            else if (p.model.isEmpty())
+                *whyNot = QStringLiteral("未找到 SenseVoice 模型(model.int8.onnx)");
+            else
+                *whyNot = QStringLiteral("未找到 SenseVoice 词表(tokens.txt)");
+        }
         return false;
     }
     return true;
@@ -168,7 +204,7 @@ QVector<Subtitle::Cue> SenseVoiceEngine::runRange(const QString &mediaPath, qint
 
     // ---- 1) 有缓存用缓存(流复制)，没缓存直接从媒体切窗口 ----
     // 切片多带 2s 尾部语境：让跨窗句子在下一窗起点前自然收尾，字幕结束才能跟音对齐
-    const QString ff = SilenceDetector::findFfmpeg();
+    const QString ff = MediaUtils::findFfmpeg();
     if (ff.isEmpty())
         Logger::instance().warn(QStringLiteral("SenseVoice: 未找到 ffmpeg，无法切音频"));
     QString wav;
@@ -194,11 +230,16 @@ QVector<Subtitle::Cue> SenseVoiceEngine::runRange(const QString &mediaPath, qint
     report(20, QStringLiteral("语音识别"));
     // 线程数压到一半(≤6)：识别与视频解码共存，避免抢占解码导致丢帧
     const int threads = qBound(2, QThread::idealThreadCount() / 2, 6);
+    // 语言由设置→引擎页选择；auto=传空值，SenseVoice 按音频自动检测(zh/en/ja/ko/yue)，
+    // 硬编码单一语言时外语视频出不了字幕
+    const QString asrLang = AppSettings::asrLanguage();
+    const QString langFlag = QStringLiteral("--sense-voice-language=")
+                             + (asrLang == QStringLiteral("auto") ? QString() : asrLang);
     QProcess proc;
     proc.setProcessChannelMode(QProcess::MergedChannels);
     proc.start(p.cli, {QStringLiteral("--sense-voice-model=") + p.model,
                        QStringLiteral("--tokens=") + p.tokens,
-                       QStringLiteral("--sense-voice-language=zh"),
+                       langFlag,
                        QStringLiteral("--num-threads=") + QString::number(threads),
                        wav});
     ProcessRegistry::add(&proc); // 退出时统一补杀外部进程
@@ -220,8 +261,8 @@ QVector<Subtitle::Cue> SenseVoiceEngine::runRange(const QString &mediaPath, qint
     }
     proc.waitForFinished(-1);
     out += proc.readAllStandardOutput();
-    QFile::remove(wav);
     if (proc.exitCode() != 0) {
+        QFile::remove(wav);
         Logger::instance().warn(QStringLiteral("SenseVoice: 识别失败 exit=%1")
                                     .arg(proc.exitCode()));
         return {};
@@ -245,6 +286,18 @@ QVector<Subtitle::Cue> SenseVoiceEngine::runRange(const QString &mediaPath, qint
     const QJsonArray tokens = obj.value(QStringLiteral("tokens")).toArray();
     const QJsonArray stamps = obj.value(QStringLiteral("timestamps")).toArray();
 
+    // ---- 2.5) 模型级事件门：整窗被标为背景音乐则任何 token 都是幻觉，整体丢弃。
+    //      实测纯音乐 event=<|BGM|> 时 tokens 本就为空（模型自己抑制了转写）；
+    //      此门兜住"标了 BGM 却仍吐 token"的情况，并在日志里把"音乐窗"与"无人声窗"区分开
+    if (isBgmEventTag(obj.value(QStringLiteral("event")).toString())) {
+        Logger::instance().info(
+            QStringLiteral("SenseVoice: 模型判定窗口为背景音乐，丢弃(%1s~%2s, %3 个token)")
+                .arg(startMs / 1000)
+                .arg((startMs + durationMs) / 1000)
+                .arg(tokens.size()));
+        return {};
+    }
+
     QVector<TokenItem> items;
     items.reserve(stamps.size());
     for (int i = 0; i < stamps.size() && i < tokens.size(); ++i) {
@@ -257,7 +310,11 @@ QVector<Subtitle::Cue> SenseVoiceEngine::runRange(const QString &mediaPath, qint
     }
 
     // ---- 3) 人声区间过滤：片头曲/间奏里的纯配乐会诱导幻觉 token，剔除之 ----
-    const auto spans = AsrHelpers::speechSpansOfAudio(wav, ff);
+    // 门限为设置「人声判定灵敏度」三档（-40 保留弱人声 / -30 标准 / -20 强过滤）
+    // 注意 wav 在此之后才没有别的用途——曾有过早删除导致本过滤静默失效的回归
+    const auto spans =
+        AsrHelpers::speechSpansOfAudio(wav, ff, AppSettings::asrSpeechGateDb());
+    QFile::remove(wav); // 临时窗口切片用完即删
     if (!spans.isEmpty()) {
         QVector<TokenItem> voiced;
         voiced.reserve(items.size());

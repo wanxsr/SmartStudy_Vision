@@ -4,41 +4,29 @@
 #include "logger.h"
 #include "settingsdialog.h"
 
-#include <QFile>
-#include <QFileInfo>
-#include <QJsonArray>
-#include <QJsonDocument>
-#include <QJsonObject>
-#include <QNetworkAccessManager>
+#include <QElapsedTimer>
+#include <QTimer>
 #include <QNetworkReply>
-#include <QNetworkRequest>
-#include <QProcess>
-#include <QUrl>
 #include <algorithm>
-#include <QtConcurrent>
+#include <memory>
 
 namespace {
 
-constexpr int kShortCharLimit = 3500;   // 转录全文字符数低于此 → 单次调用
-constexpr int kMapCuesPerChunk = 40;    // 长转录：每块字幕条数
+constexpr int kShortCharLimit = 18000;  // 转录全文字符数低于此 → 单次调用出详细笔记。
+                                        // 上限由输出侧倒推：GLM-4-Flash 单次输出约 4K tokens（≈5500 字），
+                                        // 详细笔记约为转录的 1/4~1/3，再长就放不下 → 走分块组装
+constexpr int kMapCuesPerChunk = 160;    // 长转录每块字幕条数（128K 上下文，块大→请求少）
 constexpr int kMapOverlapCues = 3;      // 块间重叠，避免在长句中间劈开
-constexpr int kMaxBatch = 10;           // 合并阶段：每批最多段数（控制单次输入长度）
-
-// 默认在线服务：智谱开放平台 GLM-4-Flash（免费），OpenAI 兼容 chat/completions 端点。
-// 用户可在设置里替换为任意 OpenAI 兼容服务（DeepSeek/Kimi/SiliconFlow/本地 vLLM 等）。
-constexpr const char *kDefaultApiBase =
-    "https://open.bigmodel.cn/api/paas/v4/chat/completions";
-constexpr const char *kDefaultApiModel = "glm-4-flash";
-constexpr int kOnlineTimeoutMs = 120000; // 单次请求超时
+constexpr int kSingleMaxTokens = 3800;  // 单次/终稿输出预算（约 4K 上限留安全余量）
+constexpr int kMapMaxTokens = 2048;     // 每块详细笔记输出预算（160 条字幕≈700 字笔记，够用）
+constexpr int kOutlineMaxTokens = 1500; // 全片导读（主题+大纲+重点+建议）输出预算
+constexpr int kMapConcurrency = 3;      // map 阶段并发请求数
+// 流式增量上报节流。字幕叠加层用的是 400ms（自动出字），但这里是给人读的正文，密一点更顺
+constexpr int kPartialIntervalMs = 150;
 
 QString hms(qint64 sec)
 {
-    const qint64 h = sec / 3600, m = (sec % 3600) / 60, s = sec % 60;
-    if (h > 0)
-        return QStringLiteral("%1:%2:%3")
-            .arg(h).arg(m, 2, 10, QLatin1Char('0')).arg(s, 2, 10, QLatin1Char('0'));
-    return QStringLiteral("%1:%2")
-        .arg(m, 2, 10, QLatin1Char('0')).arg(s, 2, 10, QLatin1Char('0'));
+    return LlmUtils::formatDuration(sec); // 格式实现收敛在公共层（与断点提示词共用）
 }
 
 QString chunkTranscript(const QVector<Subtitle::Cue> &cues)
@@ -49,13 +37,25 @@ QString chunkTranscript(const QVector<Subtitle::Cue> &cues)
     return t;
 }
 
+// 结构约定（各提示词共用）：输出为 Markdown（Obsidian 风味）——知识文档单源方言：
+// ##/### 小节标题、对比内容用管道表格、公式普通字符。2026-10-08 起【】/◆ 旧风格弃用。
+// 「详细笔记」= 保留老师讲的例子/数据/推导/概念解释，而不是压缩成干瘴短句——
+// 这是"总结太浅"问题的正面回答：细节是这个产品的价值，不是噪音。
 QString buildSinglePrompt(const QString &transcript)
 {
     return QStringLiteral(
-        "你是课堂视频笔记整理助手。下面是视频字幕转录(每行带时间)。请生成结构化中文笔记，直接输出：\n"
-        "1) 一句话概述本视频主题\n"
-        "2) 按内容顺序列出要点(每条尽量标注大致时间，参考字幕时间)\n"
-        "3) 给学习者的总结建议(2-3 条)\n\n"
+        "你是课堂视频笔记整理助手。下面是视频字幕转录(每行带时间)。"
+        "请整理成一份结构详细、可直接当复习笔记用的中文学习笔记，"
+        "用 Markdown 输出（不要解释、不要整体代码块包裹）：\n"
+        "## 本节主题\n一句话概述本视频主题\n"
+        "## 分节笔记\n按内容顺序分节，每节用「### [大致时间段] 小节标题」起头（参考字幕时间）；\n"
+        "  节内用列表写清本节讲了什么（3~8 条要点，保留老师举的例子、数据和关键细节），\n"
+        "  并对出现的概念/术语给一句话解释；公式与例题要完整给出推导或解题步骤；\n"
+        "  **对比、分类、参数类内容优先用 Markdown 管道表格呈现**（| 列 | 列 | 形式）；\n"
+        "  公式用普通字符书写（如 f(x)=ax²+bx+c），不要用 LaTeX 语法\n"
+        "## 重点与易错点\n老师强调的重点、易混淆处（结合具体例子说明）\n"
+        "## 复习建议\n给学习者的 2~3 条建议\n"
+        "要求：忠实于字幕内容，不编造、不遗漏实质内容；例子是笔记的核心价值，不要省略。\n\n"
         "转录：\n%1").arg(transcript);
 }
 
@@ -63,31 +63,32 @@ QString buildMapPrompt(const QString &chunkTranscript)
 {
     return QStringLiteral(
         "你是课堂视频笔记整理助手。下面是视频字幕的一段(带时间)。"
-        "请用简洁要点列出这一段讲了哪些实质内容，每条要点前标注大致时间段(如 [12:34-13:00]，参考字幕时间)。"
-        "直接给要点，不要客套、不要复述整句。\n\n"
+        "请整理这一段的详细笔记，用 Markdown 输出"
+        "（不要解释、不要客套、不要复述整句字幕、不要整体代码块包裹）：\n"
+        "- 每小节用「### [12:34-13:00] 小节标题」起头（参考字幕时间）；\n"
+        "- 每小节用列表写清讲了什么（保留老师举的例子、数据、推导过程等细节，不要压缩成干瘪短句），"
+        "出现的概念/术语给一句话解释；公式与例题完整给出推导或解题步骤；"
+        "公式用普通字符，不要用 LaTeX；\n"
+        "- 对比、分类、参数类内容用 Markdown 管道表格（| 列 | 列 |）呈现；\n"
+        "- 老师强调的重点单独列在最后（「**重点：**…」）。\n\n"
         "字幕：\n%1").arg(chunkTranscript);
 }
 
-QString buildCollapsePrompt(const QStringList &items)
+// 长视频收尾：各块详细笔记已就绪，只让模型产"全片导读"（主题+大纲+重点+建议），
+// 详细笔记正文本地拼接——避免把全部细节再喂给一次输出（会被 4K 输出上限截断）。
+QString buildOutlinePrompt(const QStringList &chunkNotes)
 {
     QString body;
-    for (int i = 0; i < items.size(); ++i)
-        body += QStringLiteral("=== 第%1段要点 ===\n%2\n").arg(i + 1).arg(items.at(i));
+    for (int i = 0; i < chunkNotes.size(); ++i)
+        body += QStringLiteral("=== 第%1段笔记 ===\n%2\n").arg(i + 1).arg(chunkNotes.at(i));
     return QStringLiteral(
-        "你是课堂视频笔记整理助手。下面是同一视频多段字幕的要点，内容有重复。"
-        "请合并去重，整理成一份紧凑的要点列表，按时间顺序，每点带大致时间段。直接输出要点列表：\n\n%1").arg(body);
-}
-
-QString buildFinalPrompt(const QStringList &bulletItems)
-{
-    QString body;
-    for (int i = 0; i < bulletItems.size(); ++i)
-        body += QStringLiteral("=== 第%1部分 ===\n%2\n").arg(i + 1).arg(bulletItems.at(i));
-    return QStringLiteral(
-        "你是课堂视频笔记整理助手。下面是视频各部分的要点。请整合为一份结构化中文笔记，直接输出：\n"
-        "1) 一句话概述主题\n"
-        "2) 按时间顺序分节列出要点(每节带大致时间)\n"
-        "3) 给学习者的总结建议(2-3 条)\n\n%1").arg(body);
+        "你是课堂视频笔记整理助手。下面是一节课各时间段的详细笔记（由字幕分块整理，"
+        "段间可能有少量重复）。请输出全片导读，用 Markdown 输出（不要解释、不要整体代码块包裹）：\n"
+        "## 本节主题\n一句话概述全片主题\n"
+        "## 全片大纲\n3~8 行，每行「- [起止时间] 小节标题」（综合各段笔记的时间划分）\n"
+        "## 重点与易错点\n3~6 条（合并各段重复，保留具体例子）\n"
+        "## 复习建议\n2~3 条\n\n"
+        "各段详细笔记：\n%1").arg(body);
 }
 
 // 图文总结提示词：断点画面清单 + 字幕文本（全文 ≤6000 字直接用；
@@ -129,39 +130,20 @@ QString buildVisionPrompt(const QVector<Subtitle::Cue> &cues,
     return QStringLiteral(
         "你是课堂视频学习笔记助手。下面提供：①本视频的字幕文本；②按用户标记的重点断点"
         "截取的画面（按出现顺序编号，每张代表一个重点片段开始附近的画面）。\n"
-        "请综合画面与字幕，输出结构化中文学习笔记，直接输出：\n"
-        "1) 一句话概述本视频主题\n"
-        "2) 按时间顺序列出要点；若某要点与画面 N 的内容相关，请在句末标注 [画面N]\n"
-        "3) 对每张画面写一句「这个时刻为什么重要」\n"
-        "4) 给学习者的总结建议(2-3 条)\n\n"
+        "请综合画面与字幕，输出结构化中文学习笔记，用 Markdown 输出"
+        "（不要解释、不要整体代码块包裹）：\n"
+        "## 本节主题\n一句话概述本视频主题\n"
+        "## 要点\n按时间顺序列出要点（列表形式）；若某要点与画面 N 的内容相关，"
+        "在句末标注 [画面N]；对比类内容用 Markdown 管道表格呈现\n"
+        "## 画面说明\n对每张画面写一句「这个时刻为什么重要」\n"
+        "## 复习建议\n给学习者的 2~3 条建议\n\n"
         "断点画面清单：\n%1\n\n字幕文本（[时:分:秒] 内容）：\n%2").arg(frameLines, transcript);
 }
 
-// 用户填的可能是 base（…/v1 / …/v4）或完整端点，统一补全为 chat/completions
-QString chatEndpoint()
-{
-    QString ep = AppSettings::llmApiBase();
-    if (ep.isEmpty())
-        ep = QString::fromLatin1(kDefaultApiBase);
-    if (!ep.contains(QStringLiteral("chat/completions"))) {
-        if (ep.endsWith(QLatin1Char('/')))
-            ep += QStringLiteral("chat/completions");
-        else
-            ep += QStringLiteral("/chat/completions");
-    }
-    return ep;
-}
-
-QString onlineModel()
-{
-    QString m = AppSettings::llmApiModel();
-    return m.isEmpty() ? QString::fromLatin1(kDefaultApiModel) : m;
-}
-
+// 用户填的可能是 base（…/v1 / …/v4）或完整端点，统一补全为 chat/completions（见 LlmUtils）
 bool onlineConfigured()
 {
-    return AppSettings::llmProvider() == QStringLiteral("openai")
-           && !AppSettings::llmApiKey().isEmpty();
+    return !AppSettings::llmApiKey().isEmpty();
 }
 
 } // namespace
@@ -169,28 +151,14 @@ bool onlineConfigured()
 SummaryGenerator::SummaryGenerator(QObject *parent)
     : QObject(parent)
 {
-    m_cli = LlmUtils::locateLlamaCli();
-    // 本地优先 3B（轻、快，开游戏也基本不慌）；7B/更大可用设置「总结模型」显式切回
-    m_model = LlmUtils::locateGguf(AppSettings::summaryModelPath(),
-                                   QStringList{QStringLiteral("3b"), QStringLiteral("7b"),
-                                               QStringLiteral("8b"), QStringLiteral("14b"),
-                                               QStringLiteral("4b")},
-                                   QStringList{QStringLiteral("1.5b")});
-    if (onlineConfigured()) {
+    if (onlineConfigured())
         Logger::instance().info(QStringLiteral("内容总结：云端免费 API 模式（%1 @ %2）")
-                                    .arg(onlineModel(), chatEndpoint()));
-    } else if (AppSettings::llmProvider() == QStringLiteral("openai")) {
+                                    .arg(LlmUtils::onlineChatModel(),
+                                         LlmUtils::onlineChatEndpoint()));
+    else
         Logger::instance().info(QStringLiteral(
             "内容总结：默认云端免费 API，但未配置 Key——生成总结时将提示配置"
             "（open.bigmodel.cn 注册即得免费 GLM-4-Flash）"));
-    } else if (available()) {
-        Logger::instance().info(QStringLiteral("内容总结：仅本地模型模式（完全离线，%1 + %2）")
-                                    .arg(QFileInfo(m_cli).fileName(),
-                                         QFileInfo(m_model).fileName()));
-    } else {
-        Logger::instance().info(QStringLiteral(
-            "内容总结：不可用（当前=仅本地模式，但缺 llama-cli/总结模型）"));
-    }
 }
 
 SummaryGenerator::~SummaryGenerator()
@@ -200,29 +168,24 @@ SummaryGenerator::~SummaryGenerator()
 
 bool SummaryGenerator::available() const
 {
-    if (onlineConfigured())
-        return true; // 在线已配 Key
-    // 本地：llama-cli + 总结模型齐备
-    return !m_cli.isEmpty() && QFileInfo::exists(m_cli) && !m_model.isEmpty()
-           && QFileInfo::exists(m_model);
+    return onlineConfigured(); // 内容总结仅走云端：已配 Key 即就绪
 }
 
 void SummaryGenerator::stop()
 {
-    ++m_generation; // 工作线程循环每 200ms 检查代次，发现变化会自行 kill 进程并退出
-    m_chunkQueue.clear();
-    m_mapOut.clear();
+    m_generation.invalidate(); // 工作线程循环每 200ms 检查代次，发现变化会自行 kill 进程并退出
+    m_mapQueue.clear();
+    m_mapResults.clear();
+    m_mapIndex = 0;
+    m_mapPending = 0;
+    m_mapDone = nullptr;
     m_busy = false;
-    if (m_reply) {
-        QNetworkReply *r = m_reply;
-        m_reply = nullptr;
-        r->abort(); // 中止在跑请求；finished 回调里代次校验会丢弃结果
+    if (!m_replies.isEmpty()) {
+        const auto replies = m_replies;
+        m_replies.clear();
+        for (QNetworkReply *r : replies)
+            r->abort(); // 中止全部在途请求；各 finished 回调会 deleteLater 释放
     }
-    // 注意：本地 llama 进程绝不从本线程碰（state/kill 都不行）——
-    // 工作线程正阻塞在同一 QProcess 的 waitForReadyRead 上，跨线程操作会打坏句柄
-    //（实测 ntdll 0xc000000d 崩溃）。m_proc.reset() 只是减引用，worker 的 shared_ptr 仍保活。
-    if (m_proc)
-        m_proc.reset();
 }
 
 void SummaryGenerator::generateAsync(const QString &videoPath,
@@ -235,40 +198,23 @@ void SummaryGenerator::generateAsync(const QString &videoPath,
         emit failed(videoPath, QStringLiteral("已有总结在生成中"));
         return;
     }
-    // 后端解析（用户定案：总结首选/默认走云端免费 API，不静默回退本地）：
-    // 引擎=在线 且已配 Key → 在线；引擎=在线 但无 Key → 明确报错引导配置；
-    // 引擎=仅本地 → 本地（完全离线选项，比赛演示用）。
-    const bool wantOnline = AppSettings::llmProvider() == QStringLiteral("openai");
-    const bool haveKey = !AppSettings::llmApiKey().isEmpty();
-    const bool localReady = !m_cli.isEmpty() && QFileInfo::exists(m_cli)
-                            && !m_model.isEmpty() && QFileInfo::exists(m_model);
-    if (wantOnline && haveKey) {
-        m_useOnline = true;
-    } else if (!wantOnline) {
-        if (!localReady) {
-            emit failed(videoPath,
-                        QStringLiteral("本地总结模型未就绪（缺 llama-cli 或 GGUF 模型）"));
-            return;
-        }
-        m_useOnline = false;
-    } else {
+    // 内容总结仅走云端免费 API：未配 Key 直接报错引导配置（不再有本地模型兜底）。
+    if (!onlineConfigured()) {
         emit failed(videoPath, QStringLiteral(
-                                   "未配置在线 API Key：请在「设置 → 通用 → 在线 API」粘贴 Key"
-                                   "（默认免费大模型 GLM-4-Flash，open.bigmodel.cn 注册即得）；"
-                                   "如需完全离线可在设置切换「仅本地模型」"));
+                                   "未配置在线 API Key：请在「设置 → 在线 API」粘贴 Key"
+                                   "（默认免费大模型 GLM-4-Flash，open.bigmodel.cn 注册即得）"));
         return;
     }
     m_busy = true;
-    const int gen = ++m_generation;
-    m_proc.reset();
-    m_reply = nullptr;
+    const int gen = m_generation.next();
+    m_replies.clear();
 
     // 图文总结模式（在线视觉模型）：断点画面 + 字幕一次请求。
-    // 仅本地模式无视觉能力 → 退回纯文本并说明。
-    if (!frames.isEmpty() && m_useOnline) {
+    if (!frames.isEmpty()) {
         m_pendingFrames = frames;
         emit stateChanged(QStringLiteral("结合断点画面生成总结…"));
-        runPrompt(gen, videoPath, buildVisionPrompt(cues, frames), 2048,
+        runPrompt(gen, videoPath, buildVisionPrompt(cues, frames), kVisionMaxTokens,
+                  true, // 图文总结是终端产物，边收边显示
                   [this, gen, videoPath](const QString &out) {
                       finish(gen, videoPath, {out});
                   },
@@ -278,19 +224,16 @@ void SummaryGenerator::generateAsync(const QString &videoPath,
         return;
     }
     m_pendingFrames.clear();
-    if (!frames.isEmpty())
-        Logger::instance().info(QStringLiteral(
-            "内容总结：当前为仅本地模式，断点画面已忽略（纯文本总结）"));
 
     qint64 total = 0;
     for (const Subtitle::Cue &c : cues)
         total += c.text.size();
 
-    // 短转录：一次调用直接出结构化笔记
+    // 短转录：一次调用直接出详细笔记
     if (total <= kShortCharLimit) {
-        emit stateChanged(m_useOnline ? QStringLiteral("在线生成总结…")
-                                      : QStringLiteral("生成总结…"));
-        runPrompt(gen, videoPath, buildSinglePrompt(chunkTranscript(cues)), 2048,
+        emit stateChanged(QStringLiteral("生成总结…"));
+        runPrompt(gen, videoPath, buildSinglePrompt(chunkTranscript(cues)), kSingleMaxTokens,
+                  true, // 短转录一次出稿，边收边显示
                   [this, gen, videoPath](const QString &out) {
                       finish(gen, videoPath, {out});
                   },
@@ -300,90 +243,147 @@ void SummaryGenerator::generateAsync(const QString &videoPath,
         return;
     }
 
-    // 长转录：map 分块 → 合并 → 终稿
+    // 长转录：分块详细笔记 → 全片导读一次调用 → 本地拼接成稿
+    const int cuesPerChunk = kMapCuesPerChunk;
     QStringList prompts;
     int i = 0;
     while (i < cues.size()) {
-        const int skip = qMin(kMapCuesPerChunk, cues.size() - i);
+        const int skip = qMin(cuesPerChunk, cues.size() - i);
         const int end = (i + skip < cues.size())
                             ? qMin(i + skip + kMapOverlapCues, cues.size())
                             : i + skip;
         prompts << buildMapPrompt(chunkTranscript(cues.mid(i, end - i)));
         i += skip;
     }
-    m_chunkQueue = prompts;
-    m_mapOut.clear();
-    emit stateChanged(QStringLiteral("汇总字幕要点(%1 段)…").arg(prompts.size()));
-    runMapNext(gen, videoPath);
+    emit stateChanged(QStringLiteral("汇总字幕详细笔记(%1 段)…").arg(prompts.size()));
+    runBatch(gen, videoPath, prompts,
+             [this, gen, videoPath](const QStringList &notes) {
+                 runOutline(gen, videoPath, notes);
+             });
 }
 
-void SummaryGenerator::runMapNext(int gen, const QString &path)
+// 通用：并发（在线）或串行（本地）跑一批提示词，结果按下标归位保持时间顺序；
+// 全部结束后回调 done(bullets)，失败块的留空，由后续逻辑决定是否整体失败。
+void SummaryGenerator::runBatch(int gen, const QString &path, const QStringList &prompts,
+                                const std::function<void(const QStringList &)> &done)
 {
-    if (gen != m_generation.load())
+    if (gen != m_generation.current())
         return;
-    if (m_chunkQueue.isEmpty()) {
-        collapseList(gen, path);
+    m_mapQueue = prompts;
+    m_mapResults = QVector<QString>(prompts.size());
+    m_mapIndex = 0;
+    m_mapPending = 0;
+    m_mapRetried.clear();
+    m_mapDone = done;
+    const int n = kMapConcurrency;
+    for (int i = 0; i < n; ++i)
+        launchBatch(gen, path);
+}
+
+void SummaryGenerator::launchBatch(int gen, const QString &path)
+{
+    if (gen != m_generation.current())
+        return;
+    // 队列发完且无在途请求 → 收尾
+    if (m_mapIndex >= m_mapQueue.size()) {
+        if (m_mapPending == 0 && m_mapDone) {
+            QStringList bullets;
+            for (const QString &r : m_mapResults)
+                if (!r.trimmed().isEmpty())
+                    bullets << r.trimmed();
+            const auto done = m_mapDone;
+            m_mapDone = nullptr;
+            done(bullets);
+        }
         return;
     }
-    const QString prompt = m_chunkQueue.takeFirst();
-    runPrompt(gen, path, prompt, 1024,
-              [this, gen, path](const QString &out) {
-                  if (gen != m_generation.load())
-                      return;
-                  if (!out.trimmed().isEmpty())
-                      m_mapOut << out.trimmed();
-                  runMapNext(gen, path);
-              },
-              [this, gen, path](const QString &) {
-                  if (gen != m_generation.load())
-                      return;
-                  if (m_mapOut.isEmpty() && m_chunkQueue.isEmpty())
-                      finishFail(gen, path, QStringLiteral("要点提取失败"));
-                  else
-                      runMapNext(gen, path); // 单块失败跳过继续
+    const int idx = m_mapIndex++;
+    sendBatchChunk(gen, path, idx, true);
+}
+
+// 发送指定块。countPending=false 用于 429 重发——重试等待期占位从未释放，
+// 再 ++ 会让 pending 双计导致收尾判定永不满足。
+void SummaryGenerator::sendBatchChunk(int gen, const QString &path, int idx, bool countPending)
+{
+    if (gen != m_generation.current())
+        return;
+    if (countPending)
+        ++m_mapPending;
+    const QString prompt = m_mapQueue.at(idx);
+    const auto onResult = [this, gen, path, idx](const QString &out) {
+        if (gen != m_generation.current())
+            return;
+        --m_mapPending;
+        if (!out.trimmed().isEmpty())
+            m_mapResults[idx] = out.trimmed();
+        launchBatch(gen, path); // 补发下一块 / 收尾
+    };
+    runPrompt(gen, path, prompt, kMapMaxTokens,
+              false, // map 分块是中间产物，无人看，不必上报增量
+              [onResult](const QString &out) { onResult(out); },
+              [this, gen, path, idx, onResult](const QString &reason) {
+                  if (gen == m_generation.current()
+                      && tryRetryMapChunk(gen, path, idx, reason))
+                      return; // 已安排 15 秒后重发，不算失败
+                  onResult(QString());
               });
 }
 
-void SummaryGenerator::collapseList(int gen, const QString &path)
+// 限流（429）退避：免费 Key 在"提炼 + 总结并发"等场景下突增限流，稍等重发即可
+// 成功——分块直接留空会让汇总缺一大段。每块至多重试一次，防限流期死循环。
+bool SummaryGenerator::tryRetryMapChunk(int gen, const QString &path, int idx,
+                                        const QString &reason)
 {
-    if (gen != m_generation.load())
-        return;
-    if (m_mapOut.isEmpty()) {
-        finishFail(gen, path, QStringLiteral("未提取到要点"));
-        return;
-    }
-    if (m_mapOut.size() <= kMaxBatch) {
-        runFinal(gen, path, m_mapOut);
-        return;
-    }
-    // 超过一批：分组再合并，复用 runMapNext 表驱动
-    QStringList groups;
-    for (int i = 0; i < m_mapOut.size(); i += kMaxBatch)
-        groups << buildCollapsePrompt(m_mapOut.mid(i, kMaxBatch));
-    m_chunkQueue = groups;
-    m_mapOut.clear();
-    emit stateChanged(QStringLiteral("合并要点…"));
-    runMapNext(gen, path);
+    if (!reason.contains(QLatin1String("429")))
+        return false;
+    if (m_mapRetried.contains(idx))
+        return false;
+    m_mapRetried.insert(idx);
+    emit stateChanged(QStringLiteral("在线 API 触发限流（429），15 秒后自动重试…"));
+    QTimer::singleShot(15000, this, [this, gen, path, idx]() {
+        if (gen != m_generation.current())
+            return;
+        sendBatchChunk(gen, path, idx, false); // 占位保持，只重发请求
+    });
+    return true;
 }
 
-void SummaryGenerator::runFinal(int gen, const QString &path, const QStringList &bulletItems)
+// 长视频收尾：各块详细笔记已就绪 → 一次云端调用产全片导读 → 本地拼接成稿。
+// 导读失败不整体失败：详细笔记本身已是完整可用的成果，降级交付并记日志
+// （重试会重跑全部分块调用，代价远大于价值）。
+void SummaryGenerator::runOutline(int gen, const QString &path, const QStringList &chunkNotes)
 {
-    if (gen != m_generation.load())
+    if (gen != m_generation.current())
         return;
-    emit stateChanged(m_useOnline ? QStringLiteral("在线生成总结…")
-                                  : QStringLiteral("生成总结…"));
-    runPrompt(gen, path, buildFinalPrompt(bulletItems), 2048,
-              [this, gen, path](const QString &out) { finish(gen, path, {out}); },
-              [this, gen, path](const QString &reason) { finishFail(gen, path, reason); });
+    if (chunkNotes.isEmpty()) {
+        finishFail(gen, path, QStringLiteral("未提取到笔记"));
+        return;
+    }
+    emit stateChanged(QStringLiteral("汇总全片大纲…"));
+    runPrompt(gen, path, buildOutlinePrompt(chunkNotes), kOutlineMaxTokens,
+              false,
+              [this, gen, path, chunkNotes](const QString &out) {
+                  // 本地拼接：导读 + 分隔线 + 各段详细笔记（时间顺序 = 分块顺序）
+                  QString finalText = out.trimmed();
+                  if (!finalText.isEmpty())
+                      finalText += QStringLiteral("\n\n———— 详细笔记 ————\n\n");
+                  finalText += chunkNotes.join(QStringLiteral("\n\n"));
+                  finish(gen, path, {finalText});
+              },
+              [this, gen, path, chunkNotes](const QString &reason) {
+                  Logger::instance().warn(
+                      QStringLiteral("总结导读调用失败（降级交付详细笔记）：%1").arg(reason));
+                  QString finalText = QStringLiteral("（全片导读生成失败，仅呈现详细笔记）\n\n");
+                  finalText += chunkNotes.join(QStringLiteral("\n\n"));
+                  finish(gen, path, {finalText});
+              });
 }
 
 void SummaryGenerator::finish(int gen, const QString &path, const QStringList &items)
 {
-    if (gen != m_generation.load())
+    if (gen != m_generation.current())
         return;
     m_busy = false;
-    m_proc.reset();
-    m_reply = nullptr;
     const QString text = items.isEmpty() ? QString() : items.first().trimmed();
     if (text.isEmpty()) {
         emit failed(path, QStringLiteral("模型输出为空"));
@@ -394,183 +394,80 @@ void SummaryGenerator::finish(int gen, const QString &path, const QStringList &i
 
 void SummaryGenerator::finishFail(int gen, const QString &path, const QString &reason)
 {
-    if (gen != m_generation.load())
+    if (gen != m_generation.current())
         return;
     m_busy = false;
-    m_proc.reset();
-    m_reply = nullptr;
     emit failed(path, reason);
 }
 
 void SummaryGenerator::runPrompt(int gen, const QString &path, const QString &prompt,
-                                 int maxNewTokens,
+                                 int maxNewTokens, bool showProgress,
                                  const std::function<void(const QString &out)> &ok,
                                  const std::function<void(const QString &reason)> &fail)
 {
-    if (!m_useOnline) {
-        runLocalPrompt(gen, prompt, maxNewTokens, ok, fail);
-        return;
-    }
-    // 云端失败不再静默回退本地（用户定案：总结用云端免费 API）：直接报错并给排查指引。
-    // map 阶段单块失败会跳过继续（见 runMapNext），全部失败才整体失败。
-    runOnlinePrompt(gen, prompt, maxNewTokens, ok,
+    // 内容总结仅走云端：失败直接报错并给排查指引。
+    // map/合并阶段单块失败会跳过继续（runBatch 里失败块留空），全部失败才整体失败。
+    runOnlinePrompt(gen, path, prompt, maxNewTokens, showProgress, ok,
                     [this, gen, fail](const QString &reason) {
-                        if (gen != m_generation.load())
+                        if (gen != m_generation.current())
                             return;
-                        fail(QStringLiteral("%1（请检查网络与 API Key；"
-                                            "或在设置切换「仅本地模型」）")
-                                 .arg(reason));
+                        fail(QStringLiteral("%1（请检查网络与 API Key）").arg(reason));
                     });
 }
 
-void SummaryGenerator::runOnlinePrompt(int gen, const QString &prompt, int maxNewTokens,
+// 一次在线调用：请求构造与响应/错误解析在 LlmUtils::postChat（供各云端功能共用），
+// 本层只负责代次守卫（stop() 后迟到的结果一律丢弃）、流式增量的节流上报、
+// 以及在途请求登记（供 stop 全部中止）。
+void SummaryGenerator::runOnlinePrompt(int gen, const QString &path, const QString &prompt,
+                                       int maxNewTokens, bool showProgress,
                                        const std::function<void(const QString &out)> &ok,
                                        const std::function<void(const QString &reason)> &fail)
 {
-    if (!m_nam)
-        m_nam = new QNetworkAccessManager(this);
-    const QString key = AppSettings::llmApiKey();
+    auto okGuard = [this, gen, ok](const QString &out) {
+        if (gen == m_generation.current())
+            ok(out);
+    };
+    auto failGuard = [this, gen, fail](const QString &reason) {
+        if (gen == m_generation.current())
+            fail(reason);
+    };
 
-    QJsonObject body;
-    // 有断点画面 → 切视觉模型（设置可配，默认 glm-4v-flash，免费）；纯文本 → 常规模型
-    const bool vision = !m_pendingFrames.isEmpty();
-    body.insert(QStringLiteral("model"),
-                vision ? (AppSettings::llmApiVisionModel().isEmpty()
-                              ? QStringLiteral("glm-4v-flash")
-                              : AppSettings::llmApiVisionModel())
-                       : onlineModel());
-    body.insert(QStringLiteral("temperature"), 0.3);
-    body.insert(QStringLiteral("max_tokens"), maxNewTokens);
-    body.insert(QStringLiteral("stream"), false);
-    if (vision) {
-        // 多模态消息：文本 + 逐帧 base64 图片（OpenAI 兼容 content 数组格式）
-        QJsonArray content;
-        content.append(QJsonObject{{QStringLiteral("type"), QStringLiteral("text")},
-                                   {QStringLiteral("text"), prompt}});
-        for (const auto &f : m_pendingFrames) {
-            QFile img(f.second);
-            if (!img.open(QIODevice::ReadOnly))
-                continue;
-            content.append(
-                QJsonObject{{QStringLiteral("type"), QStringLiteral("image_url")},
-                            {QStringLiteral("image_url"),
-                             QJsonObject{{QStringLiteral("url"),
-                                          QStringLiteral("data:image/jpeg;base64,%1")
-                                              .arg(QString::fromUtf8(
-                                                  img.readAll().toBase64()))}}}});
-        }
-        body.insert(QStringLiteral("messages"),
-                    QJsonArray{QJsonObject{{QStringLiteral("role"), QStringLiteral("user")},
-                                           {QStringLiteral("content"), content}}});
-    } else {
-        body.insert(QStringLiteral("messages"),
-                    QJsonArray{QJsonObject{{QStringLiteral("role"), QStringLiteral("user")},
-                                           {QStringLiteral("content"), prompt}}});
+    // 节流：增量可能每几十毫秒来一次，每次都重排面板会闪。末次增量不补发——
+    // finish() 会照常发 finished(全文)，面板以完整渲染收尾。
+    std::function<void(const QString &)> onDelta;
+    if (showProgress) {
+        auto clock = std::make_shared<QElapsedTimer>();
+        clock->start();
+        onDelta = [this, gen, path, clock](const QString &soFar) {
+            if (gen != m_generation.current())
+                return; // 已被 stop() 作废
+            if (clock->elapsed() < kPartialIntervalMs)
+                return;
+            clock->restart();
+            emit partial(path, soFar);
+        };
     }
 
-    QNetworkRequest req{QUrl(chatEndpoint())};
-    req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
-    req.setRawHeader("Authorization", "Bearer " + key.toUtf8());
-    req.setTransferTimeout(kOnlineTimeoutMs);
+    LlmUtils::ChatParams params;
+    params.maxNewTokens = maxNewTokens;
+    params.temperature = 0.3;
 
-    QNetworkReply *reply = m_nam->post(req, QJsonDocument(body).toJson(QJsonDocument::Compact));
-    m_reply = reply;
-    const auto onFail = [this, gen, fail](const QString &reason) {
-        if (gen != m_generation.load())
-            return; // 已被 stop() 作废
-        fail(reason);
-    };
-    connect(reply, &QNetworkReply::finished, this,
-            [this, reply, gen, ok, onFail]() {
-                if (m_reply == reply)
-                    m_reply = nullptr;
-                reply->deleteLater();
-                if (gen != m_generation.load())
-                    return; // 已被 stop() 作废
+    QNetworkReply *reply = nullptr;
+    if (m_pendingFrames.isEmpty()) {
+        reply = LlmUtils::postChat(prompt, params, okGuard, failGuard, onDelta);
+    } else {
+        // 有断点画面 → 切视觉模型（设置可配，默认 glm-4v-flash，免费）
+        params.model = AppSettings::llmApiVisionModel().isEmpty()
+                           ? QStringLiteral("glm-4v-flash")
+                           : AppSettings::llmApiVisionModel();
+        QStringList framePaths;
+        framePaths.reserve(m_pendingFrames.size());
+        for (const auto &f : m_pendingFrames)
+            framePaths << f.second;
+        reply = LlmUtils::postVisionChat(prompt, framePaths, params, okGuard, failGuard, onDelta);
+    }
 
-                const QByteArray data = reply->readAll();
-                // OpenAI 兼容错误体：{"error":{"message":"…"}}
-                const QJsonObject errObj =
-                    QJsonDocument::fromJson(data).object().value(QStringLiteral("error")).toObject();
-                const QString errMsg = errObj.value(QStringLiteral("message")).toString();
-
-                const int status =
-                    reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-                if (reply->error() != QNetworkReply::NoError) {
-                    QString reason = QStringLiteral("网络错误：%1").arg(reply->errorString());
-                    if (status > 0)
-                        reason = QStringLiteral("在线 API HTTP %1：%2")
-                                     .arg(status)
-                                     .arg(errMsg.isEmpty() ? reply->errorString() : errMsg);
-                    onFail(reason);
-                    return;
-                }
-                if (status != 200) {
-                    onFail(QStringLiteral("在线 API HTTP %1：%2")
-                               .arg(status)
-                               .arg(errMsg.isEmpty() ? QStringLiteral("服务异常") : errMsg));
-                    return;
-                }
-
-                const QJsonObject root = QJsonDocument::fromJson(data).object();
-                const QJsonObject msg =
-                    root.value(QStringLiteral("choices")).toArray()
-                        .at(0).toObject().value(QStringLiteral("message")).toObject();
-                const QString text = msg.value(QStringLiteral("content")).toString().trimmed();
-                if (text.isEmpty())
-                    onFail(QStringLiteral("在线 API 返回为空"));
-                else
-                    ok(text);
-            });
-}
-
-void SummaryGenerator::runLocalPrompt(int gen, const QString &prompt, int maxNewTokens,
-                                      const std::function<void(const QString &out)> &ok,
-                                      const std::function<void(const QString &reason)> &fail)
-{
-    auto proc = std::make_shared<QProcess>();
-    proc->setProgram(m_cli);
-    proc->setArguments({QStringLiteral("-m"), m_model,
-                        QStringLiteral("--temp"), QStringLiteral("0.3"),
-                        QStringLiteral("-c"), QStringLiteral("8192"),
-                        QStringLiteral("-n"), QString::number(maxNewTokens),
-                        QStringLiteral("--no-display-prompt"),
-                        QStringLiteral("-st"), // 新版 llama-cli：单轮生成完即退出（缺省会进交互等 stdin）
-                        QStringLiteral("-p"), prompt});
-    m_proc = proc;
-    QtConcurrent::run([this, proc, gen, ok, fail]() {
-        proc->start();
-        if (!proc->waitForStarted(30000)) {
-            QMetaObject::invokeMethod(this,
-                                      [gen, fail]() { fail(QStringLiteral("llama-cli 启动失败")); },
-                                      Qt::QueuedConnection);
-            return;
-        }
-        QByteArray out;
-        out.reserve(1 << 20);
-        while (proc->state() == QProcess::Running) {
-            if (gen != m_generation.load()) {
-                proc->kill();
-                proc->waitForFinished(3000);
-                return;
-            }
-            if (proc->waitForReadyRead(200))
-                out += proc->readAllStandardOutput();
-            else
-                proc->readAllStandardError(); // 排空 llama 日志
-        }
-        out += proc->readAllStandardOutput();
-        const bool norm = proc->exitStatus() == QProcess::NormalExit && proc->exitCode() == 0;
-        const QString text = QString::fromUtf8(out).trimmed();
-        QMetaObject::invokeMethod(this,
-                                  [this, gen, norm, text, ok, fail]() {
-                                      if (gen == m_generation.load()) {
-                                          if (norm && !text.isEmpty())
-                                              ok(text);
-                                          else
-                                              fail(QStringLiteral("llama-cli 生成失败"));
-                                      }
-                                  },
-                                  Qt::QueuedConnection);
-    });
+    m_replies.insert(reply);
+    // reply 由 LlmUtils 在 finished 后 deleteLater；销毁时从在途集合摘除
+    connect(reply, &QObject::destroyed, this, [this, reply]() { m_replies.remove(reply); });
 }

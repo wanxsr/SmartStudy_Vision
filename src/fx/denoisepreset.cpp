@@ -1,9 +1,10 @@
 #include "denoisepreset.h"
 
+#include "devroot.h"
 #include "logger.h"
+#include "mediautils.h"
 #include "settingsdialog.h"
 
-#include <QCryptographicHash>
 #include <QCoreApplication>
 #include <QDir>
 #include <QFileInfo>
@@ -79,7 +80,7 @@ QString locateRnnoiseModel()
         return configured;
     const QString name = QStringLiteral("sh.rnnn"); // 语音×录音噪声训练，网课场景主选
     const QString appDir = QCoreApplication::applicationDirPath();
-    const QStringList candidates = {
+    QStringList candidates = {
         QDir(appDir).absoluteFilePath(QStringLiteral("tools/rnnoise/") + name),
         QDir::fromNativeSeparators(QCoreApplication::applicationDirPath()
                                    + QStringLiteral("/../../tools/rnnoise/")
@@ -87,6 +88,10 @@ QString locateRnnoiseModel()
         QDir::fromNativeSeparators(
             QDir(QCoreApplication::applicationDirPath()).absoluteFilePath(name)),
     };
+    // 兜底：源码树（编译期注入，见 devroot.h）——exe 误落任何构建目录也能找到
+    const QString devDir = DevRoot::candidate(QStringLiteral("tools/rnnoise"));
+    if (!devDir.isEmpty())
+        candidates << QDir(devDir).absoluteFilePath(name);
     for (const QString &c : candidates)
         if (QFileInfo::exists(c))
             return c;
@@ -115,14 +120,9 @@ QString buildDenoiseChain()
 
 QString denoisedCachePath(const QString &logicalPath)
 {
-    const QFileInfo fi(logicalPath);
-    const QString basis = QStringLiteral("%1|%2|%3")
-                              .arg(fi.absoluteFilePath())
-                              .arg(fi.size())
-                              .arg(fi.lastModified().toMSecsSinceEpoch());
-    const QString key = QString::fromUtf8(
-        QCryptographicHash::hash(basis.toUtf8(), QCryptographicHash::Md5).toHex().left(16));
-    return QDir::temp().filePath(QStringLiteral("ssv_denoise_%1.mkv").arg(key));
+    // 缓存键口径与音频缓存一致（路径|大小|mtime 的 MD5 前缀，公共层 MediaUtils）
+    return QDir::temp().filePath(
+        QStringLiteral("ssv_denoise_%1.mkv").arg(MediaUtils::cacheKey(logicalPath)));
 }
 
 } // namespace DenoisePreset

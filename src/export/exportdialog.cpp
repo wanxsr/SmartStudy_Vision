@@ -5,6 +5,7 @@
 #include "fontlibrary.h"
 #include "silencedetector.h"
 #include "denoisepreset.h"
+#include "mediautils.h"
 #include "silencestore.h"
 #include "subtitletypes.h"
 #include "subtitlestore.h"
@@ -30,6 +31,7 @@
 #include <QRegularExpression>
 #include <QTimeEdit>
 #include <QVBoxLayout>
+#include <QtConcurrent>
 
 namespace {
 
@@ -101,10 +103,10 @@ bool probeVideoSize(const QString &ff, const QString &path, int *w, int *h)
 // 烧录字幕样式（force_style）：与播放器字幕设置一致（字体/字号/颜色/字重/底边距）。
 // SRT 由 libass 以 PlayResY=288 渲染 → 字号/边距按画面高度等比换算；
 // 无描边无阴影，贴近播放器的透明底观感。
-QString burnStyleSuffix(const QString &ff, const QString &src)
+// probedHeight 为对话框打开时后台预探测到的画面高度（<=0 时退回 720 基准）。
+QString burnStyleSuffix(int probedHeight)
 {
-    int vh = 0, vw = 0;
-    const int refH = probeVideoSize(ff, src, &vw, &vh) && vh > 0 ? vh : 720;
+    const int refH = probedHeight > 0 ? probedHeight : 720;
     const int fontSize = qMax(6, qRound(AppSettings::subtitleFontSize() * 288.0 / refH));
     const int marginV = qMax(2, qRound(AppSettings::subtitleBottomMargin() * 288.0 / refH) + 2);
     const QString family = AppSettings::subtitleFontFamily().isEmpty()
@@ -205,6 +207,21 @@ ExportDialog::ExportDialog(const QString &srcPath, qint64 durationMs, QWidget *p
     m_hasCues = SubtitleStore::instance().hasCues(srcPath);
     m_hasRanges = SilenceStore::instance().hasRanges(srcPath);
 
+    // 后台预探测视频分辨率：烧录字幕的字号/边距按画面高度换算，而同步 ffmpeg 探测
+    // 最长 8s——不能等用户点「开始导出」时才在 GUI 线程跑。以 this 为上下文接收结果，
+    // 对话框先销毁则回调自动丢弃。
+    const QString ff = MediaUtils::findFfmpeg();
+    if (!ff.isEmpty() && QFileInfo::exists(srcPath)) {
+        (void)QtConcurrent::run([ff, srcPath]() {
+            int w = 0, h = 0;
+            const bool ok = probeVideoSize(ff, srcPath, &w, &h);
+            return ok ? h : 0;
+        }).then(this, [this](int probed) {
+            if (probed > 0)
+                m_probedHeight = probed;
+        });
+    }
+
     const QFileInfo info(srcPath);
     QString base = info.completeBaseName();
     if (base.isEmpty())
@@ -256,6 +273,13 @@ ExportDialog::ExportDialog(const QString &srcPath, qint64 durationMs, QWidget *p
     timeRow->addWidget(new QLabel(QStringLiteral("到"), rangeBox));
     timeRow->addWidget(m_endEdit);
     timeRow->addStretch();
+    // QTimeEdit 一天回绕（%24）：超长视频的自定义范围会与预期不符，明确提示
+    if (durationMs >= 24 * 3600000LL) {
+        const QString tip = QStringLiteral("该视频超过 24 小时，自定义起止时间只能表示一天以内，"
+                                           "建议使用「整段视频」导出");
+        m_startEdit->setToolTip(tip);
+        m_endEdit->setToolTip(tip);
+    }
     rlay->addWidget(m_allRadio);
     rlay->addWidget(m_rangeRadio);
     rlay->addLayout(timeRow);
@@ -402,7 +426,7 @@ bool ExportDialog::ensureFfmpeg(QString *outPath) const
 {
     QString ff = AppSettings::ffmpegPath();
     if (ff.isEmpty())
-        ff = SilenceDetector::findFfmpeg();
+        ff = MediaUtils::findFfmpeg();
     if (ff.isEmpty()) {
         m_status->setText(QStringLiteral("未找到 ffmpeg，请在「设置」中配置路径"));
         Logger::instance().error(QStringLiteral("导出失败：未找到 ffmpeg"));
@@ -569,8 +593,12 @@ void ExportDialog::buildPlans()
     // 滤镜分两条链：vf 处理画面（画质增强/烧录字幕），af 处理声音（降噪 afftdn）
     QStringList vf;
     QStringList af;
-    if (m_enhance->isChecked())
-        vf << QStringLiteral("eq=contrast=1.12:saturation=1.32");
+    if (m_enhance->isChecked()) {
+        // 导出联动：优先用播放器当前生效参数的等价滤镜串（智能模式=Agent 锁定参数，
+        // 手动模式=四段滑杆），与用户播放时看到的画面一致；无可用参数退回内置默认增强
+        const QString chain = m_enhanceChainProvider ? m_enhanceChainProvider() : QString();
+        vf << (chain.isEmpty() ? QStringLiteral("eq=contrast=1.12:saturation=1.32") : chain);
+    }
     if (m_denoise->isChecked())
         af << DenoisePreset::buildDenoiseChain(); // 统一降噪链（标准/AI 档 + 强度 + 带宽前置）
     if (burn) {
@@ -579,7 +607,7 @@ void ExportDialog::buildPlans()
                                    : makeSubtitleFile(custom ? startMs : 0);
         if (!srt.isEmpty())
             vf << QStringLiteral("subtitles=%1%2")
-                      .arg(escapeFilterPath(srt), burnStyleSuffix(ff, m_src)); // 样式与播放一致
+                      .arg(escapeFilterPath(srt), burnStyleSuffix(m_probedHeight)); // 样式与播放一致
     }
 
     QString mergeSrc = m_src;
@@ -714,11 +742,15 @@ void ExportDialog::buildPlans()
                     QStringLiteral("-c"), QStringLiteral("copy"),
                     QStringLiteral("-movflags"), QStringLiteral("+faststart"), m_out};
         fin.label = remove ? QStringLiteral("写出去除静音后的视频") : QStringLiteral("复制输出");
-        // 直接复制可能因源编码与 MP4 不兼容而失败（如 WMV/部分 AVI/特殊音轨）→ 重编码兜底
-        m_fallbackPlan.args = encodeArgs(m_src, false, true);
-        m_fallbackPlan.label = QStringLiteral("兼容模式：重新编码输出");
-        m_fallbackPlan.weightMs = m_srcDurationMs;
-        m_hasFallback = true;
+        // 直接复制可能因源编码与 MP4 不兼容而失败（如 WMV/部分 AVI/特殊音轨）→ 重编码兜底。
+        // 去静音路径的兜底已在上文设为 filter_complex 精确重切（对源重编码会把静音带回来、
+        // 却报成功）——这里只在还没设过兜底时才覆盖。
+        if (!m_hasFallback) {
+            m_fallbackPlan.args = encodeArgs(m_src, false, true);
+            m_fallbackPlan.label = QStringLiteral("兼容模式：重新编码输出");
+            m_fallbackPlan.weightMs = m_srcDurationMs;
+            m_hasFallback = true;
+        }
     } else {
         fin.args = encodeArgs(mergeSrc, needsRangeCut, false);
         if (remove)
@@ -761,7 +793,7 @@ void ExportDialog::startNext()
     }
     QString ff = AppSettings::ffmpegPath();
     if (ff.isEmpty())
-        ff = SilenceDetector::findFfmpeg();
+        ff = MediaUtils::findFfmpeg();
 
     const Plan &p = m_plans.at(m_step);
     m_status->setText(p.label);

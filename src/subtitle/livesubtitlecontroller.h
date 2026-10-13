@@ -15,7 +15,7 @@
 #include <functional>
 #include <memory>
 
-class WhisperEngine;
+class AsrEngine;
 
 class LiveSubtitleController : public QObject
 {
@@ -39,6 +39,10 @@ signals:
     void cuesUpdated(const QString &path);   // 已识别片段写入存储（节流后）
     void stateChanged(const QString &info);  // 进度描述（空串=清空）
     void recognitionComplete(const QString &path); // 全片时长已识别完毕（供触发整片校对等收尾）
+    // 全片覆盖完毕但一条字幕都没识别出来：这不是"识别完整"而是识别失败
+    // （无音轨/纯音乐/音量过低/引擎异常）。主窗口据此置任务失败且不标 recognized，
+    // 保持视频可重试，避免"已识别完整"假成功把该视频焊死
+    void recognitionFailed(const QString &path, const QString &reason);
 
 private:
     void recognizeFrom(qint64 anchorMs);
@@ -63,12 +67,13 @@ private:
     qint64 m_nextStartMs = 0;              // 向后填充游标
     QVector<QPair<qint64, qint64>> m_covered; // 已识别覆盖的区间（合并排序）
     int m_emptyRuns = 0;                   // 连续空结果数（静音段/失败防护）
+    bool m_anyCues = false;                // 本次启动以来是否识别出过字幕（全程零条=失败而非完成）
 
     QVector<Subtitle::Cue> m_pending; // 待落盘片段（节流合并）
     QElapsedTimer m_pushClock;
     qint64 m_lastPush = -1000;
 
-    std::shared_ptr<WhisperEngine> m_engine; // 每窗口独立引擎，重锚时弃用旧的
+    std::shared_ptr<AsrEngine> m_engine; // 每窗口独立引擎，重锚时弃用旧的
     QTimer *m_pushTimer = nullptr;
     QTimer *m_pollTimer = nullptr;           // 轮询播放头，驱动重锚/向后填充
 

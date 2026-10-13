@@ -96,3 +96,5 @@ err.log
 .qtc_clangd/
 .vscode/
 .vs/
+/tools/opencv/
+/.zcode/

@@ -1,0 +1,233 @@
+#include "mindmapgenerator.h"
+
+#include "llmutils.h"
+#include "settingsdialog.h"
+
+#include <QNetworkReply>
+#include <QRegularExpression>
+#include <QSet>
+
+// ===== MindMapGenerator 实现 =====
+// 材料按行编号 → 模型回 JSON 层级（叶子带 ref 行号）→ ref 反查时间/来源/原文。
+
+namespace {
+
+// 行内第一个时间戳（[HH:MM:SS] / [MM:SS] / 裸 HH:MM:SS）→ 毫秒，并从文本抹掉
+qint64 takeTime(QString *line)
+{
+    static const QRegularExpression re(
+        QStringLiteral("\\[?(\\d{1,2}):(\\d{2})(?::(\\d{2}))?\\]?"));
+    const QRegularExpressionMatch m = re.match(*line);
+    if (!m.hasMatch())
+        return -1;
+    const int a = m.captured(1).toInt();
+    const int b = m.captured(2).toInt();
+    const bool hasSec = !m.captured(3).isEmpty();
+    const qint64 ms = hasSec ? (qint64(a) * 3600 + qint64(b) * 60 + m.captured(3).toInt()) * 1000
+                             : (qint64(a) * 60 + b) * 1000;
+    line->remove(m.capturedStart(), m.capturedLength());
+    return ms;
+}
+
+// 正文自带的列表序号：1) / 2、 / 3.（后跟空白）/ (4) / 一、
+const QRegularExpression &listMarkerRe()
+{
+    static const QRegularExpression re(
+        QStringLiteral("^\\s*(?:\\(\\s*\\d{1,2}\\s*\\)"
+                       "|\\d{1,2}\\s*[)）、]"
+                       "|\\d{1,2}[.．](?=\\s)"
+                       "|[一二三四五六七八九十]{1,3}\\s*[、）.．])\\s*"));
+    return re;
+}
+
+QString buildPrompt(const QVector<MindMapGenerator::MaterialLine> &lines)
+{
+    QString body;
+    body.reserve(lines.size() * 48);
+    for (int i = 0; i < lines.size(); ++i)
+        body += QStringLiteral("%1. %2\n").arg(i + 1).arg(lines.at(i).text);
+
+    return QStringLiteral(
+        "你是课堂视频的思维导图整理助手。下面是某节课的内容总结、知识点、知识卡片与断点"
+        "（已按行编号）。请把这份材料整理成一张层级思维导图，严格输出一个 JSON 对象"
+        "（不要 markdown 代码块、不要任何解释文字），格式：\n"
+        "{\"title\":\"视频主题\",\"children\":[{\"title\":\"分支\","
+        "\"children\":[{\"title\":\"要点\",\"ref\":12}]}]}\n"
+        "规则：\n"
+        "1. 顶层 title 是整节课的主题（不超过 10 字）；\n"
+        "2. 顶层 children 是 3~6 个分支；每个分支 2~6 个子节点；子节点下可以再挂 1~3 个"
+        "叶子；总层数（不含顶层）最多 3 层，用不满就少挂，不要为了凑层硬造；\n"
+        "3. 叶子节点必须带 ref 字段 = 下面清单里真实存在的行号，指出这个要点来自哪一行；"
+        "分支节点不带 ref；\n"
+        "4. 所有 title 都要短（不超过 12 字），是提炼概括而不是照抄原句；\n"
+        "5. 同一个要点只出现一次；不要解释、不要注释；确实无法整理时只输出 {\"title\":\"无\"}。\n\n"
+        "材料：\n%1").arg(body);
+}
+
+} // namespace
+
+MindMapGenerator::MindMapGenerator(QObject *parent)
+    : QObject(parent)
+{
+}
+
+MindMapGenerator::~MindMapGenerator()
+{
+    stop();
+}
+
+bool MindMapGenerator::available() const
+{
+    return !AppSettings::llmApiKey().isEmpty();
+}
+
+void MindMapGenerator::stop()
+{
+    ++m_generation;
+    m_busy = false;
+    if (m_reply) {
+        QNetworkReply *r = m_reply;
+        m_reply = nullptr;
+        r->abort();
+    }
+}
+
+QVector<MindMapGenerator::MaterialLine> MindMapGenerator::buildMaterialLines(
+    const QString &summary, const QVector<KnowledgePoint> &points,
+    const QVector<KnowledgeCard> &cards, const QVector<QPair<qint64, QString>> &clips,
+    int maxLines)
+{
+    QVector<MaterialLine> lines;
+    QSet<QString> seen; // 同文去重（卡片管线会把概念卡同步进知识点库，两路材料天然重叠）
+
+    auto push = [&](qint64 ms, const QString &text, int source) {
+        const QString t = text.simplified();
+        if (t.isEmpty() || lines.size() >= maxLines)
+            return;
+        const QString key = t.toLower();
+        if (seen.contains(key))
+            return;
+        seen.insert(key);
+        lines << MaterialLine{ms, t, source};
+    };
+
+    // 一、内容总结：逐行清洗（去 markdown 标题/列表符/序号/加粗，时间戳抹掉自留）
+    const QStringList raw = summary.split(QLatin1Char('\n'));
+    for (const QString &r : raw) {
+        QString line = r.trimmed();
+        if (line.isEmpty() || line.startsWith(QLatin1Char('#')))
+            continue;
+        const qint64 ms = takeTime(&line);
+        line.remove(QStringLiteral("**"));
+        while (!line.isEmpty() && QStringLiteral("*-+•").contains(line.at(0)))
+            line.remove(0, 1);
+        line.remove(listMarkerRe());
+        line = line.trimmed();
+        if (line.size() < 2)
+            continue;
+        push(ms < 0 ? 0 : ms, line, MindMap::Summary);
+        if (lines.size() >= maxLines)
+            return lines;
+    }
+    // 二、知识点：term 为主、片段补充上下文（供叶子 tooltip）
+    for (const KnowledgePoint &p : points) {
+        if (p.term.trimmed().isEmpty())
+            continue;
+        QString text = p.term.trimmed();
+        const QString snip = p.snippet.trimmed();
+        if (!snip.isEmpty() && snip != text)
+            text += QStringLiteral("：%1").arg(snip.left(60));
+        push(p.startMs, text, MindMap::Point);
+    }
+    // 三、知识卡片（只取分段卡：答疑/总览卡不是知识结构）。概括放宽到 120 字——
+    // 深化后的卡片概括信息量足够当导图叶子注解，详解不进导图（叶子须短）
+    for (const KnowledgeCard &c : cards) {
+        if (c.type != KnowledgeCard::Segment || c.title.trimmed().isEmpty())
+            continue;
+        QString text = QStringLiteral("卡片｜%1").arg(c.title.trimmed());
+        const QString sm = c.summary.trimmed();
+        if (!sm.isEmpty())
+            text += QStringLiteral("：%1").arg(sm.left(120));
+        push(c.startMs, text, MindMap::Card);
+    }
+    // 四、断点标签
+    for (const auto &cl : clips) {
+        const QString label = cl.second.trimmed();
+        if (label.isEmpty())
+            continue;
+        push(cl.first, QStringLiteral("断点｜%1").arg(label), MindMap::Clip);
+    }
+    return lines;
+}
+
+void MindMapGenerator::generateAsync(const QString &videoPath,
+                                     const QVector<MaterialLine> &lines)
+{
+    if (videoPath.isEmpty())
+        return;
+    if (m_busy) {
+        emit failed(videoPath, QStringLiteral("已有思维导图生成在进行"));
+        return;
+    }
+    if (!available()) {
+        emit failed(videoPath,
+                    QStringLiteral("未配置在线 API Key：请在「设置 → 在线 API」粘贴 Key"));
+        return;
+    }
+    if (lines.isEmpty()) {
+        emit failed(videoPath,
+                    QStringLiteral("没有可用材料：请先生成内容总结/知识卡片，或添加断点"));
+        return;
+    }
+
+    m_busy = true;
+    const int gen = ++m_generation;
+    m_reply = nullptr;
+
+    emit stateChanged(QStringLiteral("整理思维导图…"));
+
+    LlmUtils::ChatParams params;
+    params.maxNewTokens = 2048;
+    params.temperature = 0.2;
+
+    // ref 反查：行号 → 时间/来源/原文（越界行号 = 模型编的，叶子退化为无出处节点）
+    auto resolve = [lines](int ref, qint64 *ms, int *source, QString *note) {
+        if (ref < 1 || ref > lines.size())
+            return;
+        const MaterialLine &l = lines.at(ref - 1);
+        if (ms)
+            *ms = l.ms > 0 ? l.ms : -1;
+        if (source)
+            *source = l.source;
+        if (note)
+            *note = l.text;
+    };
+
+    QNetworkReply *reply = LlmUtils::postChat(
+        buildPrompt(lines), params,
+        [this, gen, videoPath, resolve](const QString &text) {
+            if (gen != m_generation.load())
+                return; // 已被 stop() 作废
+            m_busy = false;
+            MindMap::Node root;
+            if (!MindMap::parseLlmJson(text, resolve, &root) || root.children.isEmpty()
+                || root.title == QStringLiteral("无")) {
+                emit failed(videoPath, QStringLiteral("未能从材料整理出思维导图（模型输出无效）"));
+                return;
+            }
+            emit finished(videoPath, root);
+        },
+        [this, gen, videoPath](const QString &reason) {
+            if (gen != m_generation.load())
+                return;
+            m_busy = false;
+            emit failed(videoPath, reason);
+        });
+
+    m_reply = reply;
+    // reply 由 LlmUtils 在 finished 后 deleteLater；销毁时摘除（判等防误清下一个请求）
+    connect(reply, &QObject::destroyed, this, [this, reply]() {
+        if (m_reply == reply)
+            m_reply = nullptr;
+    });
+}

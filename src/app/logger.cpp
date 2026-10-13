@@ -1,6 +1,68 @@
 #include "logger.h"
 
 #include <QDateTime>
+#include <QDebug>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QStandardPaths>
+
+namespace {
+
+// 文件日志：超过该大小轮转为 .old（保留上一份，够定位大多数问题）
+constexpr qint64 kMaxLogBytes = 5 * 1024 * 1024;
+
+QMutex g_fileMutex;
+QtMessageHandler g_prevHandler = nullptr;
+
+QString logFilePath()
+{
+    return QStandardPaths::writableLocation(QStandardPaths::AppDataLocation)
+        + QStringLiteral("/logs/zhiying.log");
+}
+
+void appendToFile(const QString &line)
+{
+    QMutexLocker lock(&g_fileMutex);
+    const QString path = logFilePath();
+    QDir().mkpath(QFileInfo(path).absolutePath());
+    // 超限轮转：删旧 .old，当前改名 .old，从头再写
+    QFileInfo info(path);
+    if (info.size() > kMaxLogBytes) {
+        const QString old = path + QStringLiteral(".old");
+        QFile::remove(old);
+        QFile::rename(path, old);
+    }
+    QFile f(path);
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text))
+        return; // 目录不可写等场景静默放弃，只丢文件侧不影响运行
+    f.write(line.toUtf8());
+    f.write("\n");
+}
+
+void fileMessageHandler(QtMsgType type, const QMessageLogContext &context, const QString &msg)
+{
+    const char *typeStr = "Info";
+    switch (type) {
+    case QtDebugMsg: typeStr = "Debug"; break;
+    case QtInfoMsg: typeStr = "Info"; break;
+    case QtWarningMsg: typeStr = "Warning"; break;
+    case QtCriticalMsg: typeStr = "Critical"; break;
+    case QtFatalMsg: typeStr = "Fatal"; break;
+    }
+    QString line = QStringLiteral("[%1][%2] %3")
+                       .arg(QDateTime::currentDateTime().toString(
+                                QStringLiteral("yyyy-MM-dd HH:mm:ss")),
+                            QString::fromLatin1(typeStr), msg);
+    if (context.category && *context.category && qstrcmp(context.category, "default") != 0)
+        line += QStringLiteral(" (%1)").arg(QString::fromLatin1(context.category));
+    appendToFile(line);
+    // 保留 Qt 缺省输出（Qt Creator 应用程序输出 / 控制台仍可见）
+    if (g_prevHandler)
+        g_prevHandler(type, context, msg);
+}
+
+} // namespace
 
 Logger &Logger::instance()
 {
@@ -8,32 +70,37 @@ Logger &Logger::instance()
     return s_logger;
 }
 
-QString Logger::levelName(int level)
+void Logger::initFileLogging()
 {
-    switch (level) {
-    case LogLevel::Debug:
-        return QStringLiteral("调试");
-    case LogLevel::Info:
-        return QStringLiteral("信息");
-    case LogLevel::Warning:
-        return QStringLiteral("警告");
-    case LogLevel::Error:
-        return QStringLiteral("错误");
+    {
+        QMutexLocker lock(&g_fileMutex);
+        if (g_prevHandler) // 已安装过（幂等）
+            return;
+        g_prevHandler = qInstallMessageHandler(fileMessageHandler);
     }
-    return QStringLiteral("未知");
+    appendToFile(QStringLiteral("========== 知映启动 %1 ==========")
+                     .arg(QDateTime::currentDateTime().toString(
+                         QStringLiteral("yyyy-MM-dd HH:mm:ss"))));
 }
 
 void Logger::log(int level, const QString &message)
 {
-    const QString timestamp = QDateTime::currentDateTime().toString(QStringLiteral("HH:mm:ss"));
-    {
-        QMutexLocker locker(&m_mutex);
-        m_buffer.append(QStringLiteral("[%1] [%2] %3")
-                            .arg(timestamp, levelName(level), message));
-        while (m_buffer.size() > m_maxEntries)
-            m_buffer.removeFirst();
+    // 转发到 Qt 日志分类：Qt Creator「应用程序输出」/控制台可见，可经
+    // QT_LOGGING_RULES 过滤。历史版本写入内存缓冲，但缓冲从未被任何界面读取。
+    const QString line = QStringLiteral("[%1] %2")
+                             .arg(QDateTime::currentDateTime().toString(QStringLiteral("HH:mm:ss")),
+                                  message);
+    switch (level) {
+    case LogLevel::Warning:
+        qWarning().noquote() << line;
+        break;
+    case LogLevel::Error:
+        qCritical().noquote() << line;
+        break;
+    default:
+        qDebug().noquote() << line;
+        break;
     }
-    emit messageLogged(level, timestamp, message);
 }
 
 void Logger::info(const QString &message)
@@ -49,16 +116,4 @@ void Logger::warn(const QString &message)
 void Logger::error(const QString &message)
 {
     log(LogLevel::Error, message);
-}
-
-void Logger::clear()
-{
-    QMutexLocker locker(&m_mutex);
-    m_buffer.clear();
-}
-
-QString Logger::buffer() const
-{
-    QMutexLocker locker(&m_mutex);
-    return m_buffer.join(QLatin1Char('\n'));
 }
