@@ -243,8 +243,9 @@ private:
     qint64 m_lastSceneSampleMs = -1000;
     qint64 m_lastSceneEmitMs = -100000;
     qint64 m_lastSceneFrameMs = -1;
+    // 阈值 0.5f 是实际生效口径（与下方帧回调的 diff 比较同源；构造参数曾是死参数）
     std::unique_ptr<SceneChangeDetector> m_sceneDetector =
-        std::make_unique<SceneChangeDetector>(0.55f);
+        std::make_unique<SceneChangeDetector>(0.5f);
 
     // M5：滤镜 + 智能跳静音（降噪已改为音频降噪，见 m_denoiseAudioOn）
     bool m_enhanceOn = false;

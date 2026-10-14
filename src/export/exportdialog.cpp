@@ -839,6 +839,9 @@ void ExportDialog::startNext()
     m_status->setText(p.label);
     m_log->appendPlainText(p.label);
     m_errBuf.clear();
+    // 最后一步才是写出 m_out 的一步：开跑后才允许取消/失败时清理半截输出
+    //（此前任意一步失败就无条件删 m_out，会误删上一次成功导出的成片——红队复审 2026-10-14）
+    m_outTouched = (m_step == m_plans.size() - 1);
 
     // 注意 prepend 是"后插的排前面"：依次 prepend(-progress/pipe:1/-hide_banner) 会得到
     // "pipe:1 -progress" 的错序，ffmpeg 把 pipe:1 当输入文件而报错——必须按正确顺序拼接
@@ -891,6 +894,10 @@ void ExportDialog::startNext()
     });
 
     m_proc->start(ff, args);
+    // FailedToStart 会在上面同步重入 onFinished（清 m_proc/可能已切 fallback）：直接返回，
+    // 否则下面的 ProcessRegistry::add 与对 p 的引用都踩在被重入改写的状态上
+    if (!m_proc)
+        return;
     ProcessRegistry::add(m_proc);
 }
 
@@ -906,8 +913,10 @@ void ExportDialog::onFinished(int code)
             m_status->setText(QStringLiteral("已取消"));
             m_log->appendPlainText(QStringLiteral("导出已取消"));
         }
-        // 半截输出文件不可播（mp4 缺 moov），留在目标路径与"已取消/失败"语义不符
-        QFile::remove(m_out);
+        // 半截输出文件不可播（mp4 缺 moov）：仅当本次最终步已开写过才删——
+        // 无条件删会误删目标路径上既有的有效成片（红队复审 2026-10-14）
+        if (m_outTouched)
+            QFile::remove(m_out);
         cleanupTmp();
         m_run->setEnabled(true);
         m_cancel->setEnabled(false);
@@ -937,7 +946,8 @@ void ExportDialog::onFinished(int code)
         m_log->appendPlainText(err.isEmpty() ? QStringLiteral("ffmpeg 无错误输出")
                                               : err.right(800));
         Logger::instance().error(QStringLiteral("导出失败：%1").arg(err.right(300)));
-        QFile::remove(m_out); // 失败的半截输出不可播，清掉
+        if (m_outTouched)
+            QFile::remove(m_out); // 失败的半截输出不可播，仅限本次已开写的情况才清
         cleanupTmp();
         m_run->setEnabled(true);
         m_cancel->setEnabled(false);

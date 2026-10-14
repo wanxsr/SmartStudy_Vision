@@ -96,6 +96,7 @@ private:
     QByteArray m_errBuf;
     bool m_cancelled = false;
     bool m_finished = false;
+    bool m_outTouched = false; // 最终步（写出 m_out）已开跑：取消/失败才允许删半截输出
     std::function<QString()> m_enhanceChainProvider; // 播放器参数 → 等价滤镜串（导出联动）
 };
 

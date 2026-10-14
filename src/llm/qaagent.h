@@ -96,6 +96,8 @@ private:
     // 调用方不再把该任务计入失败。连续提问/多段并发的请求突增是免费 Key 限流主因；
     // 分钟级持续限流重试也过不去，仍会明确报错。
     bool tryRetryJob(bool isText, int index, const QString &reason);
+    // 重发等待：并发闸满则指数退避（3s→6s→…封顶 60s），闸开才真正 launch
+    void fireRetryLater(bool isText, int index, int gen, int delayMs);
     void onExtractJobDone(bool isText, const QString &out, bool ok, const QString &failReason);
     void abortExtractJobs(const QString &reason); // 字幕段失败 → 整体失败（画面批次可缺）
     void maybeMergeAndFinish();

@@ -665,8 +665,9 @@ void QaAgent::startFrameScan(qint64 horizonMs)
                 maybeMergeAndFinish(); // 字幕已先跑完且扫描颗粒无收的情形
             });
     watcher->setFuture(QtConcurrent::mapped(
-        stamps, [ff, video, dir, gen, this](qint64 ms) -> QString {
-            if (gen != m_generation->load())
+        stamps, [ff, video, dir, gen, genPtr = m_generation](qint64 ms) -> QString {
+            // 按值捕获 shared_ptr（不是 this）：池线程只触碰计数器副本，QaAgent 先亡无 UAF
+            if (gen != genPtr->load())
                 return QString(); // 已作废：不再抓
             return FrameGrabber::grabAt(ff, video, ms, kScanFrameWidth, dir);
         }));
@@ -800,17 +801,19 @@ bool QaAgent::tryRetryJob(bool isText, int index, const QString &reason)
     QTimer::singleShot(15000, this, [this, gen, isText, index]() {
         if (gen != m_generation->load() || !m_busy)
             return; // 已停止/新提问：不再重发
-        if (m_inFlight >= kExtractConcurrency) {
-            // 并发闸已被其它完成回调填满：重发会让在途数瞬时越过免费 Key 上限——
-            // 稍候 3 秒再试一次（代次守卫仍在，stop/新提问安全）
-            QTimer::singleShot(3000, this, [this, gen, isText, index]() {
-                if (gen != m_generation->load() || !m_busy)
-                    return;
-                if (isText)
-                    launchTextChunk(index);
-                else if (index < m_visionBatches.size())
-                    launchVisionBatch(index);
-            });
+        fireRetryLater(isText, index, gen, 3000);
+    });
+    return true;
+}
+
+// 限流重发：并发闸已满就指数退避再等（防瞬时越过免费 Key 并发上限）；60s 封顶防饿死
+void QaAgent::fireRetryLater(bool isText, int index, int gen, int delayMs)
+{
+    QTimer::singleShot(delayMs, this, [this, gen, isText, index, delayMs]() {
+        if (gen != m_generation->load() || !m_busy)
+            return;
+        if (m_inFlight >= kExtractConcurrency && delayMs < 60000) {
+            fireRetryLater(isText, index, gen, delayMs * 2);
             return;
         }
         if (isText)
@@ -818,7 +821,6 @@ bool QaAgent::tryRetryJob(bool isText, int index, const QString &reason)
         else if (index < m_visionBatches.size())
             launchVisionBatch(index);
     });
-    return true;
 }
 
 void QaAgent::onExtractJobDone(bool isText, const QString &out, bool ok, const QString &failReason)

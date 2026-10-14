@@ -57,7 +57,8 @@ QVector<QString> parseNumberedLines(const QString &out, int expected);
 // 仅在 GUI 线程调用（QNetworkAccessManager 归属 GUI 线程）。返回的 reply 可 abort() 中止；
 // 对象由本函数在 finished 后 deleteLater 释放（调用方接 QObject::destroyed 做自己的记账）。
 // ok 收到模型文本，fail 收到可直接展示的中文原因（含 HTTP 状态与错误体 message）；
-// 调用方主动 abort() 时两个回调都不触发。
+// 取消须经 cancelReply()：主动取消静默（两回调都不触发）；**裸 abort() 会被判为
+// 传输超时并触发 fail**（超时与取消同错误码，靠 zhi_cancelled 标记区分）。
 struct ChatParams
 {
     int maxNewTokens = 2048;

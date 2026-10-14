@@ -848,9 +848,10 @@ VideoPlayerWidget::VideoPlayerWidget(QWidget *parent)
         if (!frame.isValid())
             return;
         // 最小化/隐藏时不做任何处理（增强链/场景采样全部跳过，省 CPU），恢复显示后自动继续。
-        // 全屏例外：全屏时本部件是 hide() 的（画面挂在全屏舞台），不能误判为隐藏
+        // 全屏例外：全屏时本部件是 hide() 的（画面挂在全屏舞台），不能误判为隐藏。
+        // 注意 isMinimized() 只对顶层窗口有意义——本控件是子控件，必须问 window()
         const bool fullscreen = m_fullscreenStage != nullptr;
-        if (!fullscreen && (isMinimized() || !isVisible()))
+        if (!fullscreen && (window()->isMinimized() || !isVisible()))
             return;
         QImage img = frame.toImage();
         if (img.isNull())
@@ -880,7 +881,7 @@ VideoPlayerWidget::VideoPlayerWidget(QWidget *parent)
 
         const QImage small = img.scaled(64, 64, Qt::KeepAspectRatio, Qt::FastTransformation);
         const float diff = m_sceneDetector->addFrame(small);
-        if (diff >= 0.5f) {
+        if (diff >= 0.5f) { // 阈值与 m_sceneDetector 构造值同源（0.5f），勿在此另写一数
             // 画质 Agent：场景突变 → 评估中重置计数 / 已锁定回评估中
             m_enhanceAgent.notifySceneChange();
             // 断点场景检测：开关 + 距上次发出 ≥8s
@@ -1113,7 +1114,11 @@ void VideoPlayerWidget::buildUi()
             return;
         }
         const qint64 ms = static_cast<qint64>(m_seek->value()) * durationMs() / kSliderMax;
+        // 与 seekToMs 同口径：让位两段式恢复校验 + 画质 Agent 重回评估
+        //（此前拖进度条直达 setPosition，武装期内会被校验强拉回恢复目标）
+        m_restoreTarget = -1;
         m_player->setPosition(ms);
+        m_enhanceAgent.reset(QStringLiteral("播放跳转，重新评估"));
         m_endReached = false;
         m_endPaused = false;
         m_seeking = false;
@@ -1150,6 +1155,7 @@ bool VideoPlayerWidget::openMedia(const QString &filePath)
     m_logicalPath = info.absoluteFilePath();
     m_loadedPath = m_logicalPath;
     m_denoiseActiveFile.clear();
+    m_restoreTarget = -1; // 换片清旧武装：续播由 m_pendingRestorePos 重新武装
     // 换片后画面特性全变：画质 Agent 清空场景记忆、重回评估中
     m_enhanceAgent.clearSceneMemory();
     m_enhanceAgent.reset(QStringLiteral("打开新视频，重新评估"));
@@ -1250,6 +1256,7 @@ void VideoPlayerWidget::togglePlayPause()
         }
         m_endPaused = false;
         m_endReached = false;
+        m_restoreTarget = -1; // 重播让位两段式恢复校验（旧武装目标不得在新一轮播放生效）
         m_player->setPosition(0);
         m_player->play();
         return;
@@ -1645,6 +1652,7 @@ void VideoPlayerWidget::swapPlaybackTo(const QString &actualFile, const QString 
         return;
     const qint64 pos = positionMs();
     const bool wasPlaying = isPlaying();
+    m_restoreTarget = -1; // 清旧武装：LoadedMedia 按 m_pendingRestorePos 重新武装
     m_loadedPath = actualFile;
     m_denoiseActiveFile = (actualFile != logicalPath) ? actualFile : QString();
     m_pendingRestorePos = pos;
