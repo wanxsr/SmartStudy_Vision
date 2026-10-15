@@ -345,13 +345,14 @@ QImage apply(const QImage &src, const Options &opt)
 }
 
 // 参数 → FFmpeg 滤镜串（导出联动）。注意：这是**近似**映射，与播放端实现存在已知差异——
-//   vivid → eq=contrast/saturation：无播放端的软肩压缩（导出白底可推到 255 死白），
+//   vivid → eq=contrast/saturation：无播放端的软肩压缩。软肩无法用后级滤镜恢复（eq 内部
+//           已对超界值先行截断，曲线滤镜看不到原始超界量），白底在导出端可能到 255 死白；
 //           且 eq 的 saturation 是 YUV 色度缩放、并非均值灰 lerp 的同式；
-//   denoise → hqdn3d：导出管线是流式的，**时域参数照常生效**（运动区会时域拖影），
-//           且无播放端的运动自适应与 alpha 混合，全量应用；
+//   denoise → hqdn3d：**时域参数恒为 0**（播放端引导滤波是纯空域，时域会在运动区拖影；
+//           2026-10-15 对齐），空域强度近似；无播放端的运动自适应与 alpha 混合，全量应用；
 //   tone → eq=gamma：暗部 lift 的近似（按 L=60 处提亮量反解 γ≈1−0.45s），CLAHE 无精确对应，不映射；
-//   sharpen → unsharp=5:5:amount：无播放端的 |diff|≤3 噪声门、色度不锐化（chroma_amount=0）、
-//           5×5 与播放端 7×7 高斯核频带不同。
+//   sharpen → unsharp=7:7:amount：核尺寸与播放端 7×7 一致（2026-10-15 起，原 5×5 频带
+//           偏宽）；色度两侧都不锐化（unsharp chroma_amount 默认 0）；无播放端的 |diff|≤3 噪声门。
 QString toFfmpegChain(const Options &opt)
 {
     const auto num = [](double v) { return QString::number(v, 'f', 2); };
@@ -363,9 +364,9 @@ QString toFfmpegChain(const Options &opt)
     }
     if (opt.denoise.on && opt.denoise.strength > 0) {
         const double s = std::clamp(opt.denoise.strength, 0, 100) / 100.0;
-        parts << QStringLiteral("hqdn3d=%1:%2:%3:%4")
-                     .arg(num(1.0 + 3.0 * s), num(1.0 + 2.0 * s), num(3.0 + 3.0 * s),
-                          num(3.0 + 2.0 * s));
+        // 第 3/4 位是亮度/色度时域强度：恒 0，与播放端纯空域降噪保持一致（运动区不拖影）
+        parts << QStringLiteral("hqdn3d=%1:%2:0:0")
+                     .arg(num(1.0 + 3.0 * s), num(1.0 + 2.0 * s));
     }
     if (opt.tone.on && opt.tone.strength > 0) {
         // 暗部 lift 的近似等价（eq 无逐区间曲线）：按 L=60 处的提亮量反解等效 gamma
@@ -375,7 +376,7 @@ QString toFfmpegChain(const Options &opt)
     }
     if (opt.sharpen.on && opt.sharpen.strength > 0) {
         const double s = std::clamp(opt.sharpen.strength, 0, 100) / 100.0;
-        parts << QStringLiteral("unsharp=5:5:%1").arg(num(0.2 + 0.6 * s));
+        parts << QStringLiteral("unsharp=7:7:%1").arg(num(0.2 + 0.6 * s));
     }
     return parts.join(QLatin1Char(','));
 }

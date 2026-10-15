@@ -54,6 +54,10 @@ private:
     void buildPlans();
     void startNext();
     void onFinished(int code);
+    // 半截输出清理的守卫：m_outTouched 且目标文件确实在本次运行中被写过（新建或
+    // mtime 晚于起跑时刻）才删——ffmpeg 打开输入即死（损坏/不可读源）时根本没碰
+    // 输出，目标路径上的旧成片必须原样保留（2026-10-15 探针实测抓到的残留误删）
+    void removeTouchedOutput();
     void applyOptionsGuard();
     void updateEstimate(); // 勾选去静音/范围变化时刷新“预计裁剪”统计
     QString makeSubtitleFile(qint64 startShiftMs) const; // startShiftMs>0 时把字幕时间轴平移到截取片段内
@@ -97,6 +101,7 @@ private:
     bool m_cancelled = false;
     bool m_finished = false;
     bool m_outTouched = false; // 最终步（写出 m_out）已开跑：取消/失败才允许删半截输出
+    qint64 m_runStartMs = 0;   // 本次导出起跑时刻（removeTouchedOutput 的"确实写过"判据）
     std::function<QString()> m_enhanceChainProvider; // 播放器参数 → 等价滤镜串（导出联动）
 };
 

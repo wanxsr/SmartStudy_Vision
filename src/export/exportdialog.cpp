@@ -415,6 +415,7 @@ ExportDialog::ExportDialog(const QString &srcPath, qint64 durationMs, QWidget *p
         m_doneMs = 0;
         m_cancelled = false;
         m_finished = false;
+        m_runStartMs = QDateTime::currentMSecsSinceEpoch();
         startNext();
     });
     connect(m_cancel, &QPushButton::clicked, this, [this]() {
@@ -799,6 +800,16 @@ void ExportDialog::buildPlans()
             fin.label = QStringLiteral("音频处理输出（画面流复制）");
         else
             fin.label = vf.isEmpty() ? QStringLiteral("音频处理输出") : QStringLiteral("编码输出");
+        // 最终步失败兜底：带同样滤镜链从源一次性重编码（强制编码）。
+        // 仅失败时才跑，正常路径零开销；去静音路径已有 filter_complex 兜底，不覆盖
+        //（此前此处无兜底：最终步一失败，前面所有截段/拼接工作全部作废直接报失败）。
+        if (!m_hasFallback) {
+            m_fallbackPlan.args = encodeArgs(m_src, needsRangeCut, true);
+            m_fallbackPlan.label = QStringLiteral("兼容模式：从源重编码输出");
+            m_fallbackPlan.weightMs = remove ? 0 : (needsRangeCut ? endMs - startMs
+                                                                  : m_srcDurationMs);
+            m_hasFallback = true;
+        }
     }
     // 进度：去静音路径已由各截取段累计，最终写出不再重复计算；否则按输出媒体时长估算
     fin.weightMs = remove ? 0 : (needsRangeCut ? endMs - startMs : m_srcDurationMs);
@@ -901,6 +912,18 @@ void ExportDialog::startNext()
     ProcessRegistry::add(m_proc);
 }
 
+// 仅当 ffmpeg 本次确实写过目标文件（新建，或 mtime 晚于起跑）才删半截输出。
+// m_outTouched 只说明"最终步已开跑"：回退模式单步直写 m_out、或 ffmpeg 在打开输入
+// 阶段就失败时，输出文件根本没被创建/截断——此时目标路径上的旧成片必须保留。
+void ExportDialog::removeTouchedOutput()
+{
+    if (!m_outTouched)
+        return;
+    const QFileInfo info(m_out);
+    if (info.exists() && info.lastModified().toMSecsSinceEpoch() >= m_runStartMs)
+        QFile::remove(m_out);
+}
+
 void ExportDialog::onFinished(int code)
 {
     // 本步进程已结束（无论成败）：清引用，让 closeEvent 的"进行中"守卫恢复准许关窗
@@ -915,8 +938,7 @@ void ExportDialog::onFinished(int code)
         }
         // 半截输出文件不可播（mp4 缺 moov）：仅当本次最终步已开写过才删——
         // 无条件删会误删目标路径上既有的有效成片（红队复审 2026-10-14）
-        if (m_outTouched)
-            QFile::remove(m_out);
+        removeTouchedOutput();
         cleanupTmp();
         m_run->setEnabled(true);
         m_cancel->setEnabled(false);
@@ -946,8 +968,7 @@ void ExportDialog::onFinished(int code)
         m_log->appendPlainText(err.isEmpty() ? QStringLiteral("ffmpeg 无错误输出")
                                               : err.right(800));
         Logger::instance().error(QStringLiteral("导出失败：%1").arg(err.right(300)));
-        if (m_outTouched)
-            QFile::remove(m_out); // 失败的半截输出不可播，仅限本次已开写的情况才清
+        removeTouchedOutput(); // 失败的半截输出不可播，仅限本次已开写的情况才清
         cleanupTmp();
         m_run->setEnabled(true);
         m_cancel->setEnabled(false);

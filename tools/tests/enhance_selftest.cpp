@@ -175,6 +175,34 @@ int main()
               saturationOf(out) / saturationOf(color));
     }
 
+    // 引导滤波溢出回归（2026-10-13 修复：a·I 必须 32S 承载）：
+    // 1920 宽白底"板书"条纹（真实工作分辨率的几何）——16S 时 a8×I8 超出 int16、
+    // 邻边亮条被压暗 ~100 级（白底课件文字边缘暗斑的主场景 bug，16S 旧版实测 158）；
+    // 修复后亮条应保持 253+。阈值 230 两版间隔充足。
+    {
+        const int W = 1920, H = 400;
+        QImage img(W, H, QImage::Format_BGR888);
+        for (int y = 0; y < H; ++y) {
+            uchar *l = img.scanLine(y);
+            for (int x = 0; x < W; ++x) {
+                const int v = (x % 64 < 12) ? 0 : 255; // 12px 黑条 + 52px 白底
+                l[x * 3 + 0] = l[x * 3 + 1] = l[x * 3 + 2] = uchar(v);
+            }
+        }
+        VideoFx::Options opt;
+        opt.denoise.on = true;
+        opt.denoise.strength = 100;
+        const QImage out = VideoFx::apply(img, opt);
+        int minAdj = 255; // 黑条右侧 8px 亮条（边缘影响区内）的最暗值
+        for (int y = 0; y < H; ++y) {
+            const uchar *l = out.constScanLine(y);
+            for (int bar = 0; bar * 64 + 12 < W; ++bar)
+                for (int dx = 0; dx < 8; ++dx)
+                    minAdj = qMin(minAdj, int(l[(bar * 64 + 12 + dx) * 3 + 1]));
+        }
+        check("降噪：白底强边缘亮侧无暗斑（16S 溢出回归）", minAdj > 230, minAdj);
+    }
+
     // 实时性粗检：640x360 全开单帧耗时应 < 50ms（半分辨率降噪的设计目标）
     {
         VideoFx::Options opt;

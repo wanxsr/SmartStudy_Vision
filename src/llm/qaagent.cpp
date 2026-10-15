@@ -554,6 +554,18 @@ void QaAgent::askAsync(const QString &videoPath, const QString &question, qint64
     const QStringList terms = QaTerms::splitTerms(m_question);
     const QString aux = retrieveKnowledgeAndCards(videoPath, terms);
     m_chunkMaterials = QaExtract::splitTranscriptChunks(cues, kExtractChunkBudget);
+    if (m_chunkMaterials.isEmpty() && aux.isEmpty()) {
+        // 无字幕也无知识点/卡片材料：诚实短路，不发无据请求（与普通答疑同款治理）。
+        // 实测免费模型对"（该视频暂无字幕与卡片材料）"占位符会凭空编造清单，
+        // 提炼入口在此直接如实回答（也省一次 API）。
+        m_busy = false;
+        emit finished(m_path, m_question,
+                      cues.isEmpty()
+                          ? QStringLiteral("该视频还没有字幕材料，无法提炼；"
+                                           "等字幕识别完成后再试即可。")
+                          : QStringLiteral("该视频暂无可供提炼的字幕与卡片材料。"));
+        return;
+    }
     for (int i = 0; i < m_chunkMaterials.size(); ++i) {
         const QString head = m_chunkMaterials.size() > 1
             ? QStringLiteral("完整字幕（全片第 %1/%2 段，按时间顺序）：\n")
@@ -562,6 +574,11 @@ void QaAgent::askAsync(const QString &videoPath, const QString &question, qint64
             : QStringLiteral("完整字幕（按时间顺序，供通览提炼）：\n");
         // 知识点/卡片是全片级材料，只随首段进一次提示词（逐段重复会诱导重复条目）
         m_chunkMaterials[i] = head + m_chunkMaterials.at(i) + (i == 0 ? aux : QString());
+    }
+    if (m_chunkMaterials.isEmpty() && !aux.isEmpty()) {
+        // 无字幕但有知识点/卡片：aux 作为单段材料，保证请求有据（旧实现会把它丢掉）。
+        // 放在头循环之后：避免被再套一层「完整字幕」头并重复拼接 aux。
+        m_chunkMaterials.append(QStringLiteral("知识点与卡片材料（按时间顺序）：\n") + aux);
     }
     m_textTotal = m_chunkMaterials.size();
 
