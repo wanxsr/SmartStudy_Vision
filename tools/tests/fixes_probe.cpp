@@ -795,6 +795,135 @@ int runDb5()
     return g_fail == 0 ? 0 : 1;
 }
 
+// ---------------------------------------------------------------- fuzz6
+// 边界输入模糊：parseSrt 各种畸形输入应产出空/合理结果，绝不崩溃或产出非法 cue。
+int runFuzz6()
+{
+    struct Case
+    {
+        const char *name;
+        QByteArray data;
+    };
+    QVector<Case> cases = {
+        { "空输入", QByteArray() },
+        { "纯垃圾", QByteArray("this is not srt at all {{{") },
+        { "缺箭头", QByteArray("1\n00:00:01,000 00:00:02,000\n hello\n\n") },
+        { "负时间", QByteArray("1\n-00:00:01,000 --> 00:00:02,000\n hello\n\n") },
+        { "起始>结束", QByteArray("1\n00:00:05,000 --> 00:00:01,000\n hello\n\n") },
+        { "超大时间", QByteArray("1\n999:99:99,999 --> 999:99:99,999\n x\n\n") },
+        { "缺序号", QByteArray("00:00:01,000 --> 00:00:02,000\n hello\n\n") },
+        { "空文本", QByteArray("1\n00:00:01,000 --> 00:00:02,000\n\n\n") },
+        { "BOM+CRLF",
+         QByteArray("\xEF\xBB\xBF1\r\n00:00:01,000 --> 00:00:02,000\r\n hi\r\n\r\n") },
+        { "截断尾部", QByteArray("1\n00:00:01,000 --> 00:00:02,000\n hi\n\n2\n00:00") },
+    };
+    cases.append({ "超长行压栈",
+                   QByteArray("1\n00:00:01,000 --> 00:00:02,000\n ") + QByteArray(4000, 'x') });
+    for (const Case &c : cases) {
+        const QVector<Subtitle::Cue> out = Subtitle::parseSrt(c.data);
+        bool sane = true;
+        for (const Subtitle::Cue &cue : out)
+            if (!cue.isValid() || cue.start < 0 || cue.end <= cue.start)
+                sane = false;
+        check(qPrintable(QStringLiteral("fuzz6 %1").arg(c.name)), sane,
+              QStringLiteral("产出 %1 条").arg(out.size()));
+    }
+    // 合法输入不误伤
+    const QVector<Subtitle::Cue> good = Subtitle::parseSrt(
+        QByteArray("1\n00:00:01,000 --> 00:00:02,500\n hello world\n\n"));
+    check("fuzz6 合法 SRT 正常解析", good.size() == 1 && good.constFirst().start == 1000
+                                            && good.constFirst().end == 2500);
+    return g_fail == 0 ? 0 : 1;
+}
+
+// ---------------------------------------------------------------- seed6
+// 静音视频 + 真 SenseVoice 引擎：整窗无人声 → 应干净报 failed（不挂起、不假完成）。
+int runSeed6()
+{
+    const QString work = qEnvironmentVariable("FIXPROBE_WORK");
+    const QString vid = work + QStringLiteral("/silent.mp4");
+    if (!QFileInfo::exists(vid)) {
+        check("seed6 静音素材存在", false, vid);
+        return 2;
+    }
+    QSettings s;
+    s.setValue(QStringLiteral("asr/engine"), QStringLiteral("sensevoice"));
+
+    LiveSubtitleController ctrl;
+    QString failedWhy, completedPath;
+    QEventLoop loop;
+    QObject::connect(&ctrl, &LiveSubtitleController::recognitionComplete, &loop,
+                     [&](const QString &p) { completedPath = p; loop.quit(); });
+    QObject::connect(&ctrl, &LiveSubtitleController::recognitionFailed, &loop,
+                     [&](const QString &, const QString &w) { failedWhy = w; loop.quit(); });
+    ctrl.startFor(vid, 0, 30000);
+    QTimer::singleShot(120000, &loop, &QEventLoop::quit);
+    loop.exec();
+    ctrl.stop();
+
+    check("seed6 纯静音→明确 failed（不假完成）", completedPath.isEmpty() && !failedWhy.isEmpty(),
+          failedWhy);
+    check("seed6 不产出字幕", SubtitleStore::instance().cues(vid).isEmpty());
+    SubtitleStore::instance().removeCues(vid);
+    return g_fail == 0 ? 0 : 1;
+}
+
+// ---------------------------------------------------------------- fx9
+// 导出失败注入：①坏 ffmpeg 路径（QProcess FailedToStart）→ 报错结束不悬挂、可关窗；
+// ②输出目录指向一个文件 → 前置守卫拦下；③恢复后正常导出不误伤。
+int runFx9()
+{
+    const QString work = qEnvironmentVariable("FIXPROBE_WORK");
+    const QString src = work + QStringLiteral("/src_good.mp4");
+    if (!QFileInfo::exists(src)) {
+        check("fx9 素材存在", false, src);
+        return 2;
+    }
+    QSettings s;
+    // ① 坏 ffmpeg 路径 → FailedToStart 走 errorOccurred 合成 onFinished
+    s.setValue(QStringLiteral("ffmpeg/path"), QStringLiteral("Z:/no_such_ffmpeg.exe"));
+    {
+        ExportDialog d(src, 90000);
+        const QString out = work + QStringLiteral("/fx9_out.mp4");
+        d.findChildren<QLineEdit *>().constFirst()->setText(out);
+        d.show();
+        QPushButton *run = buttonByText(&d, QStringLiteral("开始导出"));
+        run->click();
+        const bool settled = waitUntil([&] { return run->isEnabled(); }, 30000);
+        check("fx9 坏 ffmpeg 路径→任务报错结束（不悬挂）", settled);
+        check("fx9 状态栏有失败说明",
+              anyLabelContains(&d, QStringLiteral("失败"))
+                  || anyLabelContains(&d, QStringLiteral("ffmpeg")));
+        check("fx9 报错后可关窗", d.close());
+    }
+    s.remove(QStringLiteral("ffmpeg/path")); // 恢复（空 → findFfmpeg 走 PATH）
+    // ② 输出目录指向一个文件：QDir::exists 为真但写探针失败 → 「不可写」
+    {
+        ExportDialog d(src, 90000);
+        d.findChildren<QLineEdit *>().constFirst()->setText(src + QStringLiteral("/out.mp4"));
+        d.show();
+        buttonByText(&d, QStringLiteral("开始导出"))->click();
+        check("fx9 输出目录指向文件被拦",
+              anyLabelContains(&d, QStringLiteral("输出目录")));
+        d.close();
+    }
+    // ③ 恢复后正常导出（守卫/注入不误伤正常路径）
+    {
+        const QString out = work + QStringLiteral("/fx9_out2.mp4");
+        QFile::remove(out);
+        ExportDialog d(src, 90000);
+        d.findChildren<QLineEdit *>().constFirst()->setText(out);
+        d.show();
+        QPushButton *run = buttonByText(&d, QStringLiteral("开始导出"));
+        run->click();
+        const bool done = waitUntil([&] { return run->isEnabled(); }, 120000);
+        check("fx9 恢复后正常导出",
+              done && anyLabelContains(&d, QStringLiteral("导出完成")) && QFileInfo::exists(out));
+        d.close();
+    }
+    return g_fail == 0 ? 0 : 1;
+}
+
 int main(int argc, char **argv)
 {
     QApplication app(argc, argv);
@@ -821,6 +950,12 @@ int main(int argc, char **argv)
         return runQsel2();
     if (mode == QStringLiteral("export2"))
         return runExport2();
+    if (mode == QStringLiteral("fuzz6"))
+        return runFuzz6();
+    if (mode == QStringLiteral("seed6"))
+        return runSeed6();
+    if (mode == QStringLiteral("fx9"))
+        return runFx9();
     if (mode == QStringLiteral("db5"))
         return runDb5();
     std::fprintf(stderr,

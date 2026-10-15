@@ -15,12 +15,15 @@ echo "==> moc + 编译 ..."
     -I "$QT/include" -I "$QT/include/QtCore" -I "$QT/include/QtGui" -I "$QT/include/QtWidgets" \
     -o "$WORK/moc_assistantdialog.cpp" || exit 1
 
+# 桩目录放 -I 最前面：settingsdialog.h/logger.h 命中桩；assistantdialog 用
+# LlmUtils::formatDuration（10-08 起）→ 连 llmutils.cpp + QtNetwork
 if ! PATH="$QT/bin:/c/Qt/Tools/mingw1310_64/bin:$PATH" g++ -std=gnu++17 -O0 \
-    -I "$ROOT/src/agent" -I "$QT/include" -I "$QT/include/QtCore" \
-    -I "$QT/include/QtGui" -I "$QT/include/QtWidgets" \
+    -I "$ROOT/tools/tests/stubs" -I "$ROOT/src/llm" -I "$ROOT/src/agent" -I "$ROOT/src/app" \
+    -I "$QT/include" -I "$QT/include/QtCore" \
+    -I "$QT/include/QtGui" -I "$QT/include/QtWidgets" -I "$QT/include/QtNetwork" \
     "$ROOT/tools/tests/assistant_ui_probe.cpp" "$ROOT/src/agent/assistantdialog.cpp" \
-    "$WORK/moc_assistantdialog.cpp" -o "$WORK/assistant_ui_probe.exe" \
-    -L"$QT/lib" -lQt6Widgets -lQt6Gui -lQt6Core 2> "$WORK/build.log"; then
+    "$WORK/moc_assistantdialog.cpp" "$ROOT/src/llm/llmutils.cpp" -o "$WORK/assistant_ui_probe.exe" \
+    -L"$QT/lib" -lQt6Widgets -lQt6Gui -lQt6Network -lQt6Core 2> "$WORK/build.log"; then
     echo "[FATAL] 编译失败:"; tail -25 "$WORK/build.log"; exit 1
 fi
 

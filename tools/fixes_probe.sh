@@ -44,7 +44,8 @@ prepare_fixtures() {
         -c:v libx264 -preset ultrafast -pix_fmt yuv420p -c:a aac -shortest \
         "$WORK/src_good.mp4"
     cp -f "$WORK/src_good.mp4" "$WORK/seed_video.mp4"
-    printf 'this is not a video' > "$WORK/src_corrupt.mp4"
+    printf "this is not a video" > "$WORK/src_corrupt.mp4"
+    "$FFBIN/ffmpeg.exe" -y -hide_banner -loglevel error -f lavfi -i anullsrc=r=16000:cl=mono -t 30 -c:a aac "$WORK/silent.mp4"
     printf 'OLD-MASTERPIECE' > "$WORK/old_output.mp4"
 }
 
@@ -58,13 +59,13 @@ MODE="${1:-all}"
 case "$MODE" in
     timeout)
         run timeout ;;
-    seed|polish|export|settings|qsel|settings2|export2|qsel2|db5)
+    seed|polish|export|settings|qsel|settings2|export2|qsel2|db5|fuzz6|seed6|fx9)
         prepare_fixtures
         run "$MODE" ;;
     all)
         prepare_fixtures
         rc=0
-        for m in timeout seed polish export settings qsel settings2 export2 qsel2 db5; do
+        for m in timeout seed polish export settings qsel settings2 export2 qsel2 db5 fuzz6 seed6 fx9; do
             run "$m" || rc=1
             echo
         done

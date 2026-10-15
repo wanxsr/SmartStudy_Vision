@@ -4,6 +4,9 @@
 // 验证渲染不崩、时间戳换算正确。不测业务逻辑（意图引擎另有 agent_rules_selftest）。
 // 用法：见 tools/tests/assistant_ui_probe.sh（编译运行一步完成）。
 #include <QApplication>
+#include <QLineEdit>
+#include <QPushButton>
+#include <QThread>
 #include <cstdio>
 
 #include "assistantdialog.h"
@@ -45,6 +48,52 @@ int main(int argc, char **argv)
         std::printf("[FAIL] 无时间戳不应产生链接\n");
         return 1;
     }
+
+    // 双击暂停保护（10-13 第五轮修复）：生成中点暂停 → 400ms 内第二击落在已变回
+    // 「发送」的按钮上不得把草稿误发；超过保护窗后恢复正常发送。
+    {
+        int sends = 0, stops = 0;
+        QObject::connect(&dlg, &AssistantDialog::userSubmitted, [&](const QString &) { ++sends; });
+        QObject::connect(&dlg, &AssistantDialog::stopRequested, [&] { ++stops; });
+        QLineEdit *input = dlg.findChild<QLineEdit *>();
+        QPushButton *send = dlg.findChild<QPushButton *>(QStringLiteral("m_send"));
+        if (!send) {
+            // objectName 未设则按文案找（空闲态恒「发送」）
+            const auto btns = dlg.findChildren<QPushButton *>();
+            for (QPushButton *b : btns)
+                if (b->text() == QStringLiteral("发送"))
+                    send = b;
+        }
+        if (!input || !send) {
+            std::printf("[FAIL] 找不到输入框/发送钮\n");
+            return 1;
+        }
+        input->setText(QStringLiteral("生成期间打好的草稿"));
+        dlg.setBusy(true, QStringLiteral("作答中"));
+        if (send->text() != QStringLiteral("暂停")) {
+            std::printf("[FAIL] 忙碌时按钮应为「暂停」\n");
+            return 1;
+        }
+        send->click(); // 第一击 = 暂停
+        dlg.setBusy(false, QString());
+        if (send->text() != QStringLiteral("发送")) {
+            std::printf("[FAIL] 空闲时按钮应回「发送」\n");
+            return 1;
+        }
+        send->click(); // 第二击落在保护窗内（<400ms）：不得误发草稿
+        if (sends != 0 || stops != 1) {
+            std::printf("[FAIL] 双击保护失效：sends=%d stops=%d\n", sends, stops);
+            return 1;
+        }
+        QThread::msleep(450);
+        send->click(); // 保护窗外：正常发送
+        if (sends != 1 || !input->text().isEmpty()) {
+            std::printf("[FAIL] 保护窗外应正常发送并清空草稿：sends=%d\n", sends);
+            return 1;
+        }
+        std::printf("[PASS] 双击暂停保护（400ms 内不误发草稿，窗外正常发送）\n");
+    }
+
     std::printf("assistant ui probe OK\n");
     return 0;
 }
