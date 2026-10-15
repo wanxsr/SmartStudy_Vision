@@ -652,7 +652,7 @@ void MainWindow::buildMenus()
             this, QStringLiteral("关于 知映"),
             QStringLiteral("<h3>知映 Knowledge Mapping</h3>"
                            "<p>版本 0.1（开发中）</p>"
-                           "<p>智能学习视频分析与复习工具：字幕生成 · 断点导航 · 画质增强 · 静音跳过</p>"
+                           "<p>智能学习视频分析与复习工具：字幕生成 · 标签导航 · 画质增强 · 静音跳过</p>"
                            "<p>使用 Qt 6 + FFmpeg。</p>"));
     });
     registerAction(QStringLiteral("help.about"), aboutAct);

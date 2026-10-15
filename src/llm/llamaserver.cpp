@@ -135,7 +135,9 @@ void LlamaServer::ensureStarted()
         if (m_starting && !m_stopping) {
             m_starting = false;
             const QString reason =
-                QStringLiteral("进程启动失败（缺运行库/端口 %1 被占用？可在设置 llm/serverPort 换端口）")
+                QStringLiteral("进程启动失败（缺运行库/端口 %1 被占用？高级用户可在注册表 "
+                               "HKEY_CURRENT_USER\\Software\\ZhiYing\\ZhiYing 添加字符串值 "
+                               "llm/serverPort 换端口后重启）")
                     .arg(m_port);
             Logger::instance().warn(QStringLiteral("本地 llama-server：%1").arg(reason));
             emit startFailed(reason);

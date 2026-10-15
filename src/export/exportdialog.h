@@ -103,6 +103,7 @@ private:
     bool m_outTouched = false; // 最终步（写出 m_out）已开跑：取消/失败才允许删半截输出
     bool m_outExistedAtStart = false; // 起跑前目标文件是否已存在（removeTouchedOutput 判据）
     qint64 m_outSizeAtStart = -1;     // 起跑前目标文件尺寸（≠现尺寸=本次确实写过）
+    bool m_outWriteSeen = false;      // 本步已见 out_time_us 进度=输出必已被 ffmpeg 截断重写
     std::function<QString()> m_enhanceChainProvider; // 播放器参数 → 等价滤镜串（导出联动）
 };
 

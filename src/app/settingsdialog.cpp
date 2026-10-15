@@ -941,7 +941,7 @@ QWidget *SettingsDialog::makeEnhancePage()
     makeStage(0, QStringLiteral("色彩"), QStringLiteral("对比度与饱和度微调"),
               AppSettings::enhanceVividOn(), AppSettings::enhanceVividStrength(),
               &m_enVividChk, &m_enVividSpin);
-    makeStage(1, QStringLiteral("降噪"), QStringLiteral("双边滤波（半分辨率处理保实时），去 sensor/压缩噪声"),
+    makeStage(1, QStringLiteral("降噪"), QStringLiteral("引导滤波（半分辨率处理保实时），去 sensor/压缩噪声"),
               AppSettings::enhanceDenoiseOn(), AppSettings::enhanceDenoiseStrength(),
               &m_enDenoiseChk, &m_enDenoiseSpin);
     makeStage(2, QStringLiteral("亮度"), QStringLiteral("CLAHE 局部对比度 + Gamma 提亮暗部"),
@@ -1014,7 +1014,7 @@ QWidget *SettingsDialog::makeEnhancePage()
                        "锐度/噪点/饱和度，评估稳定后锁定参数，场景切换或手动调参会重新评估；"
                        "AI 自动标签/手动断点标注的重点片段内会用更激进的参数。"
                        "强度含义（0~100）：色彩 40 ≈ 对比度×1.10+饱和度×1.20，亮度 50 ≈ Gamma 0.83 提亮暗部，"
-                       "锐化 50 ≈ unsharp 量 0.50，降噪 50 ≈ 双边滤波混合 65%；0 = 该段不调整。"
+                       "锐化 50 ≈ unsharp 量 0.50，降噪 50 ≈ 引导滤波混合 65%；0 = 该段不调整。"
                        "手动模式：本页四段滑杆直接控制，顺序固定 色彩→降噪→亮度→锐化。"),
         w);
     tip->setWordWrap(true);

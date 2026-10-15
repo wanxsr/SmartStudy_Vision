@@ -26,7 +26,7 @@
 
 namespace {
 
-// 定位 sherpa-onnx-offline 与模型文件：设置 asr/cli、asr/model 优先，其次 tools/sherpa 自动发现
+// 定位 sherpa-onnx-offline 与模型文件：设置 asr/model、asr/tokens 优先；asr/cli 为高级注册表键（默认空=tools/sherpa 自动发现）
 struct SenseVoicePaths
 {
     QString cli;

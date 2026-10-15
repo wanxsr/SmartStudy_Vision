@@ -494,7 +494,7 @@ void AssistantDialog::clearConversation()
     m_entries.append(
         { System,
           QStringLiteral("新对话已开始。可以直接说，例如：「生成内容总结」「把讲到栈的地方"
-                         "标成断点」「搜一下 二叉树」「跳到 12:30」，或就视频内容向我提问。") });
+                         "标成标签」「搜一下 二叉树」「跳到 12:30」，或就视频内容向我提问。") });
     render();
 }
 
