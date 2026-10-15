@@ -415,7 +415,11 @@ ExportDialog::ExportDialog(const QString &srcPath, qint64 durationMs, QWidget *p
         m_doneMs = 0;
         m_cancelled = false;
         m_finished = false;
-        m_runStartMs = QDateTime::currentMSecsSinceEpoch();
+        {
+            const QFileInfo outInfo(m_out); // 快照起跑前状态（removeTouchedOutput 判据）
+            m_outExistedAtStart = outInfo.exists();
+            m_outSizeAtStart = m_outExistedAtStart ? outInfo.size() : -1;
+        }
         startNext();
     });
     connect(m_cancel, &QPushButton::clicked, this, [this]() {
@@ -912,15 +916,18 @@ void ExportDialog::startNext()
     ProcessRegistry::add(m_proc);
 }
 
-// 仅当 ffmpeg 本次确实写过目标文件（新建，或 mtime 晚于起跑）才删半截输出。
-// m_outTouched 只说明"最终步已开跑"：回退模式单步直写 m_out、或 ffmpeg 在打开输入
-// 阶段就失败时，输出文件根本没被创建/截断——此时目标路径上的旧成片必须保留。
+// 仅当 ffmpeg 本次确实写过目标文件才删半截输出。判据：起跑前不存在（新建）或
+// 尺寸已变化（截断重写）——不用 mtime：时钟回拨/网络盘时钟偏斜会让 mtime 判据
+// 双向失效（旧成片被误删 / 不可播半截残留）。m_outTouched 只说明"最终步已开跑"，
+// 回退模式 ffmpeg 打开输入即死时输出根本没被创建/截断，旧成片必须保留。
 void ExportDialog::removeTouchedOutput()
 {
     if (!m_outTouched)
         return;
     const QFileInfo info(m_out);
-    if (info.exists() && info.lastModified().toMSecsSinceEpoch() >= m_runStartMs)
+    if (!info.exists())
+        return;
+    if (!m_outExistedAtStart || info.size() != m_outSizeAtStart)
         QFile::remove(m_out);
 }
 

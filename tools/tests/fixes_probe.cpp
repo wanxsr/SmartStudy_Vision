@@ -12,11 +12,14 @@
 //   settings —— 设置→字体"字幕底部边距"改值→保存：QSettings 应写入新值（原永不上保存）
 //   qsel     —— 任务队列多选在 reload（心跳触发）后保持（原塌缩成最后一行）
 // QSettings 隔离：org/app=ZhiYingFixProbe，绝不碰用户真实配置。
+#include "clipstore.h"
 #include "exportdialog.h"
+#include "historystore.h"
 #include "livesubtitlecontroller.h"
 #include "llmutils.h"
 #include "settingsdialog.h"
 #include "silencestore.h"
+#include "subtitlecache.h"
 #include "subtitlecoordinator.h"
 #include "subtitlestore.h"
 #include "subtitletypes.h"
@@ -25,6 +28,8 @@
 
 #include <QApplication>
 #include <QCheckBox>
+#include <QDateTime>
+#include <QDir>
 #include <QElapsedTimer>
 #include <QEventLoop>
 #include <QFile>
@@ -34,11 +39,14 @@
 #include <QLineEdit>
 #include <QMessageBox>
 #include <QPushButton>
+#include <QRadioButton>
 #include <QSettings>
+#include <QStandardPaths>
 #include <QSpinBox>
 #include <QTcpServer>
 #include <QTcpSocket>
 #include <QTableWidget>
+#include <QTimeEdit>
 #include <QTimer>
 #include <functional>
 #include <cstdio>
@@ -487,6 +495,306 @@ int runQsel()
     return g_fail == 0 ? 0 : 1;
 }
 
+// ---------------------------------------------------------------- settings2
+// 保存→重开对话框的完整往返：值持久化后新对话框应从设置装载同一值。
+int runSettings2()
+{
+    const QList<ShortcutRow> rows;
+    // 第一遍：改边距为 55 并保存
+    {
+        SettingsDialog dlg(rows);
+        QSpinBox *margin = nullptr;
+        for (QSpinBox *sb : dlg.findChildren<QSpinBox *>())
+            if (sb->suffix() == QStringLiteral(" px") && sb->minimum() == 0
+                && sb->maximum() == 200)
+                margin = sb;
+        if (!margin) {
+            check("S2 找到边距旋钮", false);
+            return 1;
+        }
+        margin->setValue(55);
+        QPushButton *save = buttonByText(&dlg, QStringLiteral("保存"));
+        if (!save) {
+            check("S2 找到保存按钮", false);
+            return 1;
+        }
+        save->click();
+    }
+    // 第二遍：新对话框应从 QSettings 装载 55（持久化+装载链路）
+    {
+        SettingsDialog dlg2(rows);
+        QSpinBox *margin2 = nullptr;
+        for (QSpinBox *sb : dlg2.findChildren<QSpinBox *>())
+            if (sb->suffix() == QStringLiteral(" px") && sb->minimum() == 0
+                && sb->maximum() == 200)
+                margin2 = sb;
+        check("S2 重开后边距回读 55", margin2 && margin2->value() == 55,
+              margin2 ? QString::number(margin2->value()) : QString());
+    }
+    check("S2 AppSettings 读回一致", AppSettings::subtitleBottomMargin() == 55);
+    return g_fail == 0 ? 0 : 1;
+}
+
+// ---------------------------------------------------------------- export2
+// 导出成功组合矩阵：六种勾选/范围组合逐个真跑 ffmpeg，产物应存在且状态为完成；
+// 外加两个即时守卫（目标=源 / 输出目录不存在）。
+static bool runExportCombo(const QString &src, const QString &out, const QStringList &checkPrefixes,
+                           bool customRange, int startSec, int endSec)
+{
+    ExportDialog d(src, 90000);
+    d.findChildren<QLineEdit *>().constFirst()->setText(out);
+    for (const QString &p : checkPrefixes) {
+        QCheckBox *cb = checkBoxByPrefix(&d, p);
+        if (!cb)
+            return false;
+        cb->setChecked(true);
+    }
+    if (customRange) {
+        const auto edits = d.findChildren<QTimeEdit *>();
+        if (edits.size() < 2)
+            return false;
+        const auto rbs = d.findChildren<QRadioButton *>();
+        for (QRadioButton *rb : rbs)
+            if (rb->text() == QStringLiteral("自定义起止"))
+                rb->setChecked(true);
+        edits.at(0)->setTime(QTime(0, 0, startSec / 60, (startSec % 60) * 1000));
+        edits.at(1)->setTime(QTime(0, 0, endSec / 60, (endSec % 60) * 1000));
+    }
+    d.show();
+    QPushButton *run = buttonByText(&d, QStringLiteral("开始导出"));
+    run->click();
+    const bool done = waitUntil([&] { return run->isEnabled(); }, 180000);
+    const bool ok = done && anyLabelContains(&d, QStringLiteral("导出完成"));
+    d.close();
+    d.deleteLater();
+    QCoreApplication::processEvents();
+    return ok && QFileInfo::exists(out) && QFileInfo(out).size() > 0;
+}
+
+int runExport2()
+{
+    const QString work = qEnvironmentVariable("FIXPROBE_WORK");
+    if (work.isEmpty()) {
+        check("FIXPROBE_WORK 已设置", false);
+        return 2;
+    }
+    const QString src = work + QStringLiteral("/src_good.mp4");
+    if (!QFileInfo::exists(src)) {
+        check("测试素材存在", false, src);
+        return 2;
+    }
+    // 烧录用种子字幕（对 A~D 无影响：只影响 burn 勾选可用性）
+    QVector<Subtitle::Cue> cues;
+    for (int i = 0; i < 12; ++i) {
+        Subtitle::Cue c;
+        c.start = i * 5000;
+        c.end = c.start + 4000;
+        c.text = QStringLiteral("矩阵测试句%1").arg(i);
+        cues.append(c);
+    }
+    SubtitleStore::instance().setCues(src, cues);
+
+    // 即时守卫：目标=源 / 目录不存在（不启动 ffmpeg，点一次就回）
+    {
+        ExportDialog g(src, 90000);
+        g.findChildren<QLineEdit *>().constFirst()->setText(src);
+        g.show();
+        buttonByText(&g, QStringLiteral("开始导出"))->click();
+        check("X1 目标=源被拦", anyLabelContains(&g, QStringLiteral("不能与源视频相同")));
+        g.findChildren<QLineEdit *>().constFirst()->setText(QStringLiteral("Z:/no_such_dir/o.mp4"));
+        buttonByText(&g, QStringLiteral("开始导出"))->click();
+        check("X2 目录不存在被拦", anyLabelContains(&g, QStringLiteral("输出目录不存在")));
+        g.close();
+    }
+
+    struct Combo
+    {
+        const char *name;
+        QStringList checks;
+        bool custom;
+        int s0, s1;
+    };
+    const QVector<Combo> combos = {
+        { "A 整段无选项(纯复制)", {}, false, 0, 0 },
+        { "B 只降噪", { QStringLiteral("降噪") }, false, 0, 0 },
+        { "C 只增强", { QStringLiteral("画质增强") }, false, 0, 0 },
+        { "D 增强+降噪+范围10~50s",
+         { QStringLiteral("画质增强"), QStringLiteral("降噪") }, true, 10, 50 },
+        { "E 烧录字幕整段", { QStringLiteral("烧录字幕") }, false, 0, 0 },
+        { "F 烧录+范围20~40s", { QStringLiteral("烧录字幕") }, true, 20, 40 },
+    };
+    for (const Combo &c : combos) {
+        const QString out = work + QStringLiteral("/m_%1.mp4").arg(c.name);
+        QFile::remove(out);
+        const bool ok = runExportCombo(src, out, c.checks, c.custom, c.s0, c.s1);
+        check(c.name, ok);
+    }
+    return g_fail == 0 ? 0 : 1;
+}
+
+// ---------------------------------------------------------------- qsel2
+// TaskManager::moveTasks 语义真跑：Denoise（真 ffmpeg，数秒）当运行中阻塞 + 5 条 Clip 排队。
+// 验证：运行中不被越过、移动块保持相对顺序、插入点扣除前移、单任务取消杀进度队列继续。
+int runQsel2()
+{
+    const QString work = qEnvironmentVariable("FIXPROBE_WORK");
+    const QString vid = work + QStringLiteral("/src_good.mp4");
+    if (!QFileInfo::exists(vid)) {
+        check("qsel2 素材存在", false, vid);
+        return 2;
+    }
+    TaskManager mgr;
+    auto idsOf = [&mgr]() {
+        QList<int> ids;
+        for (const TaskItem &t : mgr.tasks())
+            ids.append(t.id);
+        return ids;
+    };
+    QString names;
+    auto orderDump = [&mgr]() {
+        QStringList ops;
+        for (const TaskItem &t : mgr.tasks())
+            ops.append(QString::number(t.id));
+        return ops.join(QStringLiteral(","));
+    };
+
+    const TaskAddResult dres = mgr.addTasks({ vid }, TaskOp::Denoise);
+    check("qsel2 降噪任务已加入并运行", dres.added == 1 && mgr.tasks().constFirst().state == TaskState::Running);
+
+    QStringList clips;
+    for (int i = 0; i < 5; ++i)
+        clips << QStringLiteral("X:/fixprobe_q2_%1.mp4").arg(i);
+    mgr.addTasks(clips, TaskOp::Clip);
+    check("qsel2 5 条 Clip 排队（运行中不被抢占）",
+          mgr.tasks().size() == 6 && mgr.tasks().at(1).state == TaskState::Queued);
+
+    const QList<int> ids = idsOf();
+    const int clip0 = ids.at(1), clip1 = ids.at(2), clip2 = ids.at(3), clip3 = ids.at(4),
+              clip4 = ids.at(5);
+    // 拖 {c3,c4} 到行 2（c1 前）：期望 [denoise, c0, c3, c4, c1, c2]
+    mgr.moveTasks({ clip3, clip4 }, 2);
+    QList<int> after1 = idsOf();
+    check("qsel2 移动块保序+插入点正确",
+          after1 == (QList<int>{ ids.at(0), clip0, clip3, clip4, clip1, clip2 }), orderDump());
+    // 试图拖 c1 到行 0（运行中之前）：应被钳到运行中之后（行 1）
+    mgr.moveTasks({ clip1 }, 0);
+    QList<int> after2 = idsOf();
+    check("qsel2 不可插到运行中之前",
+          after2 == (QList<int>{ ids.at(0), clip1, clip0, clip3, clip4, clip2 }), orderDump());
+
+    // 取消运行中的降噪：杀进度、记已取消、队列继续下一条
+    mgr.cancelTask(ids.at(0));
+    QEventLoop loop;
+    QTimer poll;
+    int polls = 0;
+    QObject::connect(&poll, &QTimer::timeout, &loop, [&] {
+        bool settled = true;
+        for (const TaskItem &t : mgr.tasks()) {
+            if (t.op == TaskOp::Clip && t.state != TaskState::Ok && t.state != TaskState::Failed)
+                settled = false;
+        }
+        if (settled || ++polls > 240)
+            loop.quit();
+    });
+    poll.start(500);
+    QTimer::singleShot(120000, &loop, &QEventLoop::quit);
+    loop.exec();
+
+    const TaskItem *den = nullptr;
+    for (const TaskItem &t : mgr.tasks())
+        if (t.op == TaskOp::Denoise)
+            den = &t;
+    check("qsel2 取消后降噪任务记为取消/失败且不在运行", den && den->state != TaskState::Running);
+    bool allClipsSettled = true;
+    for (const TaskItem &t : mgr.tasks())
+        if (t.op == TaskOp::Clip && t.state != TaskState::Ok && t.state != TaskState::Failed)
+            allClipsSettled = false;
+    check("qsel2 取消后队列继续跑完 5 条 Clip", allClipsSettled);
+    return g_fail == 0 ? 0 : 1;
+}
+
+// ---------------------------------------------------------------- db5
+// 数据层容错：①整库损坏→优雅失败不崩溃；②cues_json 垃圾→tryLoad 失败且记录被清；
+// ③视频 mtime 变化→缓存作废自删；④clips_json 垃圾→空列表不崩溃。
+int runDb5()
+{
+    const QString work = qEnvironmentVariable("FIXPROBE_WORK");
+    // ① 整库损坏：给专用 org 预置垃圾 history.db，再实例化 HistoryStore
+    {
+        QCoreApplication::setOrganizationName(QStringLiteral("ZhiYingDb5Bad"));
+        const QString dir = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+        QDir().mkpath(dir);
+        QFile bad(dir + QStringLiteral("/history.db"));
+        bad.open(QIODevice::WriteOnly | QIODevice::Truncate);
+        bad.write("this is definitely not a sqlite database");
+        bad.close();
+        HistoryStore::instance().shutdown();
+        QVector<Subtitle::Cue> cues;
+        QString model;
+        const bool ok = SubtitleCache::tryLoad(QStringLiteral("X:/db5_bad.mp4"), &cues, &model);
+        check("db5 整库损坏→tryLoad 优雅 false（不崩溃）", !ok && cues.isEmpty());
+        HistoryStore::instance().shutdown();
+        QDir(dir).removeRecursively();
+        QCoreApplication::setOrganizationName(QStringLiteral("ZhiYingFixProbe"));
+    }
+    // ② cues_json 垃圾：新鲜度检查通过但内容解析全败 → tryLoad false 且记录被清
+    const QString vid = work + QStringLiteral("/src_good.mp4");
+    {
+        QVector<Subtitle::Cue> cues;
+        Subtitle::Cue c;
+        c.start = 0;
+        c.end = 1000;
+        c.text = QStringLiteral("db5种子");
+        cues.append(c);
+        SubtitleStore::instance().setCues(vid, cues);
+        SubtitleCache::write(vid, cues, QStringLiteral("probe"), true, true, true);
+        QFileInfo fi(vid);
+        HistoryStore::instance().setSubtitleText(vid, fi.size(),
+                                                 fi.lastModified().toMSecsSinceEpoch(),
+                                                 QStringLiteral("probe"),
+                                                 QStringLiteral("garbage{{{not-json"), true, true,
+                                                 true);
+        QVector<Subtitle::Cue> out;
+        QString model;
+        const bool ok = SubtitleCache::tryLoad(vid, &out, &model);
+        SubtitleTextRecord rec;
+        const bool rowGone = !HistoryStore::instance().subtitleTextFor(vid, &rec);
+        check("db5 cues_json 垃圾→tryLoad false", !ok && out.isEmpty());
+        check("db5 cues_json 垃圾→损坏记录已被清理", rowGone);
+    }
+    // ③ 视频被改动（mtime 后移 1 小时）→ 缓存作废自删
+    {
+        QVector<Subtitle::Cue> cues;
+        Subtitle::Cue c;
+        c.start = 0;
+        c.end = 1000;
+        c.text = QStringLiteral("db5新鲜");
+        cues.append(c);
+        SubtitleStore::instance().setCues(vid, cues);
+        SubtitleCache::write(vid, cues, QStringLiteral("probe"), true, true, true);
+        const QFileInfo fi(vid);
+        { QFile tf(vid); tf.open(QIODevice::ReadWrite); tf.setFileTime(fi.lastModified().addSecs(3600), QFile::FileModificationTime); tf.close(); }
+        QVector<Subtitle::Cue> out;
+        QString model;
+        const bool ok = SubtitleCache::tryLoad(vid, &out, &model);
+        SubtitleTextRecord rec;
+        const bool rowGone = !HistoryStore::instance().subtitleTextFor(vid, &rec);
+        check("db5 视频 mtime 变化→缓存作废", !ok && out.isEmpty());
+        check("db5 视频改动后旧缓存自删", rowGone);
+        { QFile tf(vid); tf.open(QIODevice::ReadWrite); tf.setFileTime(QDateTime::currentDateTime(), QFile::FileModificationTime); tf.close(); }
+    }
+    // ④ clips_json 垃圾 → 空列表不崩溃
+    {
+        const QString p = QStringLiteral("X:/db5_clips.mp4");
+        HistoryStore::instance().setClips(p, QStringLiteral("{{{garbage clips json"));
+        const QVector<Clip> got = ClipStore::instance().clips(p);
+        check("db5 clips_json 垃圾→空列表不崩溃", got.isEmpty());
+        HistoryStore::instance().removeClips(p);
+    }
+    SubtitleStore::instance().removeCues(vid);
+    return g_fail == 0 ? 0 : 1;
+}
+
 int main(int argc, char **argv)
 {
     QApplication app(argc, argv);
@@ -507,6 +815,15 @@ int main(int argc, char **argv)
         return runSettings();
     if (mode == QStringLiteral("qsel"))
         return runQsel();
-    std::fprintf(stderr, "usage: fixes_probe timeout|seed|polish|export|settings|qsel\n");
+    if (mode == QStringLiteral("settings2"))
+        return runSettings2();
+    if (mode == QStringLiteral("qsel2"))
+        return runQsel2();
+    if (mode == QStringLiteral("export2"))
+        return runExport2();
+    if (mode == QStringLiteral("db5"))
+        return runDb5();
+    std::fprintf(stderr,
+                 "usage: fixes_probe timeout|seed|polish|export|settings|qsel|settings2|export2|qsel2|db5\n");
     return 2;
 }

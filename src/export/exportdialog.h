@@ -101,7 +101,8 @@ private:
     bool m_cancelled = false;
     bool m_finished = false;
     bool m_outTouched = false; // 最终步（写出 m_out）已开跑：取消/失败才允许删半截输出
-    qint64 m_runStartMs = 0;   // 本次导出起跑时刻（removeTouchedOutput 的"确实写过"判据）
+    bool m_outExistedAtStart = false; // 起跑前目标文件是否已存在（removeTouchedOutput 判据）
+    qint64 m_outSizeAtStart = -1;     // 起跑前目标文件尺寸（≠现尺寸=本次确实写过）
     std::function<QString()> m_enhanceChainProvider; // 播放器参数 → 等价滤镜串（导出联动）
 };
 

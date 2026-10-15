@@ -407,6 +407,9 @@ QString QaAgent::retrieveKnowledgeAndCards(const QString &videoPath,
         const auto cards = CardStore::instance().cardsFor(videoPath);
         QStringList lines;
         for (const auto &c : cards) {
+            if (c.type == KnowledgeCard::Qa)
+                continue; // 答疑卡不进 aux：把上次问答的回答文本回灌成材料，会让提炼的
+                          // 本地诚实短路失效（aux 非空即不短路），且等于拿旧回答再喂模型
             bool hit = false;
             for (const QString &t : terms) {
                 if (c.title.contains(t, Qt::CaseInsensitive)) {

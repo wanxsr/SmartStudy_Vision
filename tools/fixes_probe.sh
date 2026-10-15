@@ -58,17 +58,17 @@ MODE="${1:-all}"
 case "$MODE" in
     timeout)
         run timeout ;;
-    seed|polish|export|settings|qsel)
+    seed|polish|export|settings|qsel|settings2|export2|qsel2|db5)
         prepare_fixtures
         run "$MODE" ;;
     all)
         prepare_fixtures
         rc=0
-        for m in timeout seed polish export settings qsel; do
+        for m in timeout seed polish export settings qsel settings2 export2 qsel2 db5; do
             run "$m" || rc=1
             echo
         done
         exit $rc ;;
     *)
-        echo "usage: $0 <timeout|seed|polish|export|settings|qsel|all>"; exit 2 ;;
+        echo "usage: $0 <timeout|seed|polish|export|settings|qsel|settings2|export2|all>"; exit 2 ;;
 esac
