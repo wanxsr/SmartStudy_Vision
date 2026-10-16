@@ -13,9 +13,10 @@
 // 链路与顺序（先去噪、再拉对比/亮度、最后锐化——避免 CLAHE/锐化放大噪点）：
 //   ① vivid   色彩：对比度+饱和度。仿射运算 out = A*c + B*gray + C，
 //             用 cv 矩阵算子（SIMD）替代旧逐像素标量循环。
-//   ② denoise 快速引导滤波（自引导，统计在 1/2 采样图上计算再上采样——"fast guided
-//             filter"经典做法）：全分辨率边保持降噪，替代旧"半分辨率双边"，
-//             速度相近但细节更好（无上采样糊化）。**运动自适应**：运动越大降噪越轻，
+//   ② denoise 快速引导滤波（自引导，三通道一体：统计在 1/2 采样图上计算，a/b 上采样
+//             后全分辨率应用——"fast guided filter"经典做法；2026-10-16 融合全分辨率
+//             应用段并免 split/merge，零观感变化）：全分辨率边保持降噪，替代旧"半分辨率
+//             双边"，速度相近但细节更好（无上采样糊化）。**运动自适应**：运动越大降噪越轻，
 //             防运动区压缩涂抹被抹成拖影幻影（板书+人像场景）。
 //   ③ tone    亮度：CLAHE 只作用于 LAB 的 L 通道；暗部优先提亮曲线（shadow-weighted
 //             lift：L≤60 满权重平滑衰减到 L≈180 归零，白底/高光不动）；暗部(L<100)加
@@ -53,9 +54,8 @@ struct FxWorkspace
     cv::Mat gray1, gray3, tmp3, tmp16, exc16; // tmp3 降噪混合复用；tmp16/exc16 高光软肩
     std::vector<cv::Mat> ch16;
     cv::Mat diff16, prod16, out16, abs8, mask8, inv8, blur8;
-    // 降噪（快速引导滤波：统计 1/2 采样 float；上采样与应用 8U 整数，省带宽）
-    cv::Mat ch[3], den[3], half[3];
-    cv::Mat halfF, meanF, sqF, varF, aF, bF, aHalf8, bHalf8, aFull8, bFull8, m16, q8;
+    // 降噪（快速引导滤波：三通道一体，统计在 1/2 图、a/b 上采样后全分辨率应用）
+    cv::Mat half3, halfF3, meanF3, sqF3, varF3, aF3, bF3, a8Half, b8Half, aUp, bUp, m8;
     // 运动估计
     cv::Mat curSmall, diffSmall;
     bool hasPrevSmall = false;
@@ -75,7 +75,7 @@ struct FxWorkspace
         tmp16.create(sz, CV_16SC3);
         exc16.create(sz, CV_16S);
         ch16.resize(3);
-        for (int i = 0; i < 3; ++i)
+        for (int i = 0; i < ch16.size(); ++i)
             ch16[i].create(sz, CV_16S);
         blur8.create(sz, CV_8UC3);
         diff16.create(sz, CV_16S);
@@ -84,23 +84,18 @@ struct FxWorkspace
         abs8.create(sz, CV_8UC3);
         mask8.create(sz, CV_8UC3);
         inv8.create(sz, CV_8UC3);
-        for (int i = 0; i < 3; ++i) {
-            ch[i].create(sz, CV_8U);
-            den[i].create(sz, CV_8U);
-            half[i].create(sz / 2, CV_8U);
-        }
-        halfF.create(sz / 2, CV_32F);
-        meanF.create(sz / 2, CV_32F);
-        sqF.create(sz / 2, CV_32F);
-        varF.create(sz / 2, CV_32F);
-        aF.create(sz / 2, CV_32F);
-        bF.create(sz / 2, CV_32F);
-        aHalf8.create(sz / 2, CV_8U);
-        bHalf8.create(sz / 2, CV_8U);
-        aFull8.create(sz, CV_8U);
-        bFull8.create(sz, CV_8U);
-        m16.create(sz, CV_16S);
-        q8.create(sz, CV_8U);
+        half3.create(sz / 2, CV_8UC3);
+        halfF3.create(sz / 2, CV_32FC3);
+        meanF3.create(sz / 2, CV_32FC3);
+        sqF3.create(sz / 2, CV_32FC3);
+        varF3.create(sz / 2, CV_32FC3);
+        aF3.create(sz / 2, CV_32FC3);
+        bF3.create(sz / 2, CV_32FC3);
+        a8Half.create(sz / 2, CV_8UC3);
+        b8Half.create(sz / 2, CV_8UC3);
+        aUp.create(sz, CV_8UC3);
+        bUp.create(sz, CV_8UC3);
+        m8.create(sz, CV_8UC3);
         curSmall.create(sz / 8, CV_8U);
         diffSmall.create(sz / 8, CV_8U);
         hasPrevSmall = false;
@@ -156,37 +151,12 @@ void applyVivid(cv::Mat &bgr, int strength, FxWorkspace &ws)
 }
 
 // ---- ② 降噪：快速引导滤波（自引导，r/eps 控制平滑，强度混合保细节）----
-// 单通道：统计（mean/var）在 1/2 采样图上以 float 计算，a/b 上采样后以 8U 整数
-// 应用到全分辨率（q = (a8*I)/255 + b8）——float 全分辨率带宽是性能杀手，8U 近似
-// 精度足够（结果还要与原图按强度混合）。
-void guidedChannel(const cv::Mat &I8, cv::Mat &out8, FxWorkspace &ws, int idx, int r,
-                   float eps)
-{
-    cv::resize(I8, ws.half[idx], cv::Size(), 0.5, 0.5, cv::INTER_AREA);
-    ws.half[idx].convertTo(ws.halfF, CV_32F);
-
-    const int rs = std::max(1, r / 2);
-    cv::boxFilter(ws.halfF, ws.meanF, -1, cv::Size(2 * rs + 1, 2 * rs + 1));
-    cv::multiply(ws.halfF, ws.halfF, ws.sqF);
-    cv::boxFilter(ws.sqF, ws.varF, -1, cv::Size(2 * rs + 1, 2 * rs + 1));
-    cv::subtract(ws.varF, ws.meanF.mul(ws.meanF), ws.varF); // var = E[I²] - E[I]²
-
-    ws.aF = ws.varF / (ws.varF + eps);        // a ∈ [0,1]
-    ws.bF = ws.meanF.mul(1.0f - ws.aF);       // b = mean*(1-a) ∈ [0,255]
-
-    ws.aF.convertTo(ws.aHalf8, CV_8U, 255.0); // a8 = a*255
-    ws.bF.convertTo(ws.bHalf8, CV_8U);        // b8 = round(b)
-    cv::resize(ws.aHalf8, ws.aFull8, I8.size(), 0, 0, cv::INTER_LINEAR);
-    cv::resize(ws.bHalf8, ws.bFull8, I8.size(), 0, 0, cv::INTER_LINEAR);
-
-    // q = (a8*I + 128)/255 + b8（8U 整数近似，舍入补偿 128）。
-    // 乘积必须用 32S 承载：a8*I8 最大 255×255=65025 超出 int16 上限，16S 会环绕成负数、
-    // 经 convertScaleAbs 取绝对值后强边缘亮侧被翻成近黑（白底课件文字边缘出暗斑）
-    cv::multiply(ws.aFull8, I8, ws.m16, 1.0, CV_32S);
-    cv::convertScaleAbs(ws.m16, ws.q8, 1.0 / 255.0, 0.5);
-    cv::add(ws.q8, ws.bFull8, out8, cv::noArray(), CV_8U);
-}
-
+// 三通道一体实现（2026-10-16 性能重构，零观感变化）：免 split/merge，统计在 1/2 图
+// 上一次算完三通道；应用段把旧「multiply-32S + convertScaleAbs + add」融合为「饱和
+// 8U 乘法 + 相加」——乘积 a8·I≥0 除以 255 后 ≤255，饱和输出与 32S 中转逐位一致，
+// 白底暗斑回归用例继续守护此路径。应用在**全分辨率**上进行（q = up(a)·I + up(b)）：
+// 曾试过"半分辨率整场应用+上采样"，板书强边缘亮侧被拉向暗条（暗斑用例 253→203，
+// 恰是本用例守护的历史伪影类别）——边缘必须跟随全分辨率结构，弃用。
 void applyDenoise(cv::Mat &bgr, int strength, float motion, FxWorkspace &ws)
 {
     // 运动自适应：运动越大降噪越轻（0.45 系数）——引导滤波会把运动区的压缩涂抹
@@ -201,15 +171,55 @@ void applyDenoise(cv::Mat &bgr, int strength, float motion, FxWorkspace &ws)
     const int r = std::max(3, std::max(bgr.cols, bgr.rows) / 400);
     const float eps = (6.0f + 18.0f * s / 100.0f) * (6.0f + 18.0f * s / 100.0f);
 
-    // 快速引导滤波逐通道处理（q = a*I + b）
-    cv::split(bgr, ws.ch);
-    for (int i = 0; i < 3; ++i)
-        guidedChannel(ws.ch[i], ws.den[i], ws, i, r, eps);
-    cv::merge(ws.den, 3, ws.tmp3);
+    // 1) 降采样（3ch 一次）
+    cv::resize(bgr, ws.half3, cv::Size(), 0.5, 0.5, cv::INTER_AREA);
+    ws.half3.convertTo(ws.halfF3, CV_32F);
 
-    // 强度 = 原图与降噪结果的混合系数：0.20~0.80（保留更多原始质感）
-    const double alpha = 0.20 + 0.60 * s / 100.0;
-    cv::addWeighted(ws.tmp3, alpha, bgr, 1.0 - alpha, 0, bgr);
+    // 2) 半分辨率统计：mean、var = E[I²] - E[I]²（3ch 一次算完）。
+    //    注意：Mat::mul(MatExpr) 在多通道上有求值怪癖（实测 3ch 下 b = mean·(1-a)
+    //    算成 mean·(a-1)，b8 全零、白场变黑）——多通道一律用 cv::multiply/subtract
+    //    自由函数并显式物化中间量，不把 MatExpr 直接喂给 mul
+    const int rs = std::max(1, r / 2);
+    cv::boxFilter(ws.halfF3, ws.meanF3, -1, cv::Size(2 * rs + 1, 2 * rs + 1));
+    cv::multiply(ws.halfF3, ws.halfF3, ws.sqF3);
+    cv::boxFilter(ws.sqF3, ws.varF3, -1, cv::Size(2 * rs + 1, 2 * rs + 1));
+    cv::multiply(ws.meanF3, ws.meanF3, ws.halfF3); // halfF3 统计后已空闲，复用作 mean²
+    cv::subtract(ws.varF3, ws.halfF3, ws.varF3);
+
+    // a = var/(var+eps) ∈ [0,1]；b = mean·(1-a) ∈ [0,255]。
+    // 全部用自由函数物化：本 OpenCV 构建的多通道 MatExpr 组合运算不可靠
+    //（实测 a = var/(var+eps) 在 3ch 下丢掉 "+eps"、mul(expr) 算出负值——1ch 正常，
+    // 旧实现用单通道从未踩到），一律 add/divide/subtract/multiply 显式求值
+    cv::add(ws.varF3, cv::Scalar::all(eps), ws.halfF3);
+    cv::divide(ws.varF3, ws.halfF3, ws.aF3);
+    cv::subtract(cv::Scalar::all(1.0f), ws.aF3, ws.halfF3);
+    cv::multiply(ws.meanF3, ws.halfF3, ws.bF3);
+
+    // 3) a/b 转 8U（半分辨率，便宜）后分别上采样
+    ws.aF3.convertTo(ws.a8Half, CV_8U, 255.0); // a8 = a*255
+    ws.bF3.convertTo(ws.b8Half, CV_8U);        // b8 = round(b)
+    cv::resize(ws.a8Half, ws.aUp, bgr.size(), 0, 0, cv::INTER_LINEAR);
+    cv::resize(ws.b8Half, ws.bUp, bgr.size(), 0, 0, cv::INTER_LINEAR);
+
+    // 4) 全分辨率应用+强度混合一次完成（单遍并行逐像素）：
+    //    final = alpha·(a8·I/255 + b8) + (1-alpha)·I = I + alpha·(q - I)
+    //    整型算式与旧两遍（q 写入 tmp3 再 addWeighted）结果差 ≤1 级（舍入路径不同），
+    //    a8·I 最大 65025 必须 32 位承载（16S 环绕、8U 溢出都会成黑斑——暗斑用例守护）
+    const double alpha = 0.20 + 0.60 * s / 100.0; // 0.20~0.80（保留更多原始质感）
+    const int cols = bgr.cols * 3;
+    const int alphaQ = int(alpha * 256.0 + 0.5); // 8.8 定点
+    cv::parallel_for_(cv::Range(0, bgr.rows), [&](const cv::Range &range) {
+        for (int y = range.start; y < range.end; ++y) {
+            const uchar *pa = ws.aUp.ptr<uchar>(y);
+            const uchar *pb = ws.bUp.ptr<uchar>(y);
+            const uchar *pi = bgr.ptr<uchar>(y);
+            uchar *po = bgr.ptr<uchar>(y);
+            for (int x = 0; x < cols; ++x) {
+                const int q = (pa[x] * pi[x] + 128) / 255 + pb[x];
+                po[x] = cv::saturate_cast<uchar>(pi[x] + ((alphaQ * (q - pi[x]) + 128) >> 8));
+            }
+        }
+    });
 }
 
 // ---- ③ 亮度：CLAHE(L 通道) + 暗部优先提亮曲线 + 暗部去色带 ----

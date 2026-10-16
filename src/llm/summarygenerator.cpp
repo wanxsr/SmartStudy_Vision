@@ -12,9 +12,11 @@
 
 namespace {
 
-constexpr int kShortCharLimit = 18000;  // 转录全文字符数低于此 → 单次调用出详细笔记。
-                                        // 上限由输出侧倒推：GLM-4-Flash 单次输出约 4K tokens（≈5500 字），
-                                        // 详细笔记约为转录的 1/4~1/3，再长就放不下 → 走分块组装
+constexpr int kShortCharLimit = 9000;   // 转录全文字符数低于此 → 单次调用出详细笔记。
+                                        // 2026-10-16 从 18000 降档：18000 字转录压一份
+                                        // ~4K token 输出，转录越长笔记越稀（质量瓶颈）；
+                                        // 9000 字以上走分块组装（多 2~3 次请求，十几秒），
+                                        // 换每块更密的笔记
 constexpr int kMapCuesPerChunk = 160;    // 长转录每块字幕条数（128K 上下文，块大→请求少）
 constexpr int kMapOverlapCues = 3;      // 块间重叠，避免在长句中间劈开
 constexpr int kSingleMaxTokens = 3800;  // 单次/终稿输出预算（约 4K 上限留安全余量）
@@ -451,6 +453,7 @@ void SummaryGenerator::runOnlinePrompt(int gen, const QString &path, const QStri
     LlmUtils::ChatParams params;
     params.maxNewTokens = maxNewTokens;
     params.temperature = 0.3;
+    params.queueIfBusy = true; // 云端并发闸：map 批量与提炼并跑时排队而非连环 429
 
     QNetworkReply *reply = nullptr;
     if (m_pendingFrames.isEmpty()) {
@@ -467,7 +470,9 @@ void SummaryGenerator::runOnlinePrompt(int gen, const QString &path, const QStri
         reply = LlmUtils::postVisionChat(prompt, framePaths, params, okGuard, failGuard, onDelta);
     }
 
-    m_replies.insert(reply);
-    // reply 由 LlmUtils 在 finished 后 deleteLater；销毁时从在途集合摘除
-    connect(reply, &QObject::destroyed, this, [this, reply]() { m_replies.remove(reply); });
+    if (reply) { // 并发闸排队时返回空：结果照常经回调送达，此处只登记在途可取消的
+        m_replies.insert(reply);
+        // reply 由 LlmUtils 在 finished 后 deleteLater；销毁时从在途集合摘除
+        connect(reply, &QObject::destroyed, this, [this, reply]() { m_replies.remove(reply); });
+    }
 }

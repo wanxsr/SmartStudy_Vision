@@ -333,6 +333,7 @@ void CardGenerator::launchBatch()
 
     LlmUtils::ChatParams params;
     params.maxNewTokens = kPackMaxTokens;
+    params.queueIfBusy = true; // 云端并发闸：批量打包与其它云端任务并跑时排队
     params.temperature = 0.3;
     auto okGuard = [this, gen, idx, onResult](const QString &out) {
         if (gen != m_generation.load())
@@ -355,9 +356,11 @@ void CardGenerator::launchBatch()
     };
     QNetworkReply *reply =
         LlmUtils::postChat(m_packQueue.at(idx), params, okGuard, failGuard);
-    m_replies.insert(reply);
-    // reply 由 LlmUtils 在 finished 后 deleteLater；销毁时从在途集合摘除
-    connect(reply, &QObject::destroyed, this, [this, reply]() { m_replies.remove(reply); });
+    if (reply) { // 并发闸排队时返回空：结果照常经回调送达
+        m_replies.insert(reply);
+        // reply 由 LlmUtils 在 finished 后 deleteLater；销毁时从在途集合摘除
+        connect(reply, &QObject::destroyed, this, [this, reply]() { m_replies.remove(reply); });
+    }
 }
 
 void CardGenerator::finish(const QVector<KnowledgeCard> &cards, const QString &note)

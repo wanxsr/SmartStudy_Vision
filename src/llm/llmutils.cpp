@@ -84,6 +84,33 @@ QNetworkAccessManager *sharedNam()
     return nam;
 }
 
+// ---- 云端并发闸（2026-10-16）----
+// 免费档并发红线=3：总结 map(3 并发)/提炼/卡片/断点各组件并跑时合计超线，触发
+// 连环 429。queueIfBusy=true 的云端请求共用这道闸：在途 <3 直发，超出排队等槽位。
+// 本地 llama-server（localhost）不受限——不占云端配额、自有队列。仅 GUI 线程
+//（postChat 契约），无需加锁。
+constexpr int kCloudMaxInFlight = 3;
+int s_cloudInFlight = 0;
+QVector<std::function<QNetworkReply *()>> s_cloudQueue;
+
+bool isLocalEndpoint(const QString &url)
+{
+    const QString host = QUrl(url).host();
+    return host == QLatin1String("127.0.0.1") || host == QLatin1String("localhost")
+           || host == QLatin1String("::1");
+}
+
+void cloudSlotReleased()
+{
+    --s_cloudInFlight;
+    // FIFO 放行排队请求；迟到的 reply 由自身 finished/destroyed 归还槽位
+    while (s_cloudInFlight < kCloudMaxInFlight && !s_cloudQueue.isEmpty()) {
+        const auto starter = s_cloudQueue.takeFirst();
+        ++s_cloudInFlight;
+        starter();
+    }
+}
+
 // 发一次 chat/completions 并接好响应处理；body 为已构造完整的请求体。
 // 端点/鉴权/服务名取自 params（云端在线 API 与本地 llama-server 共用本实现）。
 // SSE 增量读取：自己累积原始字节（readyRead 消费过的数据 finished 时 readAll 拿不到），
@@ -104,125 +131,151 @@ QNetworkReply *postChatImpl(const QJsonObject &body, const ChatParams &params,
         req.setRawHeader("Authorization", "Bearer " + key.toUtf8());
     req.setTransferTimeout(params.timeoutMs);
 
-    QNetworkReply *reply =
-        sharedNam()->post(req, QJsonDocument(body).toJson(QJsonDocument::Compact));
+    // 创建 reply 并接好响应解析（并发闸排队时，此 lambda 由调度器在槽位空闲时调用）
+    const auto starter = [body, req, params, ok, fail, onDelta,
+                          service]() -> QNetworkReply * {
+        QNetworkReply *reply =
+            sharedNam()->post(req, QJsonDocument(body).toJson(QJsonDocument::Compact));
 
-    auto raw = std::make_shared<QByteArray>();   // 全部原始字节（兜底解析要用完整包）
-    auto parsed = std::make_shared<int>(0);      // 已切帧消费到的位置
-    auto sawSse = std::make_shared<bool>(false);
-    auto text = std::make_shared<QString>();
-    auto streamErr = std::make_shared<QString>();
+        // 槽位归还（幂等：finished 与 destroyed 都可能先行触发，只还一次）
+        auto released = std::make_shared<bool>(false);
+        const auto releaseSlot = [released]() {
+            if (*released)
+                return;
+            *released = true;
+            cloudSlotReleased();
+        };
+        QObject::connect(reply, &QNetworkReply::finished, reply, releaseSlot,
+                         Qt::QueuedConnection);
+        QObject::connect(reply, &QObject::destroyed, releaseSlot);
 
-    // 处理一帧：取出增量累加、记录错误、判断是否 SSE
-    const auto eatFrame = [sawSse, text, streamErr, onDelta](const QByteArray &frame) {
-        QString delta;
-        QString err;
-        bool done = false;
-        if (!parseSseFrame(frame, &delta, &done, &err))
-            return; // 非 SSE 帧（如兜底的整包 JSON 被切成多段）
-        *sawSse = true;
-        if (!err.isEmpty()) {
-            *streamErr = err;
-            return;
-        }
-        if (delta.isEmpty())
-            return; // 首帧只有 role、末帧 content 为空串
-        *text += delta;
-        if (onDelta)
-            onDelta(*text); // 送累积全文，消费端无需自己拼接
-    };
+        auto raw = std::make_shared<QByteArray>();   // 全部原始字节（兜底解析要用完整包）
+        auto parsed = std::make_shared<int>(0);      // 已切帧消费到的位置
+        auto sawSse = std::make_shared<bool>(false);
+        auto text = std::make_shared<QString>();
+        auto streamErr = std::make_shared<QString>();
 
-    QObject::connect(reply, &QIODevice::readyRead, reply,
-                     [reply, raw, parsed, eatFrame]() {
-                         raw->append(reply->readAll());
-                         drainSseFrames(*raw, parsed.get(), eatFrame);
-                     });
-
-    QObject::connect(
-        reply, &QNetworkReply::finished, reply,
-        [reply, raw, parsed, eatFrame, sawSse, text, streamErr, service, params, ok, fail]() {
-            reply->deleteLater();
-            if (reply->property("zhi_cancelled").toBool())
-                return; // 经 cancelReply() 的主动取消：契约=两回调都不触发（消费端已自行收尾）
-            if (reply->error() == QNetworkReply::OperationCanceledError) {
-                // 未打取消标记的 OperationCanceled = setTransferTimeout 的传输超时。
-                // 此前与主动取消混为一谈被静默吞掉：消费端 busy 永久卡死、成员 reply
-                // 悬垂（qaagent stop/析构对已释放对象 abort → UAF）——2026-10-13 实审修复
-                fail(QStringLiteral("%1 请求超时（%2 秒无响应），已放弃。可重试或检查网络/代理。")
-                         .arg(service)
-                         .arg(params.timeoutMs / 1000));
+        // 处理一帧：取出增量累加、记录错误、判断是否 SSE
+        const auto eatFrame = [sawSse, text, streamErr, onDelta](const QByteArray &frame) {
+            QString delta;
+            QString err;
+            bool done = false;
+            if (!parseSseFrame(frame, &delta, &done, &err))
+                return; // 非 SSE 帧（如兜底的整包 JSON 被切成多段）
+            *sawSse = true;
+            if (!err.isEmpty()) {
+                *streamErr = err;
                 return;
             }
+            if (delta.isEmpty())
+                return; // 首帧只有 role、末帧 content 为空串
+            *text += delta;
+            if (onDelta)
+                onDelta(*text); // 送累积全文，消费端无需自己拼接
+        };
 
-            // 末尾可能还剩一帧没被空行收尾
-            if (*parsed < raw->size()) {
-                const QByteArray tail = raw->mid(*parsed);
-                *parsed = raw->size();
-                eatFrame(tail);
-            }
+        QObject::connect(reply, &QIODevice::readyRead, reply,
+                         [reply, raw, parsed, eatFrame]() {
+                             raw->append(reply->readAll());
+                             drainSseFrames(*raw, parsed.get(), eatFrame);
+                         });
 
-            const int status =
-                reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-
-            if (*sawSse) {
-                if (!streamErr->isEmpty()) {
-                    fail(QStringLiteral("%1：%2").arg(service, *streamErr));
+        QObject::connect(
+            reply, &QNetworkReply::finished, reply,
+            [reply, raw, parsed, eatFrame, sawSse, text, streamErr, service, params, ok, fail]() {
+                reply->deleteLater();
+                if (reply->property("zhi_cancelled").toBool())
+                    return; // 经 cancelReply() 的主动取消：契约=两回调都不触发（消费端已自行收尾）
+                if (reply->error() == QNetworkReply::OperationCanceledError) {
+                    // 未打取消标记的 OperationCanceled = setTransferTimeout 的传输超时。
+                    // 此前与主动取消混为一谈被静默吞掉：消费端 busy 永久卡死、成员 reply
+                    // 悬垂（qaagent stop/析构对已释放对象 abort → UAF）——2026-10-13 实审修复
+                    fail(QStringLiteral("%1 请求超时（%2 秒无响应），已放弃。可重试或检查网络/代理。")
+                             .arg(service)
+                             .arg(params.timeoutMs / 1000));
                     return;
                 }
+
+                // 末尾可能还剩一帧没被空行收尾
+                if (*parsed < raw->size()) {
+                    const QByteArray tail = raw->mid(*parsed);
+                    *parsed = raw->size();
+                    eatFrame(tail);
+                }
+
+                const int status =
+                    reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+
+                if (*sawSse) {
+                    if (!streamErr->isEmpty()) {
+                        fail(QStringLiteral("%1：%2").arg(service, *streamErr));
+                        return;
+                    }
+                    if (reply->error() != QNetworkReply::NoError) {
+                        fail(QStringLiteral("网络错误（流式中断）：%1").arg(reply->errorString()));
+                        return;
+                    }
+                    const QString out = text->trimmed();
+                    if (out.isEmpty())
+                        fail(QStringLiteral("%1 返回为空").arg(service));
+                    else
+                        ok(out);
+                    return;
+                }
+
+                // ---- 兜底：非 SSE 响应，按整包 JSON 解析 ----
+                const QByteArray data = *raw;
+                // OpenAI 兼容错误体：{"error":{"message":"…"}}
+                const QString errMsg = QJsonDocument::fromJson(data)
+                                           .object()
+                                           .value(QStringLiteral("error"))
+                                           .toObject()
+                                           .value(QStringLiteral("message"))
+                                           .toString();
+
                 if (reply->error() != QNetworkReply::NoError) {
-                    fail(QStringLiteral("网络错误（流式中断）：%1").arg(reply->errorString()));
+                    fail(status > 0
+                             ? QStringLiteral("%1 HTTP %2：%3")
+                                   .arg(service).arg(status)
+                                   .arg(errMsg.isEmpty() ? reply->errorString() : errMsg)
+                             : QStringLiteral("网络错误：%1").arg(reply->errorString()));
                     return;
                 }
-                const QString out = text->trimmed();
+                if (status != 200) {
+                    fail(QStringLiteral("%1 HTTP %2：%3")
+                             .arg(service).arg(status)
+                             .arg(errMsg.isEmpty() ? QStringLiteral("服务异常") : errMsg));
+                    return;
+                }
+
+                const QString out = QJsonDocument::fromJson(data)
+                                        .object()
+                                        .value(QStringLiteral("choices"))
+                                        .toArray()
+                                        .at(0)
+                                        .toObject()
+                                        .value(QStringLiteral("message"))
+                                        .toObject()
+                                        .value(QStringLiteral("content"))
+                                        .toString()
+                                        .trimmed();
                 if (out.isEmpty())
                     fail(QStringLiteral("%1 返回为空").arg(service));
                 else
                     ok(out);
-                return;
-            }
+            });
+        return reply;
+    };
 
-            // ---- 兜底：非 SSE 响应，按整包 JSON 解析 ----
-            const QByteArray data = *raw;
-            // OpenAI 兼容错误体：{"error":{"message":"…"}}
-            const QString errMsg = QJsonDocument::fromJson(data)
-                                       .object()
-                                       .value(QStringLiteral("error"))
-                                       .toObject()
-                                       .value(QStringLiteral("message"))
-                                       .toString();
-
-            if (reply->error() != QNetworkReply::NoError) {
-                fail(status > 0
-                         ? QStringLiteral("%1 HTTP %2：%3")
-                               .arg(service).arg(status)
-                               .arg(errMsg.isEmpty() ? reply->errorString() : errMsg)
-                         : QStringLiteral("网络错误：%1").arg(reply->errorString()));
-                return;
-            }
-            if (status != 200) {
-                fail(QStringLiteral("%1 HTTP %2：%3")
-                         .arg(service).arg(status)
-                         .arg(errMsg.isEmpty() ? QStringLiteral("服务异常") : errMsg));
-                return;
-            }
-
-            const QString out = QJsonDocument::fromJson(data)
-                                    .object()
-                                    .value(QStringLiteral("choices"))
-                                    .toArray()
-                                    .at(0)
-                                    .toObject()
-                                    .value(QStringLiteral("message"))
-                                    .toObject()
-                                    .value(QStringLiteral("content"))
-                                    .toString()
-                                    .trimmed();
-            if (out.isEmpty())
-                fail(QStringLiteral("%1 返回为空").arg(service));
-            else
-                ok(out);
-        });
-    return reply;
+    // ---- 并发闸调度：本地直发；闸内直发；闸满且允许排队 → FIFO，返回空 reply ----
+    if (!params.queueIfBusy || isLocalEndpoint(url))
+        return starter();
+    if (s_cloudInFlight < kCloudMaxInFlight) {
+        ++s_cloudInFlight;
+        return starter();
+    }
+    s_cloudQueue.append(starter);
+    return nullptr; // 排队中：契约见 ChatParams::queueIfBusy（结果照常走 ok/fail 回调）
 }
 } // namespace
 

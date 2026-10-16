@@ -282,6 +282,7 @@ void KnowledgeExtractor::extractAsync(const QString &videoPath, const QString &s
 
     LlmUtils::ChatParams params;
     params.maxNewTokens = 2048;
+    params.queueIfBusy = true; // 云端并发闸：与总结并跑时排队而非连环 429
     params.temperature = 0.2;
 
     QNetworkReply *reply = LlmUtils::postChat(

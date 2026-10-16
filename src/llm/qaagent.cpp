@@ -739,6 +739,7 @@ void QaAgent::launchTextChunk(int chunkIndex)
             .arg(material, m_question);
     }
     LlmUtils::ChatParams params;
+    params.queueIfBusy = true; // 云端并发闸：提炼链与总结并跑时排队而非连环 429
     params.maxNewTokens = 2048;
     params.temperature = 0.3;
     QNetworkReply *reply = LlmUtils::postChat(
@@ -755,8 +756,10 @@ void QaAgent::launchTextChunk(int chunkIndex)
             onExtractJobDone(true, QString(), false, reason);
         },
         {}); // 多路合并模式不流式：分段增量拼进对话只会乱，成稿一次性返回
-    m_replies.insert(reply);
-    connect(reply, &QObject::destroyed, this, [this, reply]() { m_replies.remove(reply); });
+    if (reply) { // 并发闸排队时返回空：结果照常经回调送达
+        m_replies.insert(reply);
+        connect(reply, &QObject::destroyed, this, [this, reply]() { m_replies.remove(reply); });
+    }
 }
 
 // 视觉批次：画面清单与图片按同一顺序进请求——模型靠清单把每张图对到时间
@@ -782,6 +785,7 @@ void QaAgent::launchVisionBatch(int batchIndex)
         .arg(batch.times.size())
         .arg(m_question, list);
     LlmUtils::ChatParams params;
+    params.queueIfBusy = true; // 云端并发闸：提炼链与总结并跑时排队而非连环 429
     params.maxNewTokens = 1024;
     params.temperature = 0.2;
     params.model = AppSettings::llmApiVisionModel().isEmpty()
@@ -801,8 +805,10 @@ void QaAgent::launchVisionBatch(int batchIndex)
             onExtractJobDone(false, QString(), false, reason);
         },
         {});
-    m_replies.insert(reply);
-    connect(reply, &QObject::destroyed, this, [this, reply]() { m_replies.remove(reply); });
+    if (reply) { // 并发闸排队时返回空：结果照常经回调送达
+        m_replies.insert(reply);
+        connect(reply, &QObject::destroyed, this, [this, reply]() { m_replies.remove(reply); });
+    }
 }
 
 // 限流（429）退避重试：免费 Key 在连续提问/多段并发时容易撞分钟级限频，

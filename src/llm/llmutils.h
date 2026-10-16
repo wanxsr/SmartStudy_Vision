@@ -79,6 +79,12 @@ struct ChatParams
     QString apiKey;
     // 错误信息里的服务名（空 = "在线 API"；本地服务传"本地 llama-server"便于排查）
     QString serviceLabel;
+    // 云端并发闸（2026-10-16）：免费 Key 并发红线=3，批量管线（总结 map/提炼/卡片）
+    // 置 true 让请求在闸满时排队等槽位（FIFO，槽位释放后自动发出；排队期间 postChat
+    // 返回 nullptr——调用方须容忍空 reply，结果照常经 ok/fail 回调送达）。
+    // 用户交互单发（对话窗等）保持 false：闸满照样直发（宁可 429 重试也不让用户干等）。
+    // 本地 llama-server（127.0.0.1/localhost）不受闸限制。
+    bool queueIfBusy = false;
 };
 
 // 取消/超时的语义（2026-10-13 定案）：经 cancelReply() 的取消＝静默（两回调都不触发，

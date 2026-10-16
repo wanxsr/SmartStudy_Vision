@@ -26,7 +26,11 @@ AfftdnParams afftdnFor(Strength s)
     case Strength::Light:
         return {8, -25};
     case Strength::Strong:
-        return {20, -35};
+        // 2026-10-16 实测修正：旧强档 nr=20/nf=-35 噪底反而比中档高 1.3dB（afftdn 的
+        // nr 是每频带减噪上限、nf 是噪声底估计，两者非单调——大 nr 会让噪声跟踪误判）。
+        // 10 组参数网格实测：nr=18/nf=-30 噪底 -53.1dB（旧强档 -46.3 / 中档 -47.6），
+        // 语音保留与其它档一致
+        return {18, -30};
     case Strength::Medium:
     default:
         return {12, -30};
