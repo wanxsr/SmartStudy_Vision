@@ -18,6 +18,9 @@
 #include <QProcess>
 #include <QSettings>
 #include <QThread>
+#ifdef Q_OS_WIN
+#include <windows.h>
+#endif
 
 // ===== SenseVoiceEngine 实现 =====
 // 流程：整片音频缓存(AsrHelpers) → 按窗口切片 → sherpa-onnx-offline 一次性识别窗口
@@ -164,6 +167,30 @@ QVector<Subtitle::Cue> tokensToCues(const QVector<TokenItem> &tokens, qint64 sta
     return cues;
 }
 
+#ifdef Q_OS_WIN
+// 取 8.3 短路径（纯 ASCII）。文件须已存在；卷禁用 8.3 名时拿不到，原样返回。
+// 用途：sherpa-onnx 的 Windows 构建命令行通路非 Unicode 安全（见 runRange 内注释），
+// 参数路径含非 ASCII（「知映-portable」目录、中文用户名的 %TEMP% 等）时以
+// "xxx does not exist / Errors in config!" 退出 -1。
+QString asciiShortPath(const QString &path)
+{
+    const std::wstring w = QDir::toNativeSeparators(path).toStdWString();
+    std::wstring buf(MAX_PATH, L'\0');
+    DWORD n = GetShortPathNameW(w.c_str(), buf.data(), MAX_PATH);
+    if (n > static_cast<DWORD>(MAX_PATH)) { // 缓冲不足：按返回长度重试一次
+        buf.resize(n, L'\0');
+        n = GetShortPathNameW(w.c_str(), buf.data(), n);
+    }
+    if (n == 0)
+        return path;
+    buf.resize(n);
+    return QString::fromStdWString(buf);
+}
+#else
+// 非 Windows：本地文件系统原生 UTF-8，无需转换
+QString asciiShortPath(const QString &path) { return path; }
+#endif
+
 } // namespace
 
 bool senseVoiceEngineReady(QString *whyNot)
@@ -235,13 +262,32 @@ QVector<Subtitle::Cue> SenseVoiceEngine::runRange(const QString &mediaPath, qint
     const QString asrLang = AppSettings::asrLanguage();
     const QString langFlag = QStringLiteral("--sense-voice-language=")
                              + (asrLang == QStringLiteral("auto") ? QString() : asrLang);
+    // sherpa-onnx 的 Windows 构建命令行通路是非 Unicode 安全的（窄字符 argv 直接
+    // fopen，不做宽字符转换）：模型/词表/wav 任一参数路径含非 ASCII（安装目录
+    // 「知映-portable」、中文用户名的 %TEMP% 等）必报 "xxx does not exist /
+    // Errors in config!" 退出 -1，QProcess 侧只剩 exit=-1 无因可查（2026-10-16
+    // 新机字幕不能生成的根因）。规避（两类均实测有效）：
+    //   模型/词表 → 工作目录切到其所在目录，传纯 ASCII 文件名（定位器的文件名
+    //   固定 ASCII；词表与模型不在同目录时退回短路径）；
+    //   wav（%TEMP% 切片）→ GetShortPathNameW 换 8.3 短路径（NTFS 默认给 8.3
+    //   名，必为 ASCII）；卷禁用 8.3 时拿不到则原样传（仅 wav 路径本身含非
+    //   ASCII 才会失败，日志可见）。
+    // exe 仍用绝对路径启动：其依赖 DLL（onnxruntime 等）按 exe 自身目录解析，
+    // 与工作目录无关。
     QProcess proc;
     proc.setProcessChannelMode(QProcess::MergedChannels);
-    proc.start(p.cli, {QStringLiteral("--sense-voice-model=") + p.model,
-                       QStringLiteral("--tokens=") + p.tokens,
+    const QDir modelDir = QFileInfo(p.model).dir();
+    const bool tokensBeside = QFileInfo(p.tokens).dir() == modelDir;
+    proc.setWorkingDirectory(modelDir.path());
+    proc.start(p.cli, {QStringLiteral("--sense-voice-model=")
+                           + (tokensBeside ? QFileInfo(p.model).fileName()
+                                           : asciiShortPath(p.model)),
+                       QStringLiteral("--tokens=")
+                           + (tokensBeside ? QFileInfo(p.tokens).fileName()
+                                           : asciiShortPath(p.tokens)),
                        langFlag,
                        QStringLiteral("--num-threads=") + QString::number(threads),
-                       wav});
+                       asciiShortPath(wav)});
     ProcessRegistry::add(&proc); // 退出时统一补杀外部进程
     if (!proc.waitForStarted(15000)) {
         QFile::remove(wav);
@@ -263,8 +309,14 @@ QVector<Subtitle::Cue> SenseVoiceEngine::runRange(const QString &mediaPath, qint
     out += proc.readAllStandardOutput();
     if (proc.exitCode() != 0) {
         QFile::remove(wav);
-        Logger::instance().warn(QStringLiteral("SenseVoice: 识别失败 exit=%1")
-                                    .arg(proc.exitCode()));
+        // sherpa 的 stderr 混在合并流里，此前失败路径直接丢弃 → exit=-1 无因可查
+        //（2026-10-16 新机「字幕不能生成」的定位正是靠手工复刻才拿到那行 stderr）
+        const QString tail =
+            QString::fromUtf8(out.right(400)).simplified().left(300);
+        Logger::instance().warn(QStringLiteral("SenseVoice: 识别失败 exit=%1%2")
+                                    .arg(proc.exitCode())
+                                    .arg(tail.isEmpty() ? QString()
+                                                        : QStringLiteral("：%1").arg(tail)));
         return {};
     }
 
