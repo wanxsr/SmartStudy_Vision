@@ -49,9 +49,13 @@ QString stripAnsi(const QString &s);
 // 供 AI 自动断点(clipfinder) 过滤"无"等子集使用。
 QHash<int, QString> parseNumberedLineMap(const QString &out);
 
-// 从 "行号. 文本" 映射里筛 1..expected 全齐才返回（缺任意行返回空列表表示该批不可信）。
-// 供 字幕校对(textpolisher) 使用。
+// 从 "行号. 文本" 映射里筛 1..expected 全齐才返回（缺任意行时先尝试合并行恢复，
+// 仍缺返回空列表表示该批不可信）。供 字幕校对(textpolisher) 使用。
 QVector<QString> parseNumberedLines(const QString &out, int expected);
+
+// 合并行恢复：小模型会把短行并进上一条物理行（"…就是2. 质心3. …"），按期望行号
+// 顺序定位 "k." 标记切分修复；标记序列不完整则返回空。仅供 parseNumberedLines 回退。
+QVector<QString> splitMergedNumberedLines(const QString &text, int expected);
 
 // ---------- 在线对话请求（OpenAI 兼容 chat/completions） ----------
 // 仅在 GUI 线程调用（QNetworkAccessManager 归属 GUI 线程）。返回的 reply 可 abort() 中止；

@@ -2,7 +2,8 @@
 # ===== 本地 LLM 调用链路自测（不依赖 GUI）=====
 # 逐条真实跑 llama-cli，再用【从 src 提取的真实解析函数】校验输出：
 #   1) 字幕校对  TextPolisher  (1.5B)  关键: 行号全量对齐 + 编辑距离护栏 + 数字/格式护栏
-# 用法: bash tools/llm_selftest.sh [all|polish] [--keep]
+#   2) 解析单测  合并行恢复（不跑模型）：无换行合并长行/数字串邻接/缺行拒绝
+# 用法: bash tools/llm_selftest.sh [all|polish|parse] [--keep]
 # 复现自: textpolisher.cpp（本地 1.5B 校对；内容总结/断点已改云端，不再本地自测）
 set -uo pipefail
 
@@ -63,6 +64,7 @@ build_harness() {
         echo 'namespace LlmUtilsGen {'
         extract "$ROOT/src/llm/llmutils.cpp" '^QString stripAnsi'
         extract "$ROOT/src/llm/llmutils.cpp" '^QHash<int, QString> parseNumberedLineMap'
+        extract "$ROOT/src/llm/llmutils.cpp" '^QVector<QString> splitMergedNumberedLines'
         extract "$ROOT/src/llm/llmutils.cpp" '^QVector<QString> parseNumberedLines'
         echo '}'
         echo ''
@@ -108,7 +110,7 @@ EOF
 1. 只有当你确定某个字明显是错别字、能给出正确写法时才修改；稍有疑虑就原样保留，不猜不改；
 2. 每行仅修正该行内的文字，可补标点；严禁增删字词、改写句式、合并拆分或翻译；
 3. 专有名词、英文、数字保持原样；中文数字(一/二/三…)与阿拉伯数字(1/2/3…)不得互相转换；不得使用上标/下标等特殊字符（如 ₁₂₃、x²、CO₂），化学式与编号一律写普通字符；
-4. 输出行数和顺序必须与输入完全一致，每行格式固定为：行号. 修正后文本；
+4. 输出行数和顺序必须与输入完全一致，每行格式固定为：行号. 修正后文本；每一行必须独占一行，行与行之间必须换行分隔，严禁把多个行号写在同一行、严禁合并或省略任何行；
 5. 只要输出修正后的字幕，禁止括号注释、禁止解释说明。
 
 文本：
@@ -136,6 +138,71 @@ EOF
     cp "$out" "$WORK/last_polish_out.txt" 2>/dev/null
 }
 
+# ============ 2) 解析器单测（不跑模型，纯用例） ============
+# 覆盖 2026-10-16 实测回归：1.5B 把整块 30 行连成一个无换行长行，行首锚定解析
+# 30 行 -> 0，AI 校对全块失效。splitMergedNumberedLines 须能按行号标记切分恢复。
+t_parse() {
+    echo "==> [2/2] 解析器合并行恢复单测 (splitMergedNumberedLines)"
+    local exe="$WORK/llm_parsecheck.exe"
+    local dir="$WORK/parse_cases"; mkdir -p "$dir"
+    local nfail=0 ncase=0
+
+    run_case() { # $1=用例名 $2=expected $3=输入文件 $4=期望首行(可空)
+        ncase=$((ncase+1))
+        local out
+        out=$(PATH="$CLI_PATH:$PATH" "$exe" merge "$2" "$3" 2>&1)
+        if echo "$out" | grep -q "PARSE_FAIL"; then
+            record "parse:$1" 0 "整批被拒"; nfail=$((nfail+1)); return
+        fi
+        if [ $# -ge 4 ] && [ -n "$4" ]; then
+            local first
+            first=$(echo "$out" | sed -n '1p' | cut -f2)
+            if [ "$first" != "$4" ]; then
+                record "parse:$1" 0 "首行不符: $first"; nfail=$((nfail+1)); return
+            fi
+        fi
+        record "parse:$1" 1 "恢复成功"
+    }
+
+    run_case_reject() { # $1=用例名 $2=expected $3=输入文件（应整批拒绝）
+        ncase=$((ncase+1))
+        local out
+        out=$(PATH="$CLI_PATH:$PATH" "$exe" merge "$2" "$3" 2>&1)
+        if echo "$out" | grep -q "PARSE_FAIL"; then
+            record "parse:$1" 1 "按预期整批拒绝"
+        else
+            record "parse:$1" 0 "缺行样本未拒绝"; nfail=$((nfail+1))
+        fi
+    }
+
+    # 用例1：无换行合并长行（真实回归样本，2026-10-16 llama-server 实测输出）
+    printf '1. 要是左右对称的吧，所以质心在这条线上，所以这两条线的交点就是2. 质心3. 其实也就是对角线的焦点就是质心4. 再像这个圆吧，过圆心的任何一条直线都能把它分成两个完全对称5. 下面我们来学习第三课，共有六个6. 12345677. 其中第一类题型是规则物体的质心' \
+        > "$dir/merged_real.txt"
+    run_case "真实合并样本" 7 "$dir/merged_real.txt" "要是左右对称的吧，所以质心在这条线上，所以这两条线的交点就是"
+
+    # 用例2：迷你合并（短行并进上一条物理行）
+    printf '1. 甲乙丙丁2. 丙3. 戊己庚辛' > "$dir/merged_mini.txt"
+    run_case "迷你合并" 3 "$dir/merged_mini.txt" "甲乙丙丁"
+
+    # 用例3：正常多行输出不受影响（严格路径优先）
+    printf '1. 甲乙丙丁\n2. 丙\n3. 戊己庚辛\n' > "$dir/normal.txt"
+    run_case "正常多行" 3 "$dir/normal.txt" "甲乙丙丁"
+
+    # 用例4：行内数字串与下一行行号同数字邻接（"…倒数123"+"3."→"1233."）
+    printf '1. 第一句内容2. 倒数1233. 第三句内容' > "$dir/digit_run.txt"
+    run_case "数字串邻接" 3 "$dir/digit_run.txt" "第一句内容"
+
+    # 用例5：缺行（只有 1. 和 3.）→ 整批拒绝，保留原文
+    printf '1. 甲乙丙丁3. 戊己庚辛' > "$dir/missing.txt"
+    run_case_reject "缺行拒绝" 3 "$dir/missing.txt"
+
+    if [ "$nfail" -gt 0 ]; then
+        record parse 0 "$nfail/$ncase 用例失败"
+    else
+        record parse 1 "$ncase/$ncase 用例通过"
+    fi
+}
+
 # ============ 主流程 ============
 run_one() { # $1=函数 $2=用户键 $3=开关
     case "$3" in all|"$2") "$1" ;; *) SKIPED=$((SKIPED+1)); echo "（跳过 $2）" ;; esac
@@ -143,6 +210,7 @@ run_one() { # $1=函数 $2=用户键 $3=开关
 
 build_harness
 run_one t_polish   "polish"   "$TARGET"
+run_one t_parse    "parse"    "$TARGET"
 
 echo ""
 echo "==================== 结果汇总 ===================="

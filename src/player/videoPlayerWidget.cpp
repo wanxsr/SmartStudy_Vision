@@ -202,6 +202,13 @@ public:
     }
 
 protected:
+    // 滚轮不调进度：QSlider 默认 wheelEvent 会按步长拨动滑块（=拖动进度条触发跳转），
+    // 鼠标恰悬在进度条上滚动滚轮时视频会莫名快进/快退。吞掉事件但不做任何事。
+    void wheelEvent(QWheelEvent *event) override
+    {
+        event->accept();
+    }
+
     void paintEvent(QPaintEvent *event) override
     {
         QSlider::paintEvent(event);
@@ -376,7 +383,8 @@ public:
         // 快进/快退只保留 ←/→ 快捷键（步长 = onSeekStep()，设置 5~30，默认 10）
         m_pos = new QLabel(QStringLiteral("00:00:00"), m_bar);
 
-        m_seek = new QSlider(Qt::Horizontal, m_bar);
+        // 与主窗口同一 SeekBar：滚轮不再拨动进度（纯 QSlider 的 wheelEvent 会拖动进度条）
+        m_seek = new SeekBar(Qt::Horizontal, m_bar);
         m_seek->setRange(0, kMax);
         m_seek->setValue(0);
         m_seek->setCursor(Qt::PointingHandCursor);

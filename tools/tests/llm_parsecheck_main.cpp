@@ -5,6 +5,7 @@
 // 用法：
 //   llm_parsecheck.exe map      <outfile>                  # 打印 map 解析结果（断点识别用，允许缺行）
 //   llm_parsecheck.exe full     <outfile> <expected>       # 全量对齐（打关键词用，缺行即整批失败）
+//   llm_parsecheck.exe merge    <expected> <outfile>       # 合并行恢复（缺行时按行号标记切分修复）
 //   llm_parsecheck.exe guard    <orig>  <corr>             # 单条编辑距离护栏判定，打印 ACCEPT/REJECT
 //   llm_parsecheck.exe polish   <outfile> <expected> <origfile>  # 校对链：全量对齐 + 逐行护栏
 #include "parsers_inline.h"
@@ -106,6 +107,24 @@ int main(int argc, char *argv[])
                         keep ? "[KEEP]" : "[APPLY]", corr.toUtf8().constData());
         }
         std::printf("SUMMARY changed=%d rejected=%d total=%d\n", changed, rejected, expected);
+        fflush(stdout);
+        return 0;
+    }
+
+    if (mode == QLatin1String("merge")) {
+        // 合并行恢复单测：argv[2]=expected，argv[3]=模型原始输出（含被合并的短行）
+        // 用例正文来自 2026-10-16 真实失败样本：1.5B 把短行"质心"并进了上一条物理行，
+        // 行首锚定解析 30 行 -> 0，整批校对失效（修复前）。
+        const int expected = QString::fromLocal8Bit(argv[2]).toInt();
+        QFile f(QString::fromLocal8Bit(argv[3]));
+        if (!f.open(QFile::ReadOnly))
+            return fail("cannot open outfile");
+        const QString out = QString::fromUtf8(f.readAll());
+        const QVector<QString> lines = parseNumberedLines(out, expected);
+        if (lines.isEmpty())
+            return fail("merge recovery failed (batch rejected)");
+        for (int i = 0; i < lines.size(); ++i)
+            std::printf("%d\t%s\n", i + 1, lines.at(i).toUtf8().constData());
         fflush(stdout);
         return 0;
     }
