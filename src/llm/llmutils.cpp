@@ -496,20 +496,38 @@ QVector<QString> splitMergedNumberedLines(const QString &text, int expected)
 
 QVector<QString> parseNumberedLines(const QString &out, int expected)
 {
+    // 部分采纳语义（2026-10-16）：1.5B 模型对长块有三种合规失败——合并行（恢复解析
+    // 可修）、截断（max_tokens 兜底）、**主动省略行**（实测 30 行块跳过 10 行"冗余"
+    // 内容，显式禁令也拦不住）。全有全无会让整块校对白跑，改为：找到的行照常返回、
+    // 缺失行留空串（TextPolisher 对空串按"不改"处理，该行保留原文——逐行仍有编辑
+    // 距离护栏兜底）。全部行都找不到（空输出/完全乱码）才返回空列表=整批失败。
     const QHash<int, QString> byIndex = parseNumberedLineMap(out);
     QVector<QString> result(expected);
-    bool full = true;
+    int found = 0;
     for (int i = 0; i < expected; ++i) {
         const QHash<int, QString>::const_iterator it = byIndex.constFind(i + 1);
-        if (it == byIndex.cend()) {
-            full = false; // 有缺行 → 尝试合并行恢复
-            break;
+        if (it != byIndex.cend()) {
+            result[i] = it.value();
+            ++found;
         }
-        result[i] = it.value();
     }
-    if (full)
-        return result;
-    return splitMergedNumberedLines(stripAnsi(out), expected);
+    if (found == expected)
+        return result; // 全齐：严格路径
+    // 缺行 → 合并行恢复：恢复链要求 1..N 完整闭合（全局约束强），成功时**整体采用**——
+    // 严格路径的行首匹配在无换行长行里只会命中第 1 行的整段文本，须整体让位
+    const QVector<QString> recovered = splitMergedNumberedLines(stripAnsi(out), expected);
+    if (!recovered.isEmpty())
+        return recovered;
+    // 恢复失败 → 严格路径部分采纳：找到的行照常修正，缺失行留空（保留原文）。
+    // 但**行内还嵌着行号标记**的严格行不可信——无换行长行里行首锚定会把后续行
+    // 并进第 1 行（实测 "1. 甲乙丙丁3. 戊己庚辛" 吞成一行），整行丢弃保原文。
+    // 正则与 parseNumberedLineMap 的分隔符集保持一致
+    static const QRegularExpression inlineMarker(
+        QStringLiteral("\\d\\s*[.、:：)）]"));
+    for (int i = 0; i < expected; ++i)
+        if (!result[i].isEmpty() && inlineMarker.match(result[i]).hasMatch())
+            result[i].clear();
+    return found > 0 ? result : QVector<QString>(); // 一行都没找到=整批失败
 }
 
 namespace {

@@ -49,8 +49,9 @@ QString stripAnsi(const QString &s);
 // 供 AI 自动断点(clipfinder) 过滤"无"等子集使用。
 QHash<int, QString> parseNumberedLineMap(const QString &out);
 
-// 从 "行号. 文本" 映射里筛 1..expected 全齐才返回（缺任意行时先尝试合并行恢复，
-// 仍缺返回空列表表示该批不可信）。供 字幕校对(textpolisher) 使用。
+// 解析 "行号. 文本"：全齐直接返回；缺行先尝试合并行恢复，仍缺的行**留空串**（部分
+// 采纳——TextPolisher 对空串按不改处理）；一行都找不到才返回空列表=整批失败。
+// 供 字幕校对(textpolisher) 使用。
 QVector<QString> parseNumberedLines(const QString &out, int expected);
 
 // 合并行恢复：小模型会把短行并进上一条物理行（"…就是2. 质心3. …"），按期望行号

@@ -164,14 +164,28 @@ t_parse() {
         record "parse:$1" 1 "恢复成功"
     }
 
-    run_case_reject() { # $1=用例名 $2=expected $3=输入文件（应整批拒绝）
-        ncase=$((ncase+1))
+    run_case_reject() { # $1=用例名 $2=expected $3=输入文件 $4=期望留存行号列表（如 "1 3"）
+        ncase=$((ncase + 1))
         local out
         out=$(PATH="$CLI_PATH:$PATH" "$exe" merge "$2" "$3" 2>&1)
         if echo "$out" | grep -q "PARSE_FAIL"; then
-            record "parse:$1" 1 "按预期整批拒绝"
+            record "parse:$1" 0 "整批被拒（应部分采纳）"; nfail=$((nfail + 1)); return
+        fi
+        # 校验：留存行号有内容、缺行号留空
+        local bad=0 n
+        for n in $(seq 1 "$2"); do
+            local v
+            v=$(echo "$out" | sed -n "${n}p" | cut -f2)
+            if echo " $4 " | grep -q " $n "; then
+                [ -z "$v" ] && bad=1
+            else
+                [ -n "$v" ] && bad=1
+            fi
+        done
+        if [ "$bad" = 0 ]; then
+            record "parse:$1" 1 "部分采纳：行 $4 修正，其余留空"
         else
-            record "parse:$1" 0 "缺行样本未拒绝"; nfail=$((nfail+1))
+            record "parse:$1" 0 "留存/缺失行不符"; nfail=$((nfail + 1))
         fi
     }
 
@@ -192,9 +206,11 @@ t_parse() {
     printf '1. 第一句内容2. 倒数1233. 第三句内容' > "$dir/digit_run.txt"
     run_case "数字串邻接" 3 "$dir/digit_run.txt" "第一句内容"
 
-    # 用例5：缺行（只有 1. 和 3.）→ 整批拒绝，保留原文
-    printf '1. 甲乙丙丁3. 戊己庚辛' > "$dir/missing.txt"
-    run_case_reject "缺行拒绝" 3 "$dir/missing.txt"
+    # 用例5：缺行部分采纳（2026-10-16 语义变更）：找到的行照常修正、缺行留空保留原文。
+    # 实测场景：1.5B 对 30 行块主动省略 10 行"冗余"内容（显式禁令拦不住），
+    # 全有全无会让整块校对白跑——部分采纳让找到的行不陪葬
+    printf '1. 甲乙丙丁\n3. 戊己庚辛' > "$dir/missing.txt"
+    run_case_reject "缺行部分采纳" 3 "$dir/missing.txt" "1 3"
 
     if [ "$nfail" -gt 0 ]; then
         record parse 0 "$nfail/$ncase 用例失败"
