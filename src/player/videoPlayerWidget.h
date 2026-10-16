@@ -136,11 +136,16 @@ signals:
     void filesDropped(const QStringList &files); // 拖视频文件到画面（主窗口分发：播放/入课程列表）
     // 全屏下按 B 请求在当前时刻加断点（FullscreenStage 键盘 → 主窗口 addManualClip）
     void addMarkerRequested();
+    // 全屏 Ctrl+←/→ 请求上一/下一标签（FullscreenStage → 主窗口 jumpToClip：
+    // 菜单 QAction 是 WindowShortcut，在全屏这个独立顶层窗口里不生效）
+    void clipJumpRequested(bool next);
     // 画质 Agent 状态流转（工作线程经队列回 GUI）：0 评估中 / 1 已锁定 + 参数摘要
     void enhanceAgentStateChanged(int state, const QString &summary);
 
 protected:
-    bool eventFilter(QObject *obj, QEvent *event) override;
+    bool eventFilter(QObject *obj, QEvent *event) override; // 含 qApp 级快捷键路由
+    bool routeHotkey(QKeyEvent *ke); // 播放快捷键截获判定（见 eventFilter KeyPress 分支）
+    void nudgeVolume(int direction); // ↑/↓ 音量微调
     void keyPressEvent(QKeyEvent *event) override; // 普通窗口 ←/→ 快退快进
     void dragEnterEvent(QDragEnterEvent *event) override; // 拖视频到画面直接播放
     void dragMoveEvent(QDragMoveEvent *event) override;

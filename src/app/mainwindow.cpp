@@ -1698,6 +1698,9 @@ void MainWindow::wireClipSignals()
     // 全屏下按 B：播放器发信号转入同一加断点逻辑
     connect(m_playerWidget, &VideoPlayerWidget::addMarkerRequested, this,
             &MainWindow::addManualClip);
+    // 全屏 Ctrl+←/→：上一/下一标签（全屏窗口收不到主窗口菜单快捷键，经播放器转发）
+    connect(m_playerWidget, &VideoPlayerWidget::clipJumpRequested, this,
+            [this](bool next) { jumpToClip(next); });
 }
 
 void MainWindow::syncClipsFor(const QString &path)

@@ -42,6 +42,11 @@
 #include <QStyle>
 #include <QStyleOptionSlider>
 #include <QTimer>
+#include <QAbstractScrollArea>
+#include <QAbstractSpinBox>
+#include <QKeySequenceEdit>
+#include <QLineEdit>
+#include <QTabBar>
 #ifdef Q_OS_WIN
 #include <windows.h>
 #endif
@@ -172,6 +177,21 @@ inline QStringList rateOptionStrings()
 inline QString markerTime(qint64 ms)
 {
     return MediaUtils::formatHms(ms); // 统一口径：进度条/断点时间显示
+}
+
+// 播放快捷键路由的"不抢名单"：焦点控件自己要用方向键/空格的就别抢——
+// 文本输入（打字）、列表/表格/树/文档区（方向键导航滚动）、组合框（↑↓换选中）、
+// 旋钮/微调框（↑↓改值）、标签条（←→换页）。列表/文本框都是 QAbstractScrollArea 派生。
+bool hotkeyPassWidget(const QWidget *w)
+{
+    for (const QWidget *it = w; it; it = it->parentWidget()) {
+        if (qobject_cast<const QLineEdit *>(it) || qobject_cast<const QComboBox *>(it)
+            || qobject_cast<const QAbstractSpinBox *>(it) || qobject_cast<const QTabBar *>(it)
+            || qobject_cast<const QKeySequenceEdit *>(it)
+            || qobject_cast<const QAbstractScrollArea *>(it))
+            return true;
+    }
+    return false;
 }
 
 // 带断点标记的进度条：在原生滑条上叠加类型色竖刻度（与断点管理面板同色），悬停刻度显示断点标签。
@@ -328,7 +348,9 @@ public:
                     std::function<void(qreal)> onRate,
                     std::function<void(bool)> onSubtitleToggle,
                     std::function<int()> onSeekStep,
-                    std::function<void()> onAddMarker)
+                    std::function<void()> onAddMarker,
+                    std::function<void()> onPrevClip = {},
+                    std::function<void()> onNextClip = {})
         : QWidget(nullptr, Qt::Window | Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint)
         , m_onExit(std::move(onExit))
         , m_onTogglePlay(std::move(onTogglePlay))
@@ -338,6 +360,8 @@ public:
         , m_onSubtitleToggle(std::move(onSubtitleToggle))
         , m_onSeekStep(std::move(onSeekStep))
         , m_onAddMarker(std::move(onAddMarker))
+        , m_onPrevClip(std::move(onPrevClip))
+        , m_onNextClip(std::move(onNextClip))
     {
         setStyleSheet(QStringLiteral("background:#000000;"));
         setMouseTracking(true);
@@ -649,9 +673,21 @@ protected:
             m_onTogglePlay();
             return;
         case Qt::Key_Left:
+            // Ctrl+← = 上一标签：主窗口菜单 QAction 是 WindowShortcut，全屏是
+            // 独立顶层窗口、菜单快捷键不随身，这里补一路转发（Ctrl+→ 同理）
+            if (event->modifiers() & Qt::ControlModifier) {
+                if (m_onPrevClip)
+                    m_onPrevClip();
+                return;
+            }
             stepSkip(-1);
             return;
         case Qt::Key_Right:
+            if (event->modifiers() & Qt::ControlModifier) {
+                if (m_onNextClip)
+                    m_onNextClip();
+                return;
+            }
             stepSkip(1);
             return;
         case Qt::Key_Up:
@@ -832,6 +868,8 @@ private:
     std::function<void(bool)> m_onSubtitleToggle;
     std::function<int()> m_onSeekStep;
     std::function<void()> m_onAddMarker;
+    std::function<void()> m_onPrevClip; // Ctrl+← 上一标签（全屏转发主窗口 jumpToClip）
+    std::function<void()> m_onNextClip; // Ctrl+→ 下一标签
 };
 
 } // namespace
@@ -841,6 +879,9 @@ VideoPlayerWidget::VideoPlayerWidget(QWidget *parent)
 {
     setFocusPolicy(Qt::StrongFocus); // 让 ←/→ 在视频区域可做快退快进
     setAcceptDrops(true);            // 拖视频文件到画面直接播放（不必拖进课程列表）
+    // 应用级快捷键路由：事件过滤装在 qApp 上，播放快捷键不再依赖播放器持有焦点
+    //（eventFilter 的 KeyPress 分支见下；析构时摘除）
+    qApp->installEventFilter(this); // qApp 宏：QObject 实例方法非静态
     buildUi();
     connect(m_player, &QMediaPlayer::playbackStateChanged, this,
             &VideoPlayerWidget::onPlayerStateChanged);
@@ -932,6 +973,7 @@ VideoPlayerWidget::VideoPlayerWidget(QWidget *parent)
 
 VideoPlayerWidget::~VideoPlayerWidget()
 {
+    qApp->removeEventFilter(this); // qApp 级过滤器必须显式摘除
     delete m_fxWorker; // 停线程(join)后再析构其余成员
     m_fxWorker = nullptr;
 }
@@ -1070,6 +1112,7 @@ void VideoPlayerWidget::buildUi()
     m_rateCombo->setCurrentIndex(m_rateCombo->findData(1.0));
 
     m_volumeSlider = new QSlider(Qt::Horizontal, controlBar);
+    m_volumeSlider->setObjectName(QStringLiteral("volumeSlider")); // 探针/测试定位用
     m_volumeSlider->setRange(0, 100);
     m_volumeSlider->setValue(70);
     m_volumeSlider->setFixedWidth(80);
@@ -1319,7 +1362,69 @@ void VideoPlayerWidget::setSeekStepSeconds(int seconds)
     Logger::instance().info(QStringLiteral("快进/快退步长：%1 秒").arg(m_seekStepSec));
 }
 
-// 普通窗口 ←/→ 快退快进（全屏由 FullscreenStage 自己的键盘处理）
+// 应用级播放快捷键路由（2026-10-16 快捷键失效修复）：事件过滤装在 qApp 上，按键
+// 在进入任何控件之前就按"焦点该不该让给播放器"截获。不再依赖播放器持有焦点——
+// 此前 ←/→/↑/↓ 挂在本类 keyPressEvent 上，焦点一离开播放器（点过课程列表/面板/
+// 音量条）即失效；空格/B 是菜单 QAction，会被聚焦控件吞掉（按钮吃空格做激活、
+// 列表吃空格做选中）。全屏也走同一路由（FullscreenStage 的键盘处理保持为兜底）。
+// 返回 true = 本键已被播放器消费（调用方终止投递）。
+bool VideoPlayerWidget::routeHotkey(QKeyEvent *ke)
+{
+    if (ke->modifiers() != Qt::NoModifier)
+        return false; // 组合键不归播放器（Ctrl+←/→ 标签跳转：普通窗口 QAction/全屏 stage）
+    if (!hasMedia())
+        return false;
+    // 焦点窗口不属于播放器地盘（助手窗/知识窗/设置对话框等独立顶层）不抢；
+    // 无焦点窗口（activeWindow 为空，如启动初期）放行给播放器
+    if (QWidget *active = QApplication::activeWindow()) {
+        const bool ours = active == window()
+                          || (m_fullscreenStage && active == m_fullscreenStage);
+        if (!ours)
+            return false;
+    }
+    // 焦点控件自己要用这些键的（文本输入/列表/组合框等）不抢
+    QWidget *focus = QWidget::focusWidget();
+    if (focus && hotkeyPassWidget(focus))
+        return false;
+    switch (ke->key()) {
+    case Qt::Key_Space:
+        togglePlayPause();
+        ke->accept();
+        return true;
+    case Qt::Key_Left:
+        seekByStep(-1);
+        ke->accept();
+        return true;
+    case Qt::Key_Right:
+        seekByStep(1);
+        ke->accept();
+        return true;
+    case Qt::Key_Up:
+        nudgeVolume(1);
+        ke->accept();
+        return true;
+    case Qt::Key_Down:
+        nudgeVolume(-1);
+        ke->accept();
+        return true;
+    case Qt::Key_B:
+        emit addMarkerRequested();
+        ke->accept();
+        return true;
+    default:
+        return false;
+    }
+}
+
+// ↑/↓ 音量微调（步长 1，0~100），与全屏行为一致
+void VideoPlayerWidget::nudgeVolume(int direction)
+{
+    const int cur = m_volumeSlider ? m_volumeSlider->value() : 70;
+    setVolume(cur + direction);
+}
+
+// 普通窗口 ←/→ 快退快进兜底（正常已被 qApp 级 routeHotkey 先行消费；
+// 保留以覆盖直接投递到本控件的合成按键事件）
 void VideoPlayerWidget::keyPressEvent(QKeyEvent *event)
 {
     if (!m_fullscreenStage && event->modifiers() == Qt::NoModifier) {
@@ -1967,6 +2072,17 @@ void VideoPlayerWidget::placeStageOverlays(QWidget *stage)
 
 bool VideoPlayerWidget::eventFilter(QObject *obj, QEvent *event)
 {
+    // qApp 级快捷键路由（本过滤器同时挂在 qApp 上，这里 obj 泛指任意事件目标）：
+    // 在按键进入任何控件/快捷键系统之前截获，见 routeHotkey
+    if (event->type() == QEvent::KeyPress) {
+        if (routeHotkey(static_cast<QKeyEvent *>(event)))
+            return true;
+    }
+    // 以下分支都是"本播放器的子控件"专用逻辑，只认 QWidget 目标——qApp 过滤器
+    // 会看到任意 QObject（含控件内部模型等非控件对象）的事件，不得向下强转
+    auto *widgetObj = qobject_cast<QWidget *>(obj);
+    if (!widgetObj)
+        return QWidget::eventFilter(obj, event);
     if (obj == m_labelSubtitle && event->type() == QEvent::MouseButtonRelease) {
         if (m_activeCueStartMs >= 0)
             seekToMs(m_activeCueStartMs);
@@ -1979,7 +2095,7 @@ bool VideoPlayerWidget::eventFilter(QObject *obj, QEvent *event)
         repositionLowerBar(); // 浮层控制栏跟随播放器高度（窗口缩放/字幕面板开合）
         return false;
     }
-    if (m_lowerBar && (obj == m_lowerBar || m_lowerBar->isAncestorOf(static_cast<const QWidget *>(obj)))
+    if (m_lowerBar && (obj == m_lowerBar || m_lowerBar->isAncestorOf(widgetObj))
         && event->type() == QEvent::MouseMove) {
         wakeLowerBar(); // 鼠标在控制栏内（含滑杆/按钮上）活动：保持显形
         return false;
@@ -2089,7 +2205,9 @@ void VideoPlayerWidget::enterFullscreen()
                                        m_subtitleCombo->setCurrentIndex(on ? 1 : 0);
                                    },
                                    [this]() { return m_seekStepSec; },
-                                   [this]() { emit addMarkerRequested(); });
+                                   [this]() { emit addMarkerRequested(); },
+                                   [this]() { emit clipJumpRequested(false); },
+                                   [this]() { emit clipJumpRequested(true); });
     fs->setPlaying(isPlaying());
     fs->setVolume(m_volumeSlider ? m_volumeSlider->value() : 70);
     fs->setDuration(durationMs());
