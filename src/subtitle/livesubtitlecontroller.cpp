@@ -86,6 +86,13 @@ void LiveSubtitleController::startFor(const QString &path, qint64 playheadMs,
     updatePlayhead(playheadMs);
     m_pushTimer->start();
     m_pollTimer->start();
+    // 断点续接的关键补丁（2026-10-16）：锚点落在已覆盖区间内时 updatePlayhead 不会
+    // 启动任何窗口（isCovered→跳过），而 chainNext 只由 onWindowFinished 驱动——
+    // 没有窗口就永远没有 onWindowFinished，识别将**永久停滞**（复现：上次进度覆盖
+    // 60s~260s、重开锚点 60s，46 秒零活动）。存在未覆盖区域才补一次 chainNext
+    // （从第一个空洞开始填充）；完全已覆盖时不在此误报失败（上游按已识别完整处理）
+    if (nextUncoveredFrom(m_nextStartMs) >= 0 || nextUncoveredFrom(0) >= 0)
+        chainNext();
 }
 
 // 由存储中已有的字幕条推导“已识别”区间：相邻条目间隙 ≤3s 合并（连续语音的句间停顿
