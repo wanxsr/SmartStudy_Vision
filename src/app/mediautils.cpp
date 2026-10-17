@@ -51,13 +51,15 @@ QString findFfmpeg()
     return QString();
 }
 
-QString cacheKey(const QString &mediaPath)
+QString cacheKey(const QString &mediaPath, const QString &extraSalt)
 {
     const QFileInfo fi(mediaPath);
-    const QString basis = QStringLiteral("%1|%2|%3")
-                              .arg(fi.absoluteFilePath())
-                              .arg(fi.size())
-                              .arg(fi.lastModified().toMSecsSinceEpoch());
+    QString basis = QStringLiteral("%1|%2|%3")
+                        .arg(fi.absoluteFilePath())
+                        .arg(fi.size())
+                        .arg(fi.lastModified().toMSecsSinceEpoch());
+    if (!extraSalt.isEmpty())
+        basis += QStringLiteral("|%1").arg(extraSalt);
     return QString::fromUtf8(
         QCryptographicHash::hash(basis.toUtf8(), QCryptographicHash::Md5).toHex().left(16));
 }

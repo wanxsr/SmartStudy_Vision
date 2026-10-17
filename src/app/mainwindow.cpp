@@ -1497,8 +1497,36 @@ void MainWindow::openSettings(SettingsDialog::Page page)
         showStatusMessage(QStringLiteral("设置已保存"), 4000);
         Logger::instance().info(QStringLiteral("设置已更新"));
     });
+    // 降噪算法/强度/模型有变化：开启降噪播放时对当前视频立即重建副本并换源
+    connect(&dlg, &SettingsDialog::denoiseSettingsChanged, this,
+            &MainWindow::onDenoiseSettingsChanged);
     dlg.selectPage(page);
     dlg.exec();
+}
+
+// 降噪设置保存且降噪开着时：当前视频按新配置立即重建降噪副本。
+// 副本缓存键含配置指纹（denoisepreset.cpp），设置一变旧键即失效——
+// 先换回原声并删掉在播的旧副本，再作废旧配置的在途生成任务（避免任务去重挡住重建），
+// 最后按新配置入队；完成后 applyDenoiseCopyIfActive 自动无缝换到新副本。
+void MainWindow::onDenoiseSettingsChanged()
+{
+    QAction *tg = action(QStringLiteral("toggle.denoise"));
+    if (!tg || !tg->isChecked())
+        return; // 降噪未开：下次开启/打开视频自然按新配置生成
+    const QString cur = m_playerWidget->currentFilePath();
+    if (cur.isEmpty())
+        return; // 没有加载视频：无需重建
+    m_playerWidget->invalidateDenoiseCopy();
+    QList<int> stale;
+    const QList<TaskItem> &tasks = m_taskMgr->tasks();
+    for (const TaskItem &t : tasks)
+        if (t.path == cur && t.op == TaskOp::Denoise
+            && (t.state == TaskState::Queued || t.state == TaskState::Running))
+            stale << t.id;
+    for (int id : stale)
+        m_taskMgr->cancelTask(id); // 旧配置在途生成作废（排队移除/运行中杀进程）
+    enqueueTasks({cur}, TaskOp::Denoise, QString(), false,
+                 QStringLiteral("降噪设置已更改，重建副本"));
 }
 
 void MainWindow::openHelp()

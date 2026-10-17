@@ -10,6 +10,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QPainter>
 
 #include <cstdio>
 #include <cstdlib>
@@ -146,6 +147,44 @@ static QImage makeBwTextured() // 黑白细纹理（对比度达标、无色彩�
     return img;
 }
 
+static QImage makeHazyCard() // 褪色白卡：灰底发闷(L≈210)+白字(L≈250)+暗角环(L≈41)+灰斑(L≈158)
+{ // 两端分位被暗角/白字占住"看似健康"，只有主体中位数暴露发闷（80年代教学片实测病理）。
+  // 灰斑保证信息区有真实对比（contentContrast≥40），隔离出"发雾 vivid 只对彩色内容"的断言
+    QImage img(kW, kH, QImage::Format_RGB888);
+    img.fill(qRgb(205, 205, 205));
+    for (int y = 50; y < 150; y += 10) // 白色"文字"行（加密到 ≥1% 像素，占住 99% 分位）
+        for (int x = 30; x < kW - 30; x += 2)
+            img.setPixel(x, y, qRgb(252, 252, 252));
+    for (int y = 160; y < 185; ++y) // 灰斑×2（信息区内容）
+        for (int x = 60; x < 130; ++x)
+            img.setPixel(x, y, qRgb(150, 150, 150));
+    for (int y = 160; y < 185; ++y)
+        for (int x = 190; x < 260; ++x)
+            img.setPixel(x, y, qRgb(150, 150, 150));
+    for (int y = 0; y < kH; ++y) // 暗角环（灰 40 非纯黑，不触发黑边剔除）
+        for (int x = 0; x < kW; ++x)
+            if (x < 6 || x >= kW - 6 || y < 6 || y >= kH - 6)
+                img.setPixel(x, y, qRgb(40, 40, 40));
+    return img;
+}
+
+static QImage makeHealthyCard() // 健康白卡：主体够白（L≈246）——卡路不得触发
+{
+    QImage img(kW, kH, QImage::Format_RGB888);
+    img.fill(qRgb(245, 245, 245));
+    return img;
+}
+
+static QImage makeWashedColorful() // 褪色彩色场景：中间调青灰大块（黑位抬升+白位发闷）
+{ // 40px 大块：8px 细块边缘密度 0.29 会误触发课件分类（textEdge≥0.3），40px 仅 ~0.04
+    QImage img(kW, kH, QImage::Format_RGB888);
+    for (int y = 0; y < kH; ++y)
+        for (int x = 0; x < kW; ++x)
+            img.setPixel(x, y, ((x / 40 + y / 40) % 2) ? qRgb(110, 160, 170)
+                                                       : qRgb(70, 120, 130));
+    return img;
+}
+
 // ---- Agent 驱动工具：连续喂 N 帧 ----
 struct Transitions
 {
@@ -258,9 +297,11 @@ int main()
         for (int i = 1; i < 40; ++i)
             agent.process(dark, 100000);
         const auto p40 = agent.lastApplied();
-        // 决策阻尼 ×0.8 后的爬坡目标（旧无阻尼目标 ≈42 → 34）
-        check("T6 40 帧后爬坡到决策目标(≈34，含阻尼)",
-              p40.tone.strength >= 32 && p40.tone.strength <= 36, p40.tone.strength);
+        // 决策阻尼 ×0.8 后的爬坡目标。makeDark 的锯齿纹理（每 8px 落差）边缘密度 ≥0.25
+        // → 被内容分类判为课件模式：发雾 tone 目标 62 与提亮目标 42 都被课件帽 45 压住
+        // → 45×0.8 = 36（新旧期望同为 36：发雾在课件场景本就该克制）
+        check("T6 40 帧后爬坡到决策目标(≈36，课件帽+阻尼)",
+              p40.tone.strength >= 32 && p40.tone.strength <= 40, p40.tone.strength);
         check("T6 输出确实变亮", meanLum(agent.process(dark, 100000)) > meanLum(dark) + 6,
               meanLum(agent.process(dark, 100000)) - meanLum(dark));
     }
@@ -344,10 +385,15 @@ int main()
                 keyLocked = p;
         });
         key.setKeySegments({ { 0, 60000 } });
-        feed(plain, makeFlatGray(), 60, 1000);
-        feed(key, makeFlatGray(), 60, 1000);
-        // 画质分级动态上限：纯灰帧画质差（综合分<40）→ 上限放开到 78（旧一刀切 60）
-        check("T10 非重点片段色彩段 ≤ 差画质上限78", plainLocked.vivid.strength <= 78,
+        // 用褪色彩色帧（40px 大块，非课件分类）：对比亏损 + 发雾双路 vivid 目标，
+        // 且彩色内容发雾 vivid 不被黑白守卫拦——makeIdeal 的 8px 细纹理会被误判课件
+        // （vivid×0.4 封 15），flatGray 黑白内容发雾 vivid 恒 0，都测不出增益
+        feed(plain, makeWashedColorful(), 60, 1000);
+        feed(key, makeWashedColorful(), 60, 1000);
+        // 画质分级动态上限：画质尚可（综合分>65 时上限 45）/一般（40~65 → 60）都 ≤78
+        check("T10 非重点片段色彩段 ≤ 78", plainLocked.vivid.strength <= 78,
+              plainLocked.vivid.strength);
+        check("T10 非重点片段色彩段目标已启动（对比+发雾）", plainLocked.vivid.strength >= 35,
               plainLocked.vivid.strength);
         check("T10 重点片段色彩段更激进", keyLocked.vivid.strength > plainLocked.vivid.strength,
               keyLocked.vivid.strength);
@@ -436,8 +482,10 @@ int main()
                     locked = p;
             });
             feed(agent, makeIdeal(), 60, 100000);
-            check("T14 偏好偏置：亮度段≈33（0.6×55+0.4×0）",
-                  locked.tone.on && locked.tone.strength >= 28 && locked.tone.strength <= 40,
+            // makeIdeal 规则目标：对比/饱和亏损（≈66）与发雾 tone（62）阻尼后 ≈50，
+            // 偏置 = 0.4×50 + 0.6×55 ≈ 53（画质分级上限浮动给出 51~53 区间）
+            check("T14 偏好偏置：亮度段≈53（0.6×55+0.4×规则目标）",
+                  locked.tone.on && locked.tone.strength >= 46 && locked.tone.strength <= 58,
                   locked.tone.strength);
         }
     }
@@ -555,6 +603,94 @@ int main()
         check("T19 同画面跨心跳仍锁定", agent.state() == EnhanceAgent::Locked,
               agent.state());
         check("T19 无多余流转", tr.count == 1, tr.count);
+    }
+
+    // ================= T20 发雾感知特征：黑白位/中位数（含黑边剔除回归） =================
+    {
+        // 褪色白卡：暗角环 + 白字占住两端分位，主体发闷只能靠中位数暴露
+        const auto fCard = analyze(makeHazyCard());
+        check("T20 白卡白位仍在（白字 ≥245，白路不误触发）", fCard.whiteLevel >= 245,
+              fCard.whiteLevel);
+        check("T20 白卡黑位被暗角占住（黑路不误触发）",
+              fCard.blackLevel > 30.0 && fCard.blackLevel < 150.0, fCard.blackLevel);
+        check("T20 白卡主体中位数暴露发闷（195~235）",
+              fCard.medianLevel >= 195.0 && fCard.medianLevel < 235.0, fCard.medianLevel);
+        // 健康白卡：中位数 ≥235 → 卡路不触发
+        check("T20 健康白卡中位数够白（≥235）", analyze(makeHealthyCard()).medianLevel >= 235.0,
+              analyze(makeHealthyCard()).medianLevel);
+        // 黑边剔除回归：发闷内容 + 上下纯黑边 → 黑位不得被黑边拉成 0
+        QImage barred = makeHazyCard().copy(0, 0, kW, kH);
+        QImage bar(kW, 12, QImage::Format_RGB888);
+        bar.fill(qRgb(0, 0, 0));
+        QPainter pt(&barred);
+        pt.drawImage(0, 0, bar);
+        pt.drawImage(0, kH - 12, bar);
+        pt.end();
+        const auto fBar = analyze(barred);
+        check("T20 letterbox 剔除：黑位不被黑边污染（≥30）", fBar.blackLevel >= 30.0,
+              fBar.blackLevel);
+        check("T20 letterbox 剔除：中位数读数不变（±4）",
+              std::abs(fBar.medianLevel - fCard.medianLevel) <= 4.0, fBar.medianLevel);
+    }
+
+    // ================= T21 发雾决策：褪色白卡提局部对比 / 褪色彩色场景补 vivid =================
+    {
+        EnhanceAgent agent;
+        VideoFx::Options locked;
+        agent.setStateCallback([&](int st, const VideoFx::Options &p, const QString &) {
+            if (st == EnhanceAgent::Locked)
+                locked = p;
+        });
+        feed(agent, makeHazyCard(), 60, 100000);
+        check("T21 褪色白卡：tone(CLAHE) 启动（雾里小对比拉开）",
+              locked.tone.on && locked.tone.strength >= 28 && locked.tone.strength <= 45,
+              locked.tone.strength);
+        check("T21 褪色白卡：灰阶内容不发雾 vivid", !locked.vivid.on || locked.vivid.strength == 0,
+              locked.vivid.strength);
+
+        EnhanceAgent agent2;
+        VideoFx::Options locked2;
+        agent2.setStateCallback([&](int st, const VideoFx::Options &p, const QString &) {
+            if (st == EnhanceAgent::Locked)
+                locked2 = p;
+        });
+        feed(agent2, makeWashedColorful(), 60, 100000);
+        check("T21 褪色彩色场景：vivid 补饱和/压灰黑（≥20）",
+              locked2.vivid.on && locked2.vivid.strength >= 20, locked2.vivid.strength);
+        check("T21 褪色彩色场景：tone 同步启动（≥40）",
+              locked2.tone.on && locked2.tone.strength >= 40, locked2.tone.strength);
+    }
+
+    // ================= T22 锐化门采样率归一：低分辨率软画面不再漏锐化 =================
+    {
+        // 轻度模糊纹理帧：Laplacian 方差落在 (120,240)——旧门(120)判"清晰"不锐化，
+        // 新低分辨率门(×2=240，sampleRatio≈1 近原生采样)判"偏软"启动锐化。
+        // 两轮 /2 缩放模糊（一轮剩 955）；feed 120 帧：目标偏差过大时可能走衰减重评
+        QImage soft = makeBwTextured()
+                          .scaled(kW / 2, kH / 2, Qt::IgnoreAspectRatio, Qt::SmoothTransformation)
+                          .scaled(kW, kH, Qt::IgnoreAspectRatio, Qt::SmoothTransformation)
+                          .scaled(kW / 2, kH / 2, Qt::IgnoreAspectRatio, Qt::SmoothTransformation)
+                          .scaled(kW, kH, Qt::IgnoreAspectRatio, Qt::SmoothTransformation)
+                          .scaled(kW * 2 / 3, kH * 2 / 3, Qt::IgnoreAspectRatio,
+                                  Qt::SmoothTransformation)
+                          .scaled(kW, kH, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+        const auto fSoft = analyze(soft);
+        check("T22 前置：软帧方差落在 (120,240)", fSoft.sharpness > 120.0 && fSoft.sharpness < 240.0,
+              fSoft.sharpness);
+        check("T22 前置：近原生采样 sampleRatio≈1", fSoft.sampleRatio > 0.99, fSoft.sampleRatio);
+        EnhanceAgent agent;
+        VideoFx::Options locked;
+        agent.setStateCallback([&](int st, const VideoFx::Options &p, const QString &) {
+            if (st == EnhanceAgent::Locked)
+                locked = p;
+        });
+        feed(agent, soft, 120, 100000);
+        check("T22 低分辨率软帧启动锐化", locked.sharpen.on && locked.sharpen.strength > 0,
+              locked.sharpen.strength);
+        // 高分辨率源（4× 分析降采样）采样率 ≈0.25 → 不属于低分辨率档（门不翻倍）
+        QImage big = soft.scaled(kW * 4, kH * 4, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+        check("T22 高分辨率源 sampleRatio≈0.25", analyze(big).sampleRatio < 0.3,
+              analyze(big).sampleRatio);
     }
 
     std::printf(g_fail ? "\n%d 项失败\n" : "\n全部通过\n", g_fail);

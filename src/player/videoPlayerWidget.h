@@ -97,6 +97,7 @@ public:
     void setDenoiseEnabled(bool on); // 音频降噪：有副本直接换源，无副本发 denoiseCopyRequested 请求生成
     void applyDenoiseCopyIfActive(const QString &logicalPath); // 副本就绪后应用（任务队列回调）
     void removeDenoiseCopy(const QString &logicalPath); // 删除该视频的降噪副本（清理数据用）
+    void invalidateDenoiseCopy(); // 降噪配置变更：换回原声并删除在播的旧副本（旧缓存键已失效）
     void setSilenceSkipEnabled(bool on);
     void setSilenceRegions(const QVector<QPair<qint64, qint64>> &ranges);
     void setBadgeText(const QString &text);

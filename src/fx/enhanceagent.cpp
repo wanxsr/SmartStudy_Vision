@@ -71,6 +71,30 @@ constexpr double kSlideDocFrac = 0.30;    // 亮平坦块（PPT 白底）占比 
 constexpr double kTextEdgeDocFrac = 0.30; // 文字密度块占比 ≥ 此值 → 课件/文档（黑底代码也可识别）
 constexpr int kDocToneCap = 45;           // 课件模式亮度段上限（白底场景只做温和暗部提亮）
 
+// ---- 老片发灰/发雾决策（褪色胶片/磁带数字化的主诉：黑位抬升+白位发闷，全片蒙灰）----
+// 三路触发，取程度最大者（0~1）：黑路=黑位抬而未黑（灰黑）；白路=白位不够白（乳白）；
+// 卡路=主体灰度偏高但不到健康白卡水平、且白位仍在（高光/白字存在）——褪色白卡的
+// 两端分位被暗角/白字占住"看似健康"，只有主体中位数暴露发闷。
+// 黑白内容不发雾 vivid（灰阶内容补饱和无意义），只提 tone（CLAHE 拉开雾里的小对比）。
+constexpr double kHazeBlackOk = 40.0;        // 黑位 ≤ 此值 = 黑够黑
+constexpr double kHazeBlackAbsent = 150.0;   // 黑位 ≥ 此值 = 场景本无暗部（黑路不评分）
+constexpr double kHazeWhiteOk = 225.0;       // 白位 ≥ 此值 = 白够白
+constexpr double kHazeWhiteFull = 195.0;     // 白位 ≤ 此值 = 乳白拉满
+constexpr double kHazeCardMedianLo = 195.0;  // 主体中位数低于此 = 普通中间调场景（卡路不触发）
+constexpr double kHazeCardMedianOk = 235.0;  // 主体中位数 ≥ 此值 = 健康白卡（卡路不触发）
+constexpr double kHazeCardMedianDull = 205.0; // 主体中位数 ≤ 此值 = 发闷拉满
+constexpr int kHazeToneBase = 22;            // 发雾 tone（CLAHE 局部对比）起点
+constexpr int kHazeToneSpan = 40;            // tone 随发雾程度增幅（22~62）
+constexpr int kHazeVividBase = 14;           // 发雾 vivid（压灰黑/推乳白+补饱和）起点
+constexpr int kHazeVividSpan = 22;           // vivid 随发雾程度增幅（14~36）
+
+// ---- 锐化门采样率归一 ----
+// Laplacian 方差在"分析图 ≈ 原生分辨率"时被压缩块边/蚊噪垫高（低分辨率源的伪细节），
+// 明明发软的 SD 片会因统计虚高而永不锐化。采样率高于此（源长边 ≲800，SD/DVD 档）
+// 用加倍门槛。
+constexpr double kSharpGateLowRes = 2.0;     // 低分辨率源的锐化门倍率
+constexpr double kLowResSampleRatio = 0.4;   // 采样率高于此（近原生采样）视为低分辨率源
+
 // ---- 锁定判据升级：要求"变好"而非仅"稳定"----
 constexpr int kEvalMaxFrames = 90;        // 两倍评估窗口（90 帧≈3s）
 constexpr double kLockNotWorseDelta = 3.0; // 锁定要求自检分 ≥ 评估首帧分 −3（没越评越差）
@@ -639,10 +663,41 @@ VideoFx::Options EnhanceAgent::decide(const FrameAnalysis::FrameFeatures &f, boo
         denoise = 20 + static_cast<int>(
                           40 * std::min(1.0, (f.noise - kNoiseLow) / (kNoiseFull - kNoiseLow)));
 
-    // 锐度不足且噪点可控 → 锐化段（先降噪后锐化是链序，决策只看当前帧特征）
+    // 锐度不足且噪点可控 → 锐化段（先降噪后锐化是链序，决策只看当前帧特征）。
+    // 门槛按采样率归一：低分辨率源（近原生采样，压缩伪细节垫高方差）用加倍门槛
+    const double sharpGate = f.sampleRatio > kLowResSampleRatio
+                                 ? kSharpLow * kSharpGateLowRes
+                                 : kSharpLow;
     int sharpen = 0;
-    if (f.sharpness < kSharpLow && f.noise <= kSharpNoiseGuard)
-        sharpen = 25 + static_cast<int>(50 * std::min(1.0, (kSharpLow - f.sharpness) / kSharpLow));
+    if (f.sharpness < sharpGate && f.noise <= kSharpNoiseGuard)
+        sharpen = 25 + static_cast<int>(50 * std::min(1.0, (sharpGate - f.sharpness) / sharpGate));
+
+    // ---- 发灰/发雾检测（老片褪色/磁带数字化的主诉）----
+    // 黑路：黑位抬而未黑（灰黑）——仅当场景确有暗部且未到"整屏无黑"；
+    // 白路：白位不够白（乳白感）；
+    // 卡路：整屏浅底（黑位 ≥ 无暗部线）且主体灰度不够白——褪色白卡两端分位都"看似
+    // 健康"，只有中位数暴露发闷。发雾主药是 tone（CLAHE 局部对比：雾里的小对比拉开），
+    // vivid 压灰黑/推乳白并补褪色流失的饱和（只对彩色内容，灰阶补饱和无意义）。
+    double haze = 0.0;
+    if (f.blackLevel > kHazeBlackOk && f.blackLevel < kHazeBlackAbsent) {
+        haze = std::min(1.0, (f.blackLevel - kHazeBlackOk)
+                                 / (kHazeBlackAbsent - kHazeBlackOk));
+    }
+    if (f.whiteLevel < kHazeWhiteOk) {
+        haze = std::max(haze, std::min(1.0, (kHazeWhiteOk - f.whiteLevel)
+                                                 / (kHazeWhiteOk - kHazeWhiteFull)));
+    }
+    if (f.medianLevel >= kHazeCardMedianLo && f.medianLevel < kHazeCardMedianOk
+        && f.whiteLevel >= 245.0) {
+        haze = std::max(haze,
+                        std::min(1.0, (kHazeCardMedianOk - f.medianLevel)
+                                          / (kHazeCardMedianOk - kHazeCardMedianDull)));
+    }
+    if (haze > 0) {
+        tone = qMax(tone, kHazeToneBase + static_cast<int>(kHazeToneSpan * haze));
+        if (f.colorfulRatio >= kMonoColorfulRatio)
+            vivid = qMax(vivid, kHazeVividBase + static_cast<int>(kHazeVividSpan * haze));
+    }
 
     // ---- 内容分类差异化 ----
     if (docLike) {

@@ -261,7 +261,9 @@ QString llmApiVisionModel()
 QString denoiseMode()
 {
     QSettings s;
-    return s.value(QStringLiteral("denoise/mode"), QStringLiteral("standard")).toString().trimmed();
+    // 默认 AI 增强（arnndn）：人声/网课主场景降噪质变（实测 14dB vs 标准档约 1dB），
+    // 音乐类视频由用户手动切回标准档
+    return s.value(QStringLiteral("denoise/mode"), QStringLiteral("ai")).toString().trimmed();
 }
 
 QString denoiseStrength()
@@ -851,8 +853,9 @@ QWidget *SettingsDialog::makeDenoisePage()
     }
 
     auto *tip = new QLabel(
-        QStringLiteral("降噪作用于播放副本与导出，画面始终原样。AI 档是语音专用模型，"
-                       "音乐会被误压——音乐类视频请用标准档。"),
+        QStringLiteral("降噪作用于播放副本与导出，画面始终原样。改动算法/强度/模型后，"
+                       "开启降噪播放的视频会自动删除旧副本并按新配置重建。"
+                       "AI 档是语音专用模型，音乐会被误压——音乐类视频请用标准档。"),
         w);
     tip->setWordWrap(true);
     form->addRow(QStringLiteral(""), tip);
@@ -1283,16 +1286,22 @@ void SettingsDialog::save()
                m_apiModel ? m_apiModel->text().trimmed() : QString());
     s.setValue(QStringLiteral("llm/apiVisionModel"),
                m_apiVisionModel ? m_apiVisionModel->text().trimmed() : QString());
-    s.setValue(QStringLiteral("denoise/mode"),
-               m_denoiseMode && m_denoiseMode->currentIndex() == 1 ? QStringLiteral("ai")
-                                                                   : QStringLiteral("standard"));
-    s.setValue(QStringLiteral("denoise/strength"),
-               !m_denoiseStrength ? QStringLiteral("medium")
-                     : m_denoiseStrength->currentIndex() == 0   ? QStringLiteral("light")
-                     : m_denoiseStrength->currentIndex() == 2   ? QStringLiteral("strong")
-                                                                : QStringLiteral("medium"));
-    s.setValue(QStringLiteral("denoise/model"),
-               m_denoiseModel ? m_denoiseModel->text().trimmed() : QString());
+    // 降噪三要素先算出再写：与保存前对比得 denoiseChanged（副本缓存键含该指纹，
+    // 变了主窗口要对当前播放视频删旧副本、按新配置重建）
+    const QString dnMode = m_denoiseMode && m_denoiseMode->currentIndex() == 1
+                               ? QStringLiteral("ai")
+                               : QStringLiteral("standard");
+    const QString dnStrength = !m_denoiseStrength ? QStringLiteral("medium")
+                               : m_denoiseStrength->currentIndex() == 0 ? QStringLiteral("light")
+                               : m_denoiseStrength->currentIndex() == 2 ? QStringLiteral("strong")
+                                                                        : QStringLiteral("medium");
+    const QString dnModel = m_denoiseModel ? m_denoiseModel->text().trimmed() : QString();
+    const bool denoiseChanged = dnMode != AppSettings::denoiseMode()
+                                || dnStrength != AppSettings::denoiseStrength()
+                                || dnModel != AppSettings::denoiseModelPath();
+    s.setValue(QStringLiteral("denoise/mode"), dnMode);
+    s.setValue(QStringLiteral("denoise/strength"), dnStrength);
+    s.setValue(QStringLiteral("denoise/model"), dnModel);
     // 画质增强四段（开关+强度）
     s.setValue(QStringLiteral("enhance/vividOn"),
                m_enVividChk && m_enVividChk->isChecked());
@@ -1334,6 +1343,8 @@ void SettingsDialog::save()
     s.setValue(QStringLiteral("cards/withFrames"),
                m_cardsFramesChk ? m_cardsFramesChk->isChecked() : true);
     emit settingsApplied();
+    if (denoiseChanged)
+        emit denoiseSettingsChanged();
 }
 
 // ---- 字幕样式扩展 / 静音检测附加参数（播放器、导出共用） ----

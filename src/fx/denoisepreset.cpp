@@ -124,9 +124,31 @@ QString buildDenoiseChain()
 
 QString denoisedCachePath(const QString &logicalPath)
 {
-    // 缓存键口径与音频缓存一致（路径|大小|mtime 的 MD5 前缀，公共层 MediaUtils）
+    // 缓存键 = 路径|大小|mtime + 降噪配置指纹（算法|强度|模型及模型文件戳）。
+    // 2026-10-17 修正：旧键只含媒体三要素，改算法/强度/模型后旧副本不失效——
+    // 任务队列报"已有副本直接可用"、播放器照播旧副本，降噪设置形同虚设。
+    const QString modeName = currentMode() == Mode::Ai ? QStringLiteral("ai")
+                                                       : QStringLiteral("standard");
+    QString strengthName;
+    switch (currentStrength()) {
+    case Strength::Light: strengthName = QStringLiteral("light"); break;
+    case Strength::Strong: strengthName = QStringLiteral("strong"); break;
+    case Strength::Medium: strengthName = QStringLiteral("medium"); break;
+    }
+    QString cfg = QStringLiteral("%1|%2").arg(modeName, strengthName);
+    if (currentMode() == Mode::Ai) {
+        const QString model = locateRnnoiseModel();
+        if (!model.isEmpty()) {
+            const QFileInfo mf(model);
+            cfg += QStringLiteral("|%1").arg(model);
+            if (mf.exists()) // 模型文件被替换/更新也自动失效重建
+                cfg += QStringLiteral("|%1|%2")
+                           .arg(mf.size())
+                           .arg(mf.lastModified().toMSecsSinceEpoch());
+        }
+    }
     return QDir::temp().filePath(
-        QStringLiteral("ssv_denoise_%1.mkv").arg(MediaUtils::cacheKey(logicalPath)));
+        QStringLiteral("ssv_denoise_%1.mkv").arg(MediaUtils::cacheKey(logicalPath, cfg)));
 }
 
 } // namespace DenoisePreset

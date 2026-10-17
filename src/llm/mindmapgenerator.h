@@ -37,10 +37,12 @@ public:
 
     // 把四路材料整理成编号行（总结行清洗时间戳/序号/markdown；知识点/卡片/断点带前缀；
     // 去重、限 maxLines 行）。由 TaskManager::beginMindMap 调用。
+    // maxLines=180：材料行数直接驱动模型输出规模（每行都可能被 ref）——行太多导图
+    // JSON 超出 max_tokens 被截断（实测 2048 上限下大材料必现「模型输出无效」）。
     static QVector<MaterialLine> buildMaterialLines(
         const QString &summary, const QVector<KnowledgePoint> &points,
         const QVector<KnowledgeCard> &cards,
-        const QVector<QPair<qint64, QString>> &clips, int maxLines = 300);
+        const QVector<QPair<qint64, QString>> &clips, int maxLines = 180);
 
     // 生成（异步，一次云端请求）。finish 返回的根节点带反查好的时间戳与出处。
     void generateAsync(const QString &videoPath, const QVector<MaterialLine> &lines);

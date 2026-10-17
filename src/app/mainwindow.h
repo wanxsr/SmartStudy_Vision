@@ -188,6 +188,7 @@ private:
     // M7 导出 / 设置 / 帮助
     void exportVideo();
     void openSettings(SettingsDialog::Page page = SettingsDialog::PageGeneral);
+    void onDenoiseSettingsChanged(); // 降噪设置变更：当前视频立即重建降噪副本并换源
     void openHelp();
 
     // M5 静音 / 增强

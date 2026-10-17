@@ -24,8 +24,8 @@ QString locateRnnoiseModel();
 // 构造降噪滤镜链（不含 -af 前缀）。AI 档模型缺失时自动回退标准档并记日志。
 QString buildDenoiseChain();
 
-// 降噪副本缓存路径（键 = 路径+大小+mtime 的哈希；源文件变化自动失效）。
-// 播放器与生成任务共用同一份键规则。
+// 降噪副本缓存路径（键 = 路径+大小+mtime + 配置指纹（算法|强度|模型）；
+// 源文件变化或降噪设置变化都自动失效）。播放器与生成任务共用同一份键规则。
 QString denoisedCachePath(const QString &logicalPath);
 
 } // namespace DenoisePreset

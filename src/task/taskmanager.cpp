@@ -935,9 +935,16 @@ void TaskManager::beginMindMap(const TaskItem &item)
         if (!c.label.trimmed().isEmpty())
             clipItems << qMakePair(c.start, c.label);
 
-    if (summary.trimmed().isEmpty() && myPoints.isEmpty() && clipItems.isEmpty()) {
+    // 材料门禁（与 buildMaterialLines 同口径：卡片只有带标题的分段卡进导图）。
+    // 修复：此前门禁漏了卡片——只有卡片没有总结/知识点/断点的视频会被误判"没有可用材料"
+    int usableCards = 0;
+    for (const KnowledgeCard &c : cards)
+        if (c.type == KnowledgeCard::Segment && !c.title.trimmed().isEmpty())
+            ++usableCards;
+    if (summary.trimmed().isEmpty() && myPoints.isEmpty() && clipItems.isEmpty()
+        && usableCards == 0) {
         finishTask(id, false,
-                   QStringLiteral("没有可用材料：请先生成内容总结，或为该视频添加断点"));
+                   QStringLiteral("没有可用材料：请先生成内容总结/知识卡片，或为该视频添加断点"));
         return;
     }
 
@@ -1654,7 +1661,12 @@ void TaskManager::beginDenoise(const TaskItem &item)
         return;
     }
     const QString part = out + QStringLiteral(".part");
-    setStatus(id, TaskState::Running, QStringLiteral("生成降噪音频…"));
+    // AI 档模型缺失会在 buildDenoiseChain 内静默回退标准档（只记日志）——任务行给可见提示
+    QString modeNote;
+    if (DenoisePreset::currentMode() == DenoisePreset::Mode::Ai
+        && DenoisePreset::locateRnnoiseModel().isEmpty())
+        modeNote = QStringLiteral("（AI 模型缺失，按标准档生成）");
+    setStatus(id, TaskState::Running, QStringLiteral("生成降噪音频…%1").arg(modeNote));
 
     auto *proc = new QProcess(this);
     m_denoiseProc = proc;

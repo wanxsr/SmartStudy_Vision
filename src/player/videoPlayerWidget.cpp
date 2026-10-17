@@ -1757,6 +1757,19 @@ void VideoPlayerWidget::removeDenoiseCopy(const QString &logicalPath)
     QFile::remove(cached + QStringLiteral(".part"));
 }
 
+// 降噪配置（算法/强度/模型）变更：换回原声并删除在播的旧副本。
+// 旧副本的缓存键含旧配置指纹，设置已改便无法再算出旧键路径——只能靠活动文件指针清理。
+// 删除后由主窗口按新配置重新入队生成，完成后 applyDenoiseCopyIfActive 无缝换回降噪版。
+void VideoPlayerWidget::invalidateDenoiseCopy()
+{
+    const QString old = m_denoiseActiveFile;
+    if (old.isEmpty())
+        return; // 未在播副本（没有/未就绪）：磁盘上没有需要清的旧键文件
+    swapPlaybackTo(m_logicalPath, m_logicalPath); // 先换回原声释放文件占用，再删
+    QFile::remove(old);
+    QFile::remove(old + QStringLiteral(".part"));
+}
+
 // 无缝换源：记住位置与播放态，setSource 后在 LoadedMedia 里恢复。
 // 字幕/断点/静音全部挂在逻辑路径上，换源不影响它们的显示与数据。
 void VideoPlayerWidget::swapPlaybackTo(const QString &actualFile, const QString &logicalPath)

@@ -73,6 +73,84 @@ int leafCount(const QVector<FlatNode> &flat, int idx, const QHash<int, QVector<i
     return n;
 }
 
+// 截断抢救（2026-10-17）：max_tokens 截断的 JSON 补齐关闭符后救活。
+// 感知字符串/转义地扫一遍记下未闭合括号栈；再剥掉末尾悬挂的半个键值对
+// （截断点常落在键名/冒号/逗号中间），最后按栈逆序补齐 } ] 。
+// 深度上限 128 —— 导图节点 ≤80、层深 ≤4，实际栈深远够；溢出只会导致
+// 补齐不全而被 QJsonDocument 验证拒绝，无副作用。
+QString repairTruncatedJson(const QString &s)
+{
+    QChar stack[128];
+    int sp = 0;
+    bool inStr = false;
+    bool esc = false;
+    for (QChar c : s) {
+        if (inStr) {
+            if (esc)
+                esc = false;
+            else if (c == '\\')
+                esc = true;
+            else if (c == '"')
+                inStr = false;
+            continue;
+        }
+        if (c == '"') {
+            inStr = true;
+        } else if (c == '{' || c == '[') {
+            if (sp < 128)
+                stack[sp++] = c;
+        } else if (c == '}' || c == ']') {
+            if (sp > 0)
+                --sp;
+        }
+    }
+
+    QString t = s;
+    if (inStr)
+        t += '"'; // 截在字符串中间：先把字符串关上
+    // 剥悬挂残渣：末尾是 ':' / ',' 直接剥；末尾是 "..." 且其配对开引号前是
+    // ',' / '{' / '[' → 是没写完的键名（后面本该有 ':'），整段剥掉；
+    // 配对开引号前是 ':' → 是完整值字符串，保留。
+    while (!t.isEmpty()) {
+        while (!t.isEmpty() && t.at(t.size() - 1).isSpace())
+            t.chop(1);
+        if (t.endsWith(QLatin1Char(':')) || t.endsWith(QLatin1Char(','))) {
+            t.chop(1);
+            continue;
+        }
+        if (t.endsWith(QLatin1Char('"'))) {
+            int i = t.size() - 2;
+            while (i >= 0) {
+                if (t.at(i) == '"') {
+                    int bs = 0;
+                    int j = i - 1;
+                    while (j >= 0 && t.at(j) == '\\') {
+                        ++bs;
+                        --j;
+                    }
+                    if (bs % 2 == 0)
+                        break; // 未转义的配对开引号
+                }
+                --i;
+            }
+            if (i < 0)
+                break;
+            int k = i - 1;
+            while (k >= 0 && t.at(k).isSpace())
+                --k;
+            const QChar prev = k >= 0 ? t.at(k) : QChar();
+            if (prev == ',' || prev == '{' || prev == '[') {
+                t.chop(t.size() - i); // 剥掉悬挂键名
+                continue;
+            }
+        }
+        break;
+    }
+    while (sp > 0)
+        t += (stack[--sp] == '{') ? QLatin1Char('}') : QLatin1Char(']');
+    return t;
+}
+
 } // namespace
 
 int nodeCount(const Node &root)
@@ -105,14 +183,19 @@ bool parseLlmJson(const QString &text, const RefResolver &resolve, Node *root)
                 keep << l;
         t = keep.join(QLatin1Char('\n'));
     }
-    // 容忍前后杂文：取首个 { 到最后一个 }
+    // 容忍前后杂文：取首个 { 起（一个 } 都没有的深度截断也整段交给抢救）
     const int b = t.indexOf(QLatin1Char('{'));
+    if (b < 0)
+        return false;
     const int e = t.lastIndexOf(QLatin1Char('}'));
-    if (b < 0 || e <= b)
-        return false;
-    const QJsonDocument doc = QJsonDocument::fromJson(t.mid(b, e - b + 1).toUtf8());
-    if (!doc.isObject())
-        return false;
+    const QString body = (e > b) ? t.mid(b, e - b + 1) : t.mid(b);
+    QJsonDocument doc = QJsonDocument::fromJson(body.toUtf8());
+    if (!doc.isObject()) {
+        // 截断抢救：max_tokens 截断的输出补齐 } ] 后再试一次（救不活才算真无效）
+        doc = QJsonDocument::fromJson(repairTruncatedJson(body).toUtf8());
+        if (!doc.isObject())
+            return false;
+    }
 
     int budget = kMaxNodes;
     Node r;

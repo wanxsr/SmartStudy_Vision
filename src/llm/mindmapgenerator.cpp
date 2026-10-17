@@ -1,6 +1,7 @@
 #include "mindmapgenerator.h"
 
 #include "llmutils.h"
+#include "logger.h"
 #include "settingsdialog.h"
 
 #include <QNetworkReply>
@@ -56,7 +57,8 @@ QString buildPrompt(const QVector<MindMapGenerator::MaterialLine> &lines)
         "规则：\n"
         "1. 顶层 title 是整节课的主题（不超过 10 字）；\n"
         "2. 顶层 children 是 3~6 个分支；每个分支 2~6 个子节点；子节点下可以再挂 1~3 个"
-        "叶子；总层数（不含顶层）最多 3 层，用不满就少挂，不要为了凑层硬造；\n"
+        "叶子；总层数（不含顶层）最多 3 层，用不满就少挂，不要为了凑层硬造；"
+        "全部节点加起来不得超过 50 个——宁可精简，也绝不能因为节点太多把 JSON 写到一半；\n"
         "3. 叶子节点必须带 ref 字段 = 下面清单里真实存在的行号，指出这个要点来自哪一行；"
         "分支节点不带 ref；\n"
         "4. 所有 title 都要短（不超过 12 字），是提炼概括而不是照抄原句；\n"
@@ -187,8 +189,12 @@ void MindMapGenerator::generateAsync(const QString &videoPath,
     emit stateChanged(QStringLiteral("整理思维导图…"));
 
     LlmUtils::ChatParams params;
-    params.maxNewTokens = 2048;
+    // 4000：glm-4-flash 上限内给足余量（2048 实测被大材料截断 → JSON 无效）；
+    // 即便仍截断，MindMap::parseLlmJson 的截断抢救也能补齐救活
+    params.maxNewTokens = 4000;
     params.temperature = 0.2;
+    // 云端并发闸：与其他批量管线（总结/卡片/知识点）并跑时排队而非连环 429
+    params.queueIfBusy = true;
 
     // ref 反查：行号 → 时间/来源/原文（越界行号 = 模型编的，叶子退化为无出处节点）
     auto resolve = [lines](int ref, qint64 *ms, int *source, QString *note) {
@@ -212,6 +218,11 @@ void MindMapGenerator::generateAsync(const QString &videoPath,
             MindMap::Node root;
             if (!MindMap::parseLlmJson(text, resolve, &root) || root.children.isEmpty()
                 || root.title == QStringLiteral("无")) {
+                // 原始输出落日志：下次「模型输出无效」不用再猜是截断还是别的
+                Logger::instance().warn(QStringLiteral(
+                    "思维导图：模型输出无法整理成导图（len=%1）末尾120字：%2")
+                                            .arg(text.size())
+                                            .arg(text.right(120)));
                 emit failed(videoPath, QStringLiteral("未能从材料整理出思维导图（模型输出无效）"));
                 return;
             }

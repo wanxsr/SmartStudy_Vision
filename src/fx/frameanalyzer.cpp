@@ -72,6 +72,8 @@ FrameFeatures analyze(const QImage &frame, BlockGrid *blocks)
     f.contrast = stdv[0];
     f.overexposureRatio =
         static_cast<double>(cv::countNonZero(L > 250)) / static_cast<double>(L.total());
+    f.sampleRatio = static_cast<double>(std::max(small.width(), small.height()))
+                    / static_cast<double>(std::max(frame.width(), frame.height()));
 
     // 锐度：Laplacian 方差（越大边缘越锐利）
     cv::Mat lap;
@@ -159,6 +161,61 @@ FrameFeatures analyze(const QImage &frame, BlockGrid *blocks)
             f.contentBright = f.brightness;
             f.contentContrast = f.contrast;
         }
+    }
+
+    // 老片发灰/发雾感知：剔除上下左右近黑边（letterbox）后取 L 的 1%/50%/99% 分位。
+    // 黑边是纯黑、占住动态范围两端，不剔除则褪色画面的黑白位永远"看似健康"；
+    // 剔除后若内容不足半幅（极端宽黑边/整屏近黑），回退全帧避免病态统计。
+    {
+        cv::Mat rowMean, colMean;
+        cv::reduce(L, rowMean, 1, cv::REDUCE_AVG); // M×1：每行均值（横黑边检测）
+        cv::reduce(L, colMean, 0, cv::REDUCE_AVG); // 1×N：每列均值（竖黑边检测）
+        const auto meanAt = [](const cv::Mat &m, int i) {
+            return m.rows == 1 ? m.at<uchar>(0, i) : m.at<uchar>(i, 0);
+        };
+        int top = 0;
+        while (top < L.rows && meanAt(rowMean, top) < 16)
+            ++top;
+        int bottom = L.rows - 1;
+        while (bottom > top && meanAt(rowMean, bottom) < 16)
+            --bottom;
+        int left = 0;
+        while (left < L.cols && meanAt(colMean, left) < 16)
+            ++left;
+        int right = L.cols - 1;
+        while (right > left && meanAt(colMean, right) < 16)
+            --right;
+        const bool stripOk = (bottom - top + 1) >= L.rows / 2 && (right - left + 1) >= L.cols / 2;
+        const cv::Mat content = stripOk ? L(cv::Rect(left, top, right - left + 1,
+                                                      bottom - top + 1))
+                                        : L;
+
+        int hist[256] = { 0 };
+        for (int y = 0; y < content.rows; ++y) {
+            const uchar *p = content.ptr<uchar>(y);
+            for (int x = 0; x < content.cols; ++x)
+                ++hist[p[x]];
+        }
+        const double total = static_cast<double>(content.total());
+        const double loTarget = std::max(1.0, total * 0.01);
+        const double hiTarget = std::max(1.0, total * 0.99);
+        const double midTarget = total * 0.50;
+        double cum = 0;
+        int p1 = 0, p50 = 0, p99 = 255;
+        for (int v = 0; v < 256; ++v) {
+            cum += hist[v];
+            if (p1 == 0 && cum >= loTarget)
+                p1 = v;
+            if (p50 == 0 && cum >= midTarget)
+                p50 = v;
+            if (cum >= hiTarget) {
+                p99 = v;
+                break;
+            }
+        }
+        f.blackLevel = p1;
+        f.medianLevel = p50;
+        f.whiteLevel = p99;
     }
 
     return f;

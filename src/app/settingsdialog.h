@@ -50,7 +50,7 @@ QString llmApiBase();              // OpenAI 兼容 API 地址(base_url, 如 htt
 QString llmApiKey();               // API Key
 QString llmApiModel();             // 在线模型名
 QString llmApiVisionModel();       // 视觉模型名(默认 glm-4v-flash，免费图像理解)
-QString denoiseMode();             // 音频降噪算法: "standard"(默认, afftdn) / "ai"(arnndn)
+QString denoiseMode();             // 音频降噪算法: "standard"(afftdn, 音乐类适用) / "ai"(默认, arnndn)
 QString denoiseStrength();         // 降噪强度: "light"/"medium"(默认)/"strong"
 QString denoiseModelPath();        // rnnoise 模型路径(空=自动在 tools/rnnoise 找)
 QString obsidianVault();           // Obsidian Vault 目录(知识卡片导出; 空=未配置)
@@ -116,6 +116,7 @@ public:
 
 signals:
     void settingsApplied();
+    void denoiseSettingsChanged(); // 降噪算法/强度/模型相对保存前有变化（主窗口对当前视频重建副本）
 
 protected:
     bool eventFilter(QObject *obj, QEvent *ev) override; // 画质预览图随标签尺寸变化重采样

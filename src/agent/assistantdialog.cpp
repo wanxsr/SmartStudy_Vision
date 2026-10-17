@@ -239,25 +239,14 @@ QWidget *AssistantDialog::buildChatColumn(QWidget *parent)
     chipRow->setSpacing(4);
     const QStringList chips = {
         QStringLiteral("生成内容总结"), QStringLiteral("生成知识卡片"),
-        QStringLiteral("生成思维导图"), QStringLiteral("搜索字幕")
+        QStringLiteral("生成思维导图")
     };
     for (const QString &text : chips) {
         auto *btn = new QPushButton(text, col);
         btn->setStyleSheet(QStringLiteral("QPushButton { font-size:12px; padding:2px 8px; }"));
         // NoFocus：点击后焦点回输入框，防止回车/空格误触按钮（暂停/发送切换的同类坑）
         btn->setFocusPolicy(Qt::NoFocus);
-        connect(btn, &QPushButton::clicked, this, [this, text] {
-            if (text == QLatin1String("搜索字幕")) {
-                // 搜索必须有具体关键词：直接提交"搜索字幕"只会搜"字幕"两个字、
-                // 必然空手而归。改为填入半句让用户补全（不发送）。
-                if (!m_busy) {
-                    m_input->setText(QStringLiteral("搜一下 "));
-                    m_input->setFocus();
-                }
-                return;
-            }
-            submitPreset(text);
-        });
+        connect(btn, &QPushButton::clicked, this, [this, text] { submitPreset(text); });
         chipRow->addWidget(btn);
         m_chips.append(btn);
     }
