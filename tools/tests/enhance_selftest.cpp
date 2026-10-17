@@ -220,6 +220,73 @@ int main()
         check("实时性：640x360 全开 <50ms/帧", ms < 50, ms);
     }
 
+    // ===== 2026-10-18 第一梯队新增 =====
+
+    // 时域降噪：静止画面多帧平均进一步压噪（同底不同噪声实现的三连帧）
+    {
+        struct Lcg {
+            unsigned s = 12345u;
+            int next(int lo, int hi)
+            {
+                s = s * 1664525u + 1013904223u;
+                return lo + int((s >> 16) % unsigned(hi - lo + 1));
+            }
+        };
+        auto makeFlatNoise = [](int w, int h, int base, unsigned seed) {
+            QImage img(w, h, QImage::Format_BGR888);
+            unsigned s = seed;
+            for (int y = 0; y < h; ++y) {
+                uchar *l = img.scanLine(y);
+                for (int x = 0; x < w; ++x) {
+                    s = s * 1664525u + 1013904223u;
+                    const int v = base + int((s >> 16) % 13) - 6; // ±6 噪声
+                    l[x * 3 + 0] = l[x * 3 + 1] = l[x * 3 + 2] = uchar(qBound(0, v, 255));
+                }
+            }
+            return img;
+        };
+        VideoFx::Options opt;
+        opt.denoise = {true, 100}; // β=0.45，时域分量拉满
+        const QImage f1 = makeFlatNoise(320, 240, 128, 777);
+        const QImage f2 = makeFlatNoise(320, 240, 128, 888);
+        const QImage f3 = makeFlatNoise(320, 240, 128, 999);
+        const QImage o1 = VideoFx::apply(f1, opt); // 时域首帧=恒等，只有空域引导滤波
+        const QImage o2 = VideoFx::apply(f2, opt); // 时域开始平均
+        const QImage o3 = VideoFx::apply(f3, opt); // 平均更深
+        check("时域降噪：多帧平均进一步压噪（帧3 < 帧1 ×0.92）",
+              highFreqNoise(o3) < highFreqNoise(o1) * 0.92,
+              highFreqNoise(o3) / highFreqNoise(o1));
+        Q_UNUSED(o2);
+    }
+
+    // CAS：平坦噪声区不放大（噪声门保留）、近白平坦区不被推过冲（自适应幅度收口）
+    {
+        unsigned s = 424242u;
+        auto makeFlat = [&](int base) {
+            QImage img(320, 240, QImage::Format_BGR888);
+            for (int y = 0; y < img.height(); ++y) {
+                uchar *l = img.scanLine(y);
+                for (int x = 0; x < img.width(); ++x) {
+                    s = s * 1664525u + 1013904223u;
+                    const int v = base + int((s >> 16) % 13) - 6;
+                    l[x * 3 + 0] = l[x * 3 + 1] = l[x * 3 + 2] = uchar(qBound(0, v, 255));
+                }
+            }
+            return img;
+        };
+        VideoFx::Options opt;
+        opt.sharpen = {true, 80};
+        const QImage gray = makeFlat(128);
+        const QImage gOut = VideoFx::apply(gray, opt);
+        check("CAS：平坦噪声区不被锐化放大（≤×1.25）",
+              highFreqNoise(gOut) <= highFreqNoise(gray) * 1.25,
+              highFreqNoise(gOut) / highFreqNoise(gray));
+        const QImage white = makeFlat(250); // 课件白底近白区
+        const QImage wOut = VideoFx::apply(white, opt);
+        check("CAS：近白平坦区均值不升（防过冲，Δ≤2）",
+              meanLum(wOut) <= meanLum(white) + 2.0, meanLum(wOut) - meanLum(white));
+    }
+
     if (g_fail == 0)
         std::printf("\n全部用例通过\n");
     else

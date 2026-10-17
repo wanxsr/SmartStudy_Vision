@@ -91,9 +91,9 @@ int main(int argc, char **argv)
         std::printf("[FATAL] 未找到 ffmpeg\n");
         return 2;
     }
-    std::printf("ffmpeg: %s\nrealesrgan: %s\nrife: %s\nnvenc: %s\n",
+    std::printf("ffmpeg: %s\nrealesrgan: %s\nrife: %s\nnvenc: %s\nvulkanDenoise: %s\n",
                 ff.toUtf8().constData(), locateRealesrgan().toUtf8().constData(), locateRife().toUtf8().constData(),
-                nvencAvailable() ? "yes" : "no");
+                nvencAvailable() ? "yes" : "no", vulkanDenoiseAvailable() ? "yes" : "no");
 
     const QString src = work + QStringLiteral("/src.mp4");
     const QString err = makeTestVideo(ff, src);
@@ -131,7 +131,7 @@ int main(int argc, char **argv)
         check("1 纯增强：时长≈4s", qAbs(mi.durationSec - 4.0) < 0.5,
               QString::number(mi.durationSec, 'f', 2));
     }
-    { // 2) 增强 + 时域降噪 + 去色带滤镜（编码侧）
+    { // 2) 增强 + 时域降噪 + 去色带滤镜（编码侧）+ GPU 精降噪（解码侧 nlmeans_vulkan）
         Pipeline pipe;
         Request rq;
         rq.sourcePath = src;
@@ -140,10 +140,32 @@ int main(int argc, char **argv)
         rq.fx = fxAll();
         rq.temporalDenoise = true;
         rq.temporalStrength = 0.4;
+        rq.nlmeansDenoise = vulkanDenoiseAvailable(); // 工具可用才启用（与主程序同语义）
         rq.encodeVf = QStringLiteral("deband=0.03:0.03:0.03:0.03:16");
         const RunResult r = runPipe(pipe, rq, 300);
-        check("2 增强+时域+去色带：完成", r.ok, r.error);
+        check("2 增强+时域+去色带+nlmeans：完成", r.ok, r.error);
         check("2 输出存在", QFileInfo::exists(rq.outputPath));
+    }
+    { // 2b) general-x4v3 模型（真人/通用档）单测
+        if (QFileInfo::exists(QFileInfo(locateRealesrgan()).absolutePath()
+                              + QStringLiteral("/models/RealESRGAN_General_x4_v3.param"))) {
+            Pipeline pipe;
+            Request rq;
+            rq.sourcePath = src;
+            rq.outputPath = work + QStringLiteral("/out_gen.mp4");
+            rq.superres = true;
+            rq.srModel = QStringLiteral("RealESRGAN_General_x4_v3");
+            rq.srScale = Remaster::scaleOfModel(rq.srModel);
+            rq.srTile = 256;
+            const RunResult r = runPipe(pipe, rq, 600);
+            check("2b general-x4v3：完成", r.ok, r.error);
+            const MediaInfo mi = statMedia(ff, rq.outputPath);
+            check("2b general-x4v3：1280x960（x4）",
+                  mi.ok && mi.width == 1280 && mi.height == 960,
+                  QStringLiteral("%1x%2").arg(mi.width).arg(mi.height));
+        } else {
+            std::printf("[跳过] 2b general-x4v3：models/RealESRGAN_General_x4_v3.param 不存在\n");
+        }
     }
     { // 3) 超分 x2
         Pipeline pipe;

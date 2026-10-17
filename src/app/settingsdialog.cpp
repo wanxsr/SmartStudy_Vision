@@ -347,6 +347,7 @@ QString remasterSrModel() { QSettings s; return s.value(QStringLiteral("remaster
 int remasterSrTile() { QSettings s; return s.value(QStringLiteral("remaster/srTile"), 0).toInt(); }
 bool remasterInterpOn() { QSettings s; return s.value(QStringLiteral("remaster/interpOn"), false).toBool(); }
 double remasterInterpFps() { QSettings s; return s.value(QStringLiteral("remaster/interpFps"), 60.0).toDouble(); }
+bool remasterNlmeansOn() { QSettings s; return s.value(QStringLiteral("remaster/nlmeansOn"), false).toBool(); }
 
 } // namespace AppSettings
 
@@ -1048,6 +1049,13 @@ QWidget *SettingsDialog::makeEnhancePage()
     m_rmDeblockChk = new QCheckBox(QStringLiteral("去块（低码率压缩块缘，画质差的老录屏适用）"), rmBox);
     m_rmDeblockChk->setChecked(AppSettings::remasterDeblock());
     rmGrid->addWidget(m_rmDeblockChk, rmRow++, 0, 1, 3);
+    m_rmNlmeansChk = new QCheckBox(QStringLiteral("GPU 精降噪（Vulkan 非局部均值——传统降噪质量标杆，噪点重的老片收益大；较慢）"), rmBox);
+    m_rmNlmeansChk->setChecked(AppSettings::remasterNlmeansOn());
+    if (!Remaster::vulkanDenoiseAvailable()) {
+        m_rmNlmeansChk->setEnabled(false);
+        m_rmNlmeansChk->setToolTip(QStringLiteral("本机 Vulkan 不可用（显卡驱动或 ffmpeg 不支持），此功能禁用"));
+    }
+    rmGrid->addWidget(m_rmNlmeansChk, rmRow++, 0, 1, 3);
     m_rmSrChk = new QCheckBox(QStringLiteral("AI 超分（Real-ESRGAN，画面放大重细节）"), rmBox);
     m_rmSrChk->setChecked(AppSettings::remasterSrOn());
     rmGrid->addWidget(m_rmSrChk, rmRow, 0, 1, 3);
@@ -1062,6 +1070,11 @@ QWidget *SettingsDialog::makeEnhancePage()
                          QStringLiteral("realesr-animevideov3-x4"));
     m_rmSrModel->addItem(QStringLiteral("realesrgan-x4plus（通用照片模型·慢·4倍）"),
                          QStringLiteral("realesrgan-x4plus"));
+    if (!Remaster::locateRealesrgan().isEmpty()
+        && QFileInfo::exists(QFileInfo(Remaster::locateRealesrgan()).absolutePath()
+                             + QStringLiteral("/models/RealESRGAN_General_x4_v3.param")))
+        m_rmSrModel->addItem(QStringLiteral("realesr-general-x4v3（真人/通用·4倍·推荐真人课程）"),
+                             QStringLiteral("RealESRGAN_General_x4_v3"));
     m_rmSrModel->setCurrentIndex(qMax(0, m_rmSrModel->findData(AppSettings::remasterSrModel())));
     rmGrid->addWidget(m_rmSrModel, rmRow, 1, 1, 2);
     ++rmRow;
@@ -1423,6 +1436,8 @@ void SettingsDialog::save()
                m_rmDebandChk && m_rmDebandChk->isChecked());
     s.setValue(QStringLiteral("remaster/deblock"),
                m_rmDeblockChk && m_rmDeblockChk->isChecked());
+    s.setValue(QStringLiteral("remaster/nlmeansOn"),
+               m_rmNlmeansChk && m_rmNlmeansChk->isChecked());
     s.setValue(QStringLiteral("remaster/srOn"), m_rmSrChk && m_rmSrChk->isChecked());
     s.setValue(QStringLiteral("remaster/srModel"),
                m_rmSrModel ? m_rmSrModel->currentData().toString()

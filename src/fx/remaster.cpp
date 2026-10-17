@@ -155,6 +155,28 @@ bool nvencAvailable()
     return cached == 1;
 }
 
+bool vulkanDenoiseAvailable()
+{
+    static const int cached = [] {
+        const QString ff = MediaUtils::findFfmpeg();
+        if (ff.isEmpty())
+            return 0;
+        QProcess p;
+        p.start(ff, { QStringLiteral("-v"), QStringLiteral("error"),
+                      QStringLiteral("-init_hw_device"), QStringLiteral("vulkan=vk"),
+                      QStringLiteral("-f"), QStringLiteral("lavfi"),
+                      QStringLiteral("-i"), QStringLiteral("testsrc2=size=256x256:d=0.2"),
+                      QStringLiteral("-vf"),
+                      QStringLiteral("format=yuv420p,hwupload,nlmeans_vulkan=1.0:3:3,"
+                                     "hwdownload,format=yuv420p"),
+                      QStringLiteral("-f"), QStringLiteral("null"), QStringLiteral("-") });
+        if (!p.waitForFinished(15000))
+            return 0;
+        return (p.exitStatus() == QProcess::NormalExit && p.exitCode() == 0) ? 1 : 0;
+    }();
+    return cached == 1;
+}
+
 // 副本配置指纹：与重制参数相关的全部设置——任一变化缓存键即变、旧副本自动失效
 static QString configurationSalt()
 {
@@ -184,7 +206,9 @@ static QString configurationSalt()
        << (s.value(QStringLiteral("remaster/interpOn"), false).toBool()
                ? QString::number(s.value(QStringLiteral("remaster/interpFps"), 60.0).toDouble(),
                                  'f', 1)
-               : QString());
+               : QString())
+       << (s.value(QStringLiteral("remaster/nlmeansOn"), false).toBool() ? QStringLiteral("n1")
+                                                                        : QStringLiteral("n0"));
     return p.join(QLatin1Char('|'));
 }
 
@@ -196,9 +220,10 @@ QString remasterCachePath(const QString &videoPath)
 
 int scaleOfModel(const QString &model)
 {
-    if (model.endsWith(QStringLiteral("-x3")))
+    const QString m = model.toLower();
+    if (m.endsWith(QStringLiteral("-x3")))
         return 3;
-    if (model.endsWith(QStringLiteral("-x4")) || model.contains(QStringLiteral("x4plus")))
+    if (m.contains(QStringLiteral("x4"))) // x4plus / -x4 / General_x4_v3 等命名全兼容
         return 4;
     return 2;
 }
@@ -408,14 +433,26 @@ void Pipeline::encodeLoop()
         enc << QStringLiteral("-movflags") << QStringLiteral("+faststart");
     enc << part;
 
-    // ---- 解码进程：源 → bgr24 pipe（-ss 前置快进） ----
+    // ---- 解码进程：源 → bgr24 pipe（-ss 前置快进；可选 GPU 非局部均值精降噪） ----
+    const bool useNlmeans = req.nlmeansDenoise && vulkanDenoiseAvailable();
     QStringList dec { QStringLiteral("-v"), QStringLiteral("error"),
                       QStringLiteral("-nostdin") };
+    if (useNlmeans) {
+        // Vulkan 滤镜需要显式 hwdevice：解码帧上载 GPU 降噪后下载回 CPU 侧再出 pipe。
+        // 插在超分之前（超分会放大噪声，先降噪收益最大）
+        dec << QStringLiteral("-init_hw_device") << QStringLiteral("vulkan=vk")
+            << QStringLiteral("-filter_hw_device") << QStringLiteral("vk");
+    }
     if (trim)
         dec << QStringLiteral("-ss") << num(req.startSec);
     dec << QStringLiteral("-i") << req.sourcePath;
     if (trim)
         dec << QStringLiteral("-t") << num(durSec);
+    if (useNlmeans) {
+        dec << QStringLiteral("-vf")
+            << QStringLiteral("format=yuv420p,hwupload,nlmeans_vulkan=3:5:3,"
+                              "hwdownload,format=yuv420p,format=bgr24");
+    }
     dec << QStringLiteral("-f") << QStringLiteral("rawvideo")
         << QStringLiteral("-pix_fmt") << QStringLiteral("bgr24")
         << QStringLiteral("pipe:1");

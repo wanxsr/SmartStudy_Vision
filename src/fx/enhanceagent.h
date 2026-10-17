@@ -87,7 +87,6 @@ private:
     int m_stableCount = 0;         // 综合分连续稳定帧数
     int m_evalFrames = 0;          // 本次评估已处理帧数
     int m_heartbeat = 0;           // 已锁定后的帧计数（心跳节拍）
-    double m_firstScore = 0;       // 本次评估首帧自检分（锁定"不变差"判据基准）
     int m_retryCount = 0;          // 变好判据不满足时的衰减重评轮数（≤ kMaxRetries）
     double m_targetScale = 1.0;    // 决策目标缩放（衰减重评时 <1：收敛到更保守参数）
     int m_feedbackCut = 0;         // 过处理负反馈累计回退量（增强恶化过曝/噪声时上调）

@@ -1348,7 +1348,7 @@ void TaskManager::beginQuiz(const TaskItem &item)
 {
     const int id = item.id;
     const QString path = item.path;
-    if (!AppSettings::llmApiKey().isEmpty() == false) {
+    if (AppSettings::llmApiKey().isEmpty()) {
         finishTask(id, false, QStringLiteral("未配置在线 API Key，无法生成自测题"));
         return;
     }
@@ -1767,6 +1767,8 @@ void TaskManager::beginRemaster(const TaskItem &item)
     // 时域降噪（离线专属，默认开；设置存 0~100，管线用 0~1）
     rq.temporalDenoise = AppSettings::remasterTemporalOn();
     rq.temporalStrength = AppSettings::remasterTemporalStrength() / 100.0;
+    // GPU 精降噪（nlmeans_vulkan；工具不可用时管线自动跳过）
+    rq.nlmeansDenoise = AppSettings::remasterNlmeansOn();
     // AI 段
     rq.superres = AppSettings::remasterSrOn();
     rq.srModel = AppSettings::remasterSrModel();

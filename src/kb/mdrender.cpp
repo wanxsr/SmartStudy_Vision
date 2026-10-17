@@ -20,6 +20,8 @@ const QRegularExpression kImageLineRegex(
     QStringLiteral("^\\s*!\\[([^\\]]*)\\]\\(([^)\\s]+)\\)\\s*$"));
 // 加粗
 const QRegularExpression kBoldRegex(QStringLiteral("\\*\\*([^*]+)\\*\\*"));
+// ATX 标题行：1~6 个 # + 空格 + 内容（组稿方言的 #### 小节此前漏渲染成正文段落）
+const QRegularExpression kHeadingRegex(QStringLiteral("^(#{1,6})\\s+(.+)$"));
 
 // 时间戳 → 秒（锚点 #t=秒；消费端 ×1000 得毫秒）
 qint64 tsToSec(const QString &ts)
@@ -38,6 +40,7 @@ QString styleBlock()
         "h3 { font-size:15px; margin:10px 0 4px 0; color:#E6E6E6; }"
         "h4 { font-size:14px; margin:8px 0 4px 0; color:#E6E6E6; }"
         "h5 { font-size:13px; margin:6px 0 3px 0; color:#4A90D9; }"
+        "h6 { font-size:12px; margin:5px 0 2px 0; color:#4A90D9; }"
         "p { margin:3px 0; line-height:1.5; }"
         "a { color:#4A90D9; }"
         "table { border-collapse:collapse; margin:4px 0; }"
@@ -257,14 +260,20 @@ QString toHtml(const QString &md, const QString &baseDir)
             continue;
         }
 
-        // ---- 标题 ----
-        if (trimmed.startsWith(QStringLiteral("### ")))
-            html += QStringLiteral("<h5>%1</h5>").arg(inlineMd(trimmed.mid(4)));
-        else if (trimmed.startsWith(QStringLiteral("## ")))
-            html += QStringLiteral("<h4>%1</h4>").arg(inlineMd(trimmed.mid(3)));
-        else if (trimmed.startsWith(QStringLiteral("# ")))
-            html += QStringLiteral("<h3>%1</h3>").arg(inlineMd(trimmed.mid(2)));
-        else if (trimmed.startsWith(QStringLiteral("> ")))
+        // ---- 标题（#~###### 通吃；1~4 级映射 h3~h6，更深的罕见层级按 h6 兜底）----
+        {
+            const QRegularExpressionMatch hm = kHeadingRegex.match(trimmed);
+            if (hm.hasMatch()) {
+                static const char *kHeadingTags[4] = {"h3", "h4", "h5", "h6"};
+                const int level = qMin(hm.captured(1).size(), 4);
+                html += QStringLiteral("<%1>%2</%1>")
+                            .arg(QLatin1String(kHeadingTags[level - 1]),
+                                 inlineMd(hm.captured(2)));
+                ++i;
+                continue;
+            }
+        }
+        if (trimmed.startsWith(QStringLiteral("> ")))
             html += QStringLiteral("<p style=\"color:#9E9E9E;\"><i>%1</i></p>")
                         .arg(inlineMd(trimmed.mid(2)));
         else {

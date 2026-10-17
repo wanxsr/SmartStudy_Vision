@@ -733,7 +733,8 @@ void MainWindow::wireActions()
                     QStringLiteral("mp4"), QStringLiteral("avi"), QStringLiteral("mkv"),
                     QStringLiteral("mov"), QStringLiteral("wmv"), QStringLiteral("flv"),
                     QStringLiteral("webm"), QStringLiteral("m4v"), QStringLiteral("mpg"),
-                    QStringLiteral("mpeg")
+                    QStringLiteral("mpeg"), QStringLiteral("ts"), QStringLiteral("m2ts"),
+                    QStringLiteral("3gp"), QStringLiteral("asf"), QStringLiteral("vob")
                 };
                 QStringList vids;
                 for (const QString &f : files) {
@@ -808,7 +809,9 @@ void MainWindow::wireCourseSignals()
 
 void MainWindow::chooseOpenVideo()
 {
-    const QString filter = QStringLiteral("视频文件 (*.mp4 *.avi *.mkv *.mov *.wmv *.flv *.webm *.m4v *.mpg *.mpeg);;所有文件 (*)");
+    const QString filter = QStringLiteral(
+        "视频文件 (*.mp4 *.avi *.mkv *.mov *.wmv *.flv *.webm *.m4v *.mpg *.mpeg "
+        "*.ts *.m2ts *.3gp *.asf *.vob);;所有文件 (*)");
     // 打开与批量导入合一：单选=直接打开播放；多选=一次导入多门课程（列表双击播放）
     const QStringList files = QFileDialog::getOpenFileNames(
         this, QStringLiteral("打开/导入视频"), QString(), filter);
@@ -1325,8 +1328,8 @@ void MainWindow::onBatchTaskCompleted(int id, const QString &path, TaskOp op, bo
             if (m_docWidget && path == m_docWidget->videoPath())
                 m_docWidget->refresh(); // 总结是知识文档第一节，成稿后同步刷新
             // 知识地图自动链①：总结成稿 → 若未配 Key 则跳过；静默入队「抽取知识点」
-            // （其完成后再接②「生成思维导图」）。Knowledge 不可重跑：已提取过的视频被
-            // 去重挡住属预期（阶段2已知限制，需手动清空已完成重跑）
+            // （其完成后再接②「生成思维导图」）。Knowledge 可重跑（整批替换语义）：
+            // 总结重生成后旧知识点过时，重跑即刷新
             if (aiClipAvailable() && m_courseList->hasPath(path))
                 enqueueTasks({path}, TaskOp::Knowledge, QString(), true);
         } else if (isTarget) {
@@ -1883,54 +1886,12 @@ void MainWindow::enqueueKnowledge(const QString &path)
 
 // ---- 知识地图（思维导图弹窗） ----
 
-// 导图弹窗数据跟随：视频下拉铺课程列表 + 选中当前播放视频。
-// 导图内容自 MindMapStore 读取自刷新（落库/删除信号在 KnowledgeMapWidget 内接线），
-// 术语聚合已随术语网下线移除。
+// 导图弹窗数据跟随：跟随当前播放视频（顶部控件行已拆除，2026-10-18 用户定案——
+// 生成/补全走 AI 助手对话）。导图内容自 MindMapStore 读取自刷新。
 void MainWindow::refreshKnowledgeMap()
 {
-    const QStringList paths = m_courseList ? m_courseList->paths() : QStringList();
-    if (m_mapDialogView) {
-        m_mapDialogView->setVideoPaths(paths);
+    if (m_mapDialogView)
         m_mapDialogView->setCurrentVideo(m_playerWidget->currentFilePath());
-    }
-}
-
-// 「补全提取」：对"已有内容总结但还没有知识点"的课程视频，批量入队「抽取知识点」。
-// 只补缺失（Knowledge 任务完成过即被去重挡住，状态栏会说明原因并指引清空后重跑）。
-void MainWindow::enqueueKnowledgeBackfill()
-{
-    if (!m_taskMgr)
-        return;
-    if (!aiClipAvailable()) {
-        showStatusMessage(QStringLiteral("未配置在线 API Key，无法抽取知识点（设置→在线 API）"), 5000);
-        return;
-    }
-    QStringList targets;
-    QStringList noSummary;
-    for (const QString &p : m_courseList->paths()) {
-        QString summary;
-        qint64 size = 0, mtime = 0;
-        if (!HistoryStore::instance().summaryTextFor(p, &summary, &size, &mtime)
-            || summary.trimmed().isEmpty()) {
-            if (!p.isEmpty())
-                noSummary << p;
-            continue;
-        }
-        if (KnowledgeStore::instance().countFor(p) == 0)
-            targets << p;
-    }
-    if (targets.isEmpty()) {
-        showStatusMessage(noSummary.isEmpty()
-                              ? QStringLiteral("所有视频的知识点都已提取")
-                              : QStringLiteral("没有可提取的视频（%1 个视频还没有内容总结，先在知识页「总览」生成）")
-                                    .arg(noSummary.size()),
-                          6000);
-        return;
-    }
-    const int added = enqueueTasks(targets, TaskOp::Knowledge, QString(), true);
-    showStatusMessage(QStringLiteral("已为 %1 个视频加入知识点抽取任务，完成后知识地图自动刷新")
-                          .arg(added),
-                      6000);
 }
 
 // 知识地图跳转：当前片直接 seek；其他片带续播覆盖打开（两段式恢复机制保证落点准确）
@@ -1950,25 +1911,8 @@ void MainWindow::handleKnowledgeJump(const QString &path, qint64 ms)
     openMediaPath(path, qMax<qint64>(0, ms));
 }
 
-// 「生成导图」：对知识页下拉里选中的视频入队「生成思维导图」（空=回退当前播放视频）。
-// 用户看的空态提示是针对选中视频的，点按钮生成的必须也是它——否则选 B 生成 A 的错位陷阱。
-// 导图任务可重跑（总结/知识点更新后可再次生成），失败也可直接重试。
-void MainWindow::enqueueMindMap(const QString &path)
-{
-    const QString target = !path.isEmpty() ? path : m_playerWidget->currentFilePath();
-    if (target.isEmpty()) {
-        showStatusMessage(QStringLiteral("请先选择或打开一个视频再生成思维导图"), 4000);
-        return;
-    }
-    if (!aiClipAvailable()) {
-        showStatusMessage(QStringLiteral("未配置在线 API Key，无法生成思维导图（设置→在线 API）"),
-                          5000);
-        return;
-    }
-    enqueueTasks({target}, TaskOp::MindMap, QString(), false, QFileInfo(target).fileName());
-}
-
-// 「放大」：非模态大窗内嵌同款知识地图页（Full 模式：内部下拉切 导图/术语网，复用同一 widget 类）。
+// 「放大」：非模态大窗内嵌同款知识地图页（纯查看：跟随当前播放视频，右键可手动编辑；
+// 生成/补全入口在 AI 助手对话——顶部控件行已按 2026-10-18 用户定案拆除）。
 // 懒创建 + WA_DeleteOnClose；打开时同步数据，之后随各 Store 的 changed 信号自动刷新。
 void MainWindow::showMapDialog()
 {
@@ -1979,15 +1923,9 @@ void MainWindow::showMapDialog()
         auto *lay = new QVBoxLayout(m_mapDialog);
         lay->setContentsMargins(0, 0, 0, 0);
         m_mapDialogView = new KnowledgeMapWidget(m_mapDialog);
-        m_mapDialogView->setEmbedMode(true);
         lay->addWidget(m_mapDialogView);
-        // 与右栏页同款接线（跳转/补全提取/生成导图直接作用于主窗口状态）
         connect(m_mapDialogView, &KnowledgeMapWidget::jumpRequested, this,
                 &MainWindow::handleKnowledgeJump);
-        connect(m_mapDialogView, &KnowledgeMapWidget::backfillRequested, this,
-                &MainWindow::enqueueKnowledgeBackfill);
-        connect(m_mapDialogView, &KnowledgeMapWidget::generateMindMapRequested, this,
-                &MainWindow::enqueueMindMap);
         connect(m_mapDialog, &QDialog::destroyed, this, [this]() {
             m_mapDialog = nullptr;
             m_mapDialogView = nullptr;

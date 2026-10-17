@@ -52,9 +52,14 @@ constexpr int kW = 320, kH = 240;
 static QImage makeDark() // 暗画面（亮度约 60，带轻微纹理避免纯平）
 {
     QImage img(kW, kH, QImage::Format_RGB888);
+    // 2026-10-18：纹理由 60+(x%8) 硬台阶改为平滑正弦+缓坡——原 8px 跳 7 级的确定性
+    // 台阶是量化噪声纹理，会被 CLAHE 局部拉伸放大数倍（真实视频暗场没有这种
+    // adversarial 纹理），把 T3 的锁定判据推进"提亮必然放大噪声"的死区（AGENTS.md 有案）
     for (int y = 0; y < kH; ++y)
-        for (int x = 0; x < kW; ++x)
-            img.setPixel(x, y, qRgb(60 + (x % 8), 60 + (y % 8), 60));
+        for (int x = 0; x < kW; ++x) {
+            const int v = 58 + int(6.0 * std::sin(x * 0.35)) + y * 6 / kH;
+            img.setPixel(x, y, qRgb(v, v, 58 + (y % 8) / 2));
+        }
     return img;
 }
 
@@ -231,7 +236,7 @@ int main()
     checkStr("T2 链含 eq=contrast", chain.contains("eq=contrast"), chain.toUtf8().constData());
     checkStr("T2 链含 hqdn3d", chain.contains("hqdn3d"), "");
     checkStr("T2 链含 eq=gamma", chain.contains("eq=gamma"), "");
-    checkStr("T2 链含 unsharp", chain.contains("unsharp"), "");
+    checkStr("T2 链含 cas（2026-10-18 锐化换 CAS）", chain.contains("cas="), "");
     checkStr("T2 全关链为空", VideoFx::toFfmpegChain(VideoFx::Options{}).isEmpty(), "");
 
     // ================= T3 锁定：同帧重复喂 → 锁定 =================

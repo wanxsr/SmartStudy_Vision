@@ -28,6 +28,14 @@ int main()
     CHECK(h.contains(QStringLiteral("<h3>大标题</h3>")), "一级标题 → h3");
     CHECK(h.contains(QStringLiteral("<h4>二级</h4>")), "二级标题 → h4");
     CHECK(h.contains(QStringLiteral("<h5>")), "三级标题 → h5");
+    // ---- 四级标题（2026-10-18：总结方言实存 #### 小节，此前漏渲染成正文段落）----
+    const QString h4 = MdRender::toHtml(
+        QStringLiteral("#### 圆环类题目步骤\n正文"));
+    CHECK(h4.contains(QStringLiteral("<h6>圆环类题目步骤</h6>")), "四级标题 → h6");
+    CHECK(!h4.contains(QStringLiteral("####")), "四级标题不再漏成正文");
+    CHECK(MdRender::toHtml(QStringLiteral("###### 深层"))
+              .contains(QStringLiteral("<h6>深层</h6>")),
+          "五六级标题按 h6 兜底");
 
     // ---- v1 回归：引用 / 列表缩进 / 加粗 / 转义 / 裸时间戳 ----
     CHECK(MdRender::toHtml(QStringLiteral("> 注：可能过时"))

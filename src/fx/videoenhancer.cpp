@@ -13,17 +13,17 @@
 // 链路与顺序（先去噪、再拉对比/亮度、最后锐化——避免 CLAHE/锐化放大噪点）：
 //   ① vivid   色彩：对比度+饱和度。仿射运算 out = A*c + B*gray + C，
 //             用 cv 矩阵算子（SIMD）替代旧逐像素标量循环。
-//   ② denoise 快速引导滤波（自引导，三通道一体：统计在 1/2 采样图上计算，a/b 上采样
-//             后全分辨率应用——"fast guided filter"经典做法；2026-10-16 融合全分辨率
-//             应用段并免 split/merge，零观感变化）：全分辨率边保持降噪，替代旧"半分辨率
-//             双边"，速度相近但细节更好（无上采样糊化）。**运动自适应**：运动越大降噪越轻，
+//   ② denoise **时域降噪**（2026-10-18：静止画面多帧指数平均去压缩噪斑，逐帧均差
+//             门控——切镜/运动当场跟随不拖影）+ 快速引导滤波（自引导，三通道一体：
+//             统计在 1/2 采样图上计算，a/b 上采样后全分辨率应用——"fast guided filter"
+//             经典做法）：时间轴 + 空域双边保持两级去噪。**运动自适应**：运动越大降噪越轻，
 //             防运动区压缩涂抹被抹成拖影幻影（板书+人像场景）。
 //   ③ tone    亮度：CLAHE 只作用于 LAB 的 L 通道；暗部优先提亮曲线（shadow-weighted
 //             lift：L≤60 满权重平滑衰减到 L≈180 归零，白底/高光不动）；暗部(L<100)加
 //             4×4 拜耳抖动去色带（仅 tone 开启时）。
-//   ④ sharpen unsharp mask。运动自适应：小图帧差"变化像素占比"估计运动水平（对
-//             小窗动作敏感），运动越大锐化幅度越低（静止区细节、运动区防闪烁）。
-//             差值阈值防噪声放大。
+//   ④ sharpen CAS（Contrast Adaptive Sharpening，AMD 开源；2026-10-18 由 unsharp 换入，
+//             高对比边缘自动少勾边防光晕、近白区防过冲，且免高斯模糊更省时）。
+//             运动自适应：运动越大锐化幅度越低；|差|≤3 噪声门保留。
 // 强度 0~100 由设置页/画质 Agent 给定；调用方（VideoFxWorker）已保证 latest-wins。
 // 中间缓冲全部经 thread_local 工作区复用（单工作线程），避免每帧反复分配。
 
@@ -50,16 +50,16 @@ QImage toBgr888(const QImage &src)
 struct FxWorkspace
 {
     cv::Size size;
-    // vivid/sharpen/tone 融合单遍循环后的公共缓冲
-    cv::Mat blur8; // sharpen 的模糊底图
+    // 时域降噪（2026-10-18 进播放链：静止画面多帧平均，运动/切镜当场跟随）
+    cv::Mat temporalSmooth;
+    bool temporalHas = false;
     // 降噪（快速引导滤波：三通道一体，统计在 1/2 图、a/b 上采样后全分辨率应用）
     cv::Mat half3, halfF3, meanF3, sqF3, varF3, aF3, bF3, a8Half, b8Half, aUp, bUp;
-    // tone：CLAHE 增量场方案已否决（实测净亏），如需再试从这里起步
-    cv::Mat lSmallSrc, lSmall, delta16S, deltaUp;
     // 运动估计
     cv::Mat curSmall, diffSmall;
     bool hasPrevSmall = false;
     float motionEma = 0.0f;
+    double smallDiffMean = 255.0; // 1/8 小图帧差均值（时域降噪的切镜/运动门控用）
     // 亮度去色带
     cv::Mat bayer;
     cv::Size bayerSize;
@@ -69,7 +69,8 @@ struct FxWorkspace
         if (size == sz)
             return;
         size = sz;
-        blur8.create(sz, CV_8UC3);
+        temporalSmooth.create(sz, CV_8UC3);
+        temporalHas = false;
         half3.create(sz / 2, CV_8UC3);
         halfF3.create(sz / 2, CV_32FC3);
         meanF3.create(sz / 2, CV_32FC3);
@@ -152,6 +153,27 @@ void applyDenoise(cv::Mat &bgr, int strength, float motion, FxWorkspace &ws)
         0, 100);
     if (s <= 0)
         return; // 运动满档：本帧跳过降噪（运动区保持原样，比抹糊更不显幻影）
+
+    // ---- 时域降噪（2026-10-18 进播放链，第一梯队①）----
+    // 静止画面多帧指数平均把压缩噪斑/颗粒在时间轴上抵消（空域引导滤波够不到的维度）；
+    // 门控复用运动估计的 1/8 小图帧差均值（几乎免费）：切镜/运动时当场跟随原帧、
+    // 不积累（防拖影），与上方 EMA 运动自适应互补——EMA 管持续运动（降强度），
+    // 此门管突发切镜（瞬间归零）。β=0.45×强度：残差 (1-β)^n 快速收敛。
+    {
+        const double beta = 0.45 * (s / 100.0);
+        const double gate = std::clamp(ws.smallDiffMean / 10.0, 0.0, 1.0); // ≥10 均差 = 全运动/切镜
+        const double b = beta * (1.0 - gate);
+        if (!ws.temporalHas) {
+            bgr.copyTo(ws.temporalSmooth);
+            ws.temporalHas = true;
+        } else if (b < 0.02) {
+            bgr.copyTo(ws.temporalSmooth); // 运动中：跟随原帧，不积累
+        } else {
+            // 平滑写回输入帧（后续引导滤波在时间平均的基础上再做空域边保持）
+            cv::addWeighted(ws.temporalSmooth, b, bgr, 1.0 - b, 0, bgr);
+            bgr.copyTo(ws.temporalSmooth);
+        }
+    }
     // 引导滤波参数：小半径+低 eps——大半径/大 eps 会把平坦背景抹成"塑料"并在人物
     // 边缘产生光环（halo），人物与背景观感脱节（实测教训）；强度主要靠混合系数体现
     const int r = std::max(3, std::max(bgr.cols, bgr.rows) / 400);
@@ -271,10 +293,15 @@ float updateMotion(cv::Mat &cur, FxWorkspace &ws)
         gray.copyTo(ws.curSmall);
         ws.hasPrevSmall = true;
         ws.motionEma = 0.0f;
+        ws.smallDiffMean = 255.0; // 首帧无参照：时域门控视为全运动（走初始化路径）
         return 0.0f;
     }
     cv::absdiff(gray, ws.curSmall, ws.diffSmall);
     const double changed = static_cast<double>(cv::countNonZero(ws.diffSmall > 12));
+    // 小图均差顺手算出（1/8 分辨率几乎免费）：供时域降噪做切镜/运动门控——
+    // 语义近似"|当前帧 − 平滑帧|"（对噪声量级与突变灵敏度两者一致），省掉
+    // 时域里单独的全帧 absdiff+mean 两趟（2026-10-18 R1 性能项）
+    ws.smallDiffMean = cv::mean(ws.diffSmall)[0];
     gray.copyTo(ws.curSmall);
     const double total = static_cast<double>(ws.diffSmall.total());
     const float m = static_cast<float>(std::min(1.0, changed / total * 5.0));
@@ -282,30 +309,56 @@ float updateMotion(cv::Mat &cur, FxWorkspace &ws)
     return ws.motionEma;
 }
 
-// ---- ④ 锐化：unsharp mask + 运动自适应幅度（模糊后单遍融合循环）----
-void applySharpen(cv::Mat &bgr, int strength, float motion, FxWorkspace &ws)
+// ---- ④ 锐化：CAS（Contrast Adaptive Sharpening，AMD 开源算法）+ 运动自适应幅度 ----
+// 2026-10-18 由 unsharp mask 换成 CAS（第一梯队②，核心公式照搬 ffmpeg vf_cas 参考实现）：
+//   · 按局部 min/max 算自适应幅度 amp——高对比边缘少勾边（防光晕），近白区自动收敛
+//     （mn+mn2 与 511-mx-mx 取 min，白底不被推过冲），中低对比边缘锐化最足；
+//   · 单遍 3×3 邻域循环，不需要先做高斯模糊（省掉旧路径最贵的一步 ~5ms）；
+//   · 强度标定**有意偏离 ffmpeg**：ffmpeg 滑杆拉满时权重→1/4.01，平坦区偏差增益 1/(1+4w)
+//     趋于发散（实测压缩噪声源 ×3+ 放大）——本实现把 |w| 上限压到 0.125（增益封顶 2.0），
+//     保留边缘自适应特性的同时与旧 unsharp 的噪声放大水平相当；
+//   · 保留旧 |差|≤3 噪声门（平坦区噪声不锐化）与运动调制（运动区轻锐化防幻影）。
+void applySharpen(cv::Mat &bgr, int strength, float motion)
 {
-    const double amount = (0.2 + 0.6 * std::clamp(strength, 0, 100) / 100.0)
-                          * (1.0 - 0.5 * motion); // 运动调制加深（0.5）：运动区轻锐化，
-                                                  // 防压缩涂抹被勾边成"幻影"（与降噪调制配套）
-    cv::GaussianBlur(bgr, ws.blur8, cv::Size(0, 0), 1.0);
+    const int s = std::clamp(strength, 0, 100);
+    const float wMax = 0.02f + 0.105f * (s / 100.0f); // |w| ∈ [0.02, 0.125] → 增益 ≤ 2.0
+    const float motionK = 1.0f - 0.5f * std::clamp(motion, 0.0f, 1.0f);
 
-    // 旧实现走 subtract/convertScaleAbs/threshold/not/setTo/multiply/add/convertTo
-    // 共 8 遍全帧读写（15.1ms）；现逐像素一遍完成"差值→噪声门→幅度→饱和回加"（~6ms）：
-    //   d = c − blur；|d|≤3 视为噪声不锐化；out = c + amount·d（饱和 8U）。
-    // 高频差值取自原值与模糊底图，语义与旧 16S 整数路径一致（舍入差 ≤1 级）。
-    const float amt = float(amount);
-    const int cols = bgr.cols * 3;
-    cv::parallel_for_(cv::Range(0, bgr.rows), [&](const cv::Range &range) {
+    const int cols = bgr.cols;
+    cv::parallel_for_(cv::Range(1, bgr.rows - 1), [&](const cv::Range &range) {
         for (int y = range.start; y < range.end; ++y) {
-            const uchar *pi = bgr.ptr<uchar>(y);
-            const uchar *pb = ws.blur8.ptr<uchar>(y);
-            uchar *po = bgr.ptr<uchar>(y);
-            for (int x = 0; x < cols; ++x) {
-                const float ci = float(pi[x]);
-                const float d = ci - float(pb[x]);
-                po[x] = (d > 3.0f || d < -3.0f) ? cv::saturate_cast<uchar>(ci + amt * d)
-                                                : pi[x];
+            const uchar *pu = bgr.ptr<uchar>(y - 1);
+            uchar *pc = bgr.ptr<uchar>(y);
+            const uchar *pd = bgr.ptr<uchar>(y + 1);
+            // 逐像素（x 步进 3）：噪声门只在 G 通道评一次（平坦区省 2/3 门评估），
+            // 通过后 B/G/R 三通道一起做 CAS。BGR 交错：左右同通道 = ±3 字节。
+            for (int x = 3; x < cols - 3; ++x) {
+                const int g = x * 3 + 1;
+                // 噪声门（比 unsharp 时代更严——CAS 的四邻差比高斯差对噪声更敏感）：
+                // ① |e-四邻均值|>5（|4e-Σ|>20）；② 四邻自身有真实起伏（max-min≥10）。
+                // 孤立噪声点两条件很难同时满足（R1 实测：只留①时平坦噪声 ×1.8），边缘轻松通过。
+                const int gb = pu[g], gd = pc[g - 3], ge = pc[g], gf = pc[g + 3], gh = pd[g];
+                const int diff = ge * 4 - (gb + gd + gf + gh);
+                const int spread = std::max(std::max(gb, gd), std::max(gf, gh))
+                                   - std::min(std::min(gb, gd), std::min(gf, gh));
+                if ((diff <= 20 && diff >= -20) || spread < 10)
+                    continue;
+                for (int c = 0; c < 3; ++c) {
+                    const int o = x * 3 + c;
+                    const int b = pu[o], d = pc[o - 3], e = pc[o], f = pc[o + 3], h = pd[o];
+                    const int a = pu[o - 3], cc = pu[o + 3], gg = pd[o - 3], i = pd[o + 3];
+                    int mn = std::min(std::min(d, e), std::min(f, std::min(b, h)));
+                    const int mn2 = std::min(std::min(mn, a), std::min(std::min(cc, gg), i));
+                    int mx = std::max(std::max(d, e), std::max(f, std::max(b, h)));
+                    const int mx2 = std::max(std::max(mx, a), std::max(std::max(cc, gg), i));
+                    mn += mn2; // 两级 min/max 求和：软 min/max（ffmpeg 同款）
+                    mx += mx2;
+                    const float amp = std::sqrt(
+                        std::clamp(std::min(float(mn), 511.0f - float(mx)) / float(mx), 0.0f, 1.0f));
+                    const float w = -amp * wMax * motionK; // 负权重：中心相对四邻放大
+                    pc[o] = cv::saturate_cast<uchar>(
+                        (float(b + d + f + h) * w + float(e)) / (1.0f + 4.0f * w));
+                }
             }
         }
     });
@@ -356,7 +409,7 @@ QImage apply(const QImage &src, const Options &opt, int maxDim)
     if (opt.tone.on && opt.tone.strength > 0)
         applyTone(mat, opt.tone.strength, ws);
     if (opt.sharpen.on && opt.sharpen.strength > 0)
-        applySharpen(mat, opt.sharpen.strength, motion, ws);
+        applySharpen(mat, opt.sharpen.strength, motion);
 
     return img;
 }
@@ -365,11 +418,11 @@ QImage apply(const QImage &src, const Options &opt, int maxDim)
 //   vivid → eq=contrast/saturation：无播放端的软肩压缩。软肩无法用后级滤镜恢复（eq 内部
 //           已对超界值先行截断，曲线滤镜看不到原始超界量），白底在导出端可能到 255 死白；
 //           且 eq 的 saturation 是 YUV 色度缩放、并非均值灰 lerp 的同式；
-//   denoise → hqdn3d：**时域参数恒为 0**（播放端引导滤波是纯空域，时域会在运动区拖影；
-//           2026-10-15 对齐），空域强度近似；无播放端的运动自适应与 alpha 混合，全量应用；
+//   denoise → hqdn3d：空域强度近似（播放端另有时域 IIR 降噪——此串只用于兼容回退/展示，
+//           真链导出/副本走 OpenCV 原链不受此近似影响）；无运动自适应与 alpha 混合，全量应用；
 //   tone → eq=gamma：暗部 lift 的近似（按 L=60 处提亮量反解 γ≈1−0.45s），CLAHE 无精确对应，不映射；
-//   sharpen → unsharp=7:7:amount：核尺寸与播放端 7×7 一致（2026-10-15 起，原 5×5 频带
-//           偏宽）；色度两侧都不锐化（unsharp chroma_amount 默认 0）；无播放端的 |diff|≤3 噪声门。
+//   sharpen → cas：播放端同款 CAS 算法（ffmpeg cas 滤镜，滑杆 0~1 与内部 -16→-4.01 映射一致）；
+//           无播放端的 |diff|≤3 噪声门与运动调制。
 QString toFfmpegChain(const Options &opt)
 {
     const auto num = [](double v) { return QString::number(v, 'f', 2); };
@@ -393,7 +446,8 @@ QString toFfmpegChain(const Options &opt)
     }
     if (opt.sharpen.on && opt.sharpen.strength > 0) {
         const double s = std::clamp(opt.sharpen.strength, 0, 100) / 100.0;
-        parts << QStringLiteral("unsharp=7:7:%1").arg(num(0.2 + 0.6 * s));
+        // 与播放端 CAS 同源：ffmpeg cas 的 strength 0~1 内部映射 -16→-4.01（同款公式）
+        parts << QStringLiteral("cas=%1").arg(num(s));
     }
     return parts.join(QLatin1Char(','));
 }

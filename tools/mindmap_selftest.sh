@@ -250,6 +250,52 @@ int main(int argc, char **argv)
               && fresh.children.at(1).children.isEmpty());
     }
 
+    // ---- 去重护栏（2026-10-18）：同名叶子墙 / 同名兄弟分支合并 / 跨分支同名叶子 ----
+    {
+        // 38 个同名叶子（复刻实测退化：同一要点按材料出处被模型复制成一墙节点）
+        QString wall = QStringLiteral("{\"title\":\"质心\",\"children\":[");
+        for (int i = 0; i < 38; ++i)
+            wall += QStringLiteral("%1{\"title\":\"质心位置\",\"ref\":%2}")
+                        .arg(i ? "," : "").arg(i + 1);
+        wall += "]}";
+        Node rw;
+        check("dup leaf wall collapsed", parseLlmJson(wall, {}, &rw)
+              && nodeCount(rw) == 2 && rw.children.size() == 1
+              && rw.children[0].title == QStringLiteral("质心位置"));
+        // 全树范围去重：不同分支下的同名叶子也只留首个（首个所在分支保留）
+        Node ra;
+        check("dup leaf across branches dropped", parseLlmJson(
+            QStringLiteral("{\"title\":\"根\",\"children\":["
+                           "{\"title\":\"A\",\"children\":[{\"title\":\"公式\",\"ref\":1}]},"
+                           "{\"title\":\"B\",\"children\":[{\"title\":\"公式\",\"ref\":2}]}]}"),
+            {}, &ra) && nodeCount(ra) == 4); // 根+A+公式+B（B 下公式被去重，B 成空枝保留）
+        // 同名兄弟分支：子树并入先到者
+        Node rb;
+        check("sibling branch merge", parseLlmJson(
+            QStringLiteral("{\"title\":\"根\",\"children\":["
+                           "{\"title\":\"步骤\",\"children\":[{\"title\":\"一\",\"ref\":1}]},"
+                           "{\"title\":\"步骤\",\"children\":[{\"title\":\"二\",\"ref\":2}]}]}"),
+            {}, &rb) && rb.children.size() == 1
+            && rb.children[0].children.size() == 2
+            && rb.children[0].children[0].title == QStringLiteral("一")
+            && rb.children[0].children[1].title == QStringLiteral("二"));
+        // 不同父节点下的同名【分支】是合法结构，保留；其下同名【叶子】仍被全树去重
+        Node rc;
+        check("dup branches kept / dup leaves deduped", parseLlmJson(
+            QStringLiteral("{\"title\":\"根\",\"children\":["
+                           "{\"title\":\"圆环\",\"children\":[{\"title\":\"步骤\","
+                           "\"children\":[{\"title\":\"公式\",\"ref\":1}]}]},"
+                           "{\"title\":\"圆盘\",\"children\":[{\"title\":\"步骤\","
+                           "\"children\":[{\"title\":\"公式\",\"ref\":2}]}]}]}"),
+            {}, &rc) && nodeCount(rc) == 6); // 根+圆环+步骤+公式+圆盘+步骤（第2个公式去重）
+        // 叶子去重大小写不敏感
+        Node rd;
+        check("leaf dedup case-insensitive", parseLlmJson(
+            QStringLiteral("{\"title\":\"R\",\"children\":[{\"title\":\"RISC\",\"ref\":1},"
+                           "{\"title\":\"risc\",\"ref\":2}]}"), {}, &rd)
+            && nodeCount(rd) == 2);
+    }
+
     // （原 buildGraph/relaxGraph 共现图用例已随术语网下线移除，2026-10-07）
 
     if (g_failed > 0) {

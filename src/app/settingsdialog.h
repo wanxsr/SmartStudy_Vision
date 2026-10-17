@@ -70,6 +70,7 @@ bool remasterDeband();         bool remasterDeblock();         // 去色带/去�
 bool remasterSrOn();           QString remasterSrModel();      // AI 超分开关与完整模型名
 int  remasterSrTile();                                         // ncnn tile(0=auto，显存紧张用 256)
 bool remasterInterpOn();       double remasterInterpFps();     // AI 插帧开关与目标帧率
+bool remasterNlmeansOn();                                      // GPU 精降噪(nlmeans_vulkan，默认关)
 }
 
 // 快捷键表一行
@@ -206,6 +207,7 @@ private:
     QSpinBox *m_rmTemporalSpin = nullptr;
     QCheckBox *m_rmDebandChk = nullptr;
     QCheckBox *m_rmDeblockChk = nullptr;
+    QCheckBox *m_rmNlmeansChk = nullptr;
     QCheckBox *m_rmSrChk = nullptr;
     QComboBox *m_rmSrModel = nullptr;
     QComboBox *m_rmSrTile = nullptr;

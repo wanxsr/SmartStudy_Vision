@@ -32,6 +32,8 @@ QString locateRealesrgan();
 QString locateRife();
 // NVENC 是否可用（hevc_nvenc 试编码 0.2s 探针，进程内缓存结果）
 bool nvencAvailable();
+// Vulkan 滤镜（nlmeans_vulkan GPU 非局部均值降噪）是否可用（试跑 0.2s 探针，进程内缓存）
+bool vulkanDenoiseAvailable();
 
 // 副本缓存路径：%TEMP%/ssv_remaster_<键>.mkv；键=路径+大小+mtime+配置指纹。
 // 配置（增强参数/时域/去色带/超分/插帧）一变键即变，旧副本天然失效（与降噪副本同约定）。
@@ -59,6 +61,9 @@ struct Request
     // 离线专属：时域降噪（播放端为实时只能空域；离线带运动门控的多帧平均，干净度更高）
     bool temporalDenoise = false;
     double temporalStrength = 0.35; // 0~1
+    // GPU 精降噪（nlmeans_vulkan 非局部均值，解码侧滤镜）：传统算法降噪质量标杆，
+    // 噪点重的老片源收益大；较慢且吃显存，默认关。工具不可用时自动跳过（不报错）
+    bool nlmeansDenoise = false;
 
     // AI 段（工具缺失时 start 直接报错，调用方应先用 locate* 检查过）
     bool superres = false;

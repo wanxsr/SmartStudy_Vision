@@ -103,7 +103,8 @@ void QuizGenerator::generateAsync(const QString &videoPath, const QVector<Subtit
     LlmUtils::ChatParams params;
     params.maxNewTokens = 300 * n + 200;
     params.temperature = 0.4;
-    params.stream = false;
+    // 流式（默认）：15 题满额 maxNewTokens≈4700，非流式下传输超时=总超时，
+    // 长生成会被 180s 误杀（llmutils.h 记档的实测坑）；流式只判停滞
     params.timeoutMs = 180000;
 
     m_reply = LlmUtils::postChat(

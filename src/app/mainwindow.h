@@ -142,10 +142,8 @@ private:
     void onSceneClipCandidate(qint64 ms);
     void jumpToClip(bool next);
 
-    // 知识地图（思维导图）：弹窗展示 + 跨视频跳转 + 补全提取 + AI 导图
-    void refreshKnowledgeMap();          // 导图弹窗数据跟随（视频下拉 + 当前播放）
-    void enqueueKnowledgeBackfill();     // 「补全提取」：对有总结但零知识点的视频入队云端抽取
-    void enqueueMindMap(const QString &path); // 「生成导图」：对传入视频入队云端生成（=导图页下拉选中；空回退当前播放）
+    // 知识地图（思维导图）：弹窗展示 + 跨视频跳转（生成/补全入口在 AI 助手对话）
+    void refreshKnowledgeMap();          // 导图弹窗数据跟随（当前播放视频）
     void showMapDialog();                // 「导图」：非模态大窗内嵌思维导图页
     void showKnowledgeWindow();          // 「知识」：独立知识窗口（总结/卡片/知识点/导图）
     void handleKnowledgeJump(const QString &path, qint64 ms); // 跨视频跳转（当前片 seek，否则带续播覆盖打开）

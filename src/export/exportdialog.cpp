@@ -813,6 +813,7 @@ void ExportDialog::buildPlans()
         m_pipeReq = Remaster::Request();
         m_pipeReq.sourcePath = mergeSrc;
         m_pipeReq.outputPath = m_out;
+        m_pipeReq.nlmeansDenoise = AppSettings::remasterNlmeansOn(); // GPU 精降噪（工具不可用自动跳过）
         if (needsRangeCut) {
             m_pipeReq.startSec = startMs / 1000.0;
             m_pipeReq.endSec = endMs / 1000.0;

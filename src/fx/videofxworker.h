@@ -29,6 +29,9 @@ public:
     void setResultSink(const std::function<void(const QImage &)> &sink); // 结果在工作线程回调
     // 处理钩子（画质 Agent）：设置后 run() 走 hook 而非 VideoFx::apply；空 = 手动模式
     void setProcessHook(const std::function<QImage(const QImage &, qint64)> &hook);
+    // 静态跳帧的允许门（工作线程每帧询问）：智能模式下应返回「Agent 已锁定」——
+    // 评估中不跳（Agent 需要逐帧样本收敛）；手动模式恒 true。空 = 允许
+    void setStillnessGate(const std::function<bool()> &gate);
 
 private:
     void run();
@@ -42,6 +45,14 @@ private:
     VideoFx::Options m_opt;
     std::function<void(const QImage &)> m_sink;
     std::function<QImage(const QImage &, qint64)> m_hook;
+    std::function<bool()> m_stillGate;
+    // 静态跳帧状态（仅工作线程触碰）：32×32 网格采样帧差判静止，
+    // 连续静止 ≥kStillSkipFrames 且参数未变 → 直接复用上帧输出（该段处理成本归零）
+    QByteArray m_prevSamples; // 上帧网格采样（每点 1 字节 G 通道）
+    QImage m_lastOut;         // 静止段收敛后的输出缓存
+    int m_stillCount = 0;
+    quint64 m_paramsVersion = 0;   // GUI 线程 configure/setProcessHook 时递增
+    quint64 m_seenParamsVersion = 0;
     std::thread m_thread;
     // 负载自适应：submit 时上一帧未处理完即计一次丢帧；工作线程据此降/升工作分辨率
     // （降质不降帧率：1920 ↔ 1280，滞回防抖）

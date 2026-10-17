@@ -1741,6 +1741,11 @@ void VideoPlayerWidget::applyFxConfig()
         m_fxWorker->setProcessHook({});
         m_fxWorker->configure(m_enhanceOn ? m_enhanceOpt : VideoFx::Options{});
     }
+    // 静态跳帧门：仅当 Agent 已锁定（参数稳定，复用输出=恒等）或手动模式时允许；
+    // 评估中的画面必须逐帧喂给 Agent 收敛，不能跳
+    m_fxWorker->setStillnessGate([this]() {
+        return !m_enhanceAgentMode || m_enhanceAgent.state() == EnhanceAgent::Locked;
+    });
     // 暂停时开/关滤镜也能立刻在当前帧上看到效果（视频未加载则不动）
     if (m_enhanceOn && !m_lastRaw.isNull() && hasMedia())
         m_fxWorker->submit(m_lastRaw, m_player ? m_player->position() : 0);

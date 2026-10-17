@@ -62,7 +62,9 @@ QString buildPrompt(const QVector<MindMapGenerator::MaterialLine> &lines)
         "3. 叶子节点必须带 ref 字段 = 下面清单里真实存在的行号，指出这个要点来自哪一行；"
         "分支节点不带 ref；\n"
         "4. 所有 title 都要短（不超过 12 字），是提炼概括而不是照抄原句；\n"
-        "5. 同一个要点只出现一次；不要解释、不要注释；确实无法整理时只输出 {\"title\":\"无\"}。\n\n"
+        "5. 同名节点全图绝不允许重复：材料里同一概念/要点出现多少次都只建一个节点，"
+        "只挑最典型的一个行号当 ref，其余出处直接舍弃；不要解释、不要注释；"
+        "确实无法整理时只输出 {\"title\":\"无\"}。\n\n"
         "材料：\n%1").arg(body);
 }
 
@@ -131,10 +133,17 @@ QVector<MindMapGenerator::MaterialLine> MindMapGenerator::buildMaterialLines(
         if (lines.size() >= maxLines)
             return lines;
     }
-    // 二、知识点：term 为主、片段补充上下文（供叶子 tooltip）
+    // 二、知识点：term 为主、片段补充上下文（供叶子 tooltip）。同名术语只取首条——
+    // 同一术语的多条记录（不同出处片段）文本各不相同，exact-text 去重拦不住，
+    // 会诱导模型按行复制出同名节点（2026-10-18 实测退化）
+    QSet<QString> seenTerms;
     for (const KnowledgePoint &p : points) {
         if (p.term.trimmed().isEmpty())
             continue;
+        const QString termKey = p.term.trimmed().toLower();
+        if (seenTerms.contains(termKey))
+            continue;
+        seenTerms.insert(termKey);
         QString text = p.term.trimmed();
         const QString snip = p.snippet.trimmed();
         if (!snip.isEmpty() && snip != text)
@@ -142,21 +151,32 @@ QVector<MindMapGenerator::MaterialLine> MindMapGenerator::buildMaterialLines(
         push(p.startMs, text, MindMap::Point);
     }
     // 三、知识卡片（只取分段卡：答疑/总览卡不是知识结构）。概括放宽到 120 字——
-    // 深化后的卡片概括信息量足够当导图叶子注解，详解不进导图（叶子须短）
+    // 深化后的卡片概括信息量足够当导图叶子注解，详解不进导图（叶子须短）。
+    // 同名卡只取首条（与知识点同名去重同理）
+    QSet<QString> seenCardTitles;
     for (const KnowledgeCard &c : cards) {
         if (c.type != KnowledgeCard::Segment || c.title.trimmed().isEmpty())
             continue;
+        const QString cardKey = c.title.trimmed().toLower();
+        if (seenCardTitles.contains(cardKey))
+            continue;
+        seenCardTitles.insert(cardKey);
         QString text = QStringLiteral("卡片｜%1").arg(c.title.trimmed());
         const QString sm = c.summary.trimmed();
         if (!sm.isEmpty())
             text += QStringLiteral("：%1").arg(sm.left(120));
         push(c.startMs, text, MindMap::Card);
     }
-    // 四、断点标签
+    // 四、断点标签（同名标签只取首条，理由同上）
+    QSet<QString> seenClipLabels;
     for (const auto &cl : clips) {
         const QString label = cl.second.trimmed();
         if (label.isEmpty())
             continue;
+        const QString labelKey = label.toLower();
+        if (seenClipLabels.contains(labelKey))
+            continue;
+        seenClipLabels.insert(labelKey);
         push(cl.first, QStringLiteral("断点｜%1").arg(label), MindMap::Clip);
     }
     return lines;

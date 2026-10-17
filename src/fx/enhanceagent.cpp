@@ -98,7 +98,7 @@ constexpr double kLowResSampleRatio = 0.4;   // 采样率高于此（近原生�
 
 // ---- 锁定判据升级：要求"变好"而非仅"稳定"----
 constexpr int kEvalMaxFrames = 90;        // 两倍评估窗口（90 帧≈3s）
-constexpr double kLockNotWorseDelta = 3.0; // 锁定要求自检分 ≥ 评估首帧分 −3（没越评越差）
+constexpr double kLockNotWorseDelta = 5.0; // 锁定要求自检分 ≥ 原始帧分 −5（没越评越差；评分模型的惩罚帽（噪25/雾12）让 5 分内的小差距属低信号区——2026-10-18 由 3 放宽，实证 0.11 分之差即卡死锁定）
 constexpr double kRetryDecay = 0.85;      // 变好判据不满足时的目标衰减系数
 constexpr int kMaxRetries = 2;            // 衰减重评轮数上限（防死循环，之后接受锁定）
 constexpr int kHeartbeatParamDrift = 25;  // 心跳参数有效性：当前画面所需决策与锁定参数的最大段差
@@ -317,6 +317,7 @@ QImage EnhanceAgent::process(const QImage &in, qint64 positionMs)
     // 过处理负反馈：增强让过曝恶化 → 累计回退量上调（下轮决策生效，防持续过头）。
     // 只判过曝不判噪声：暗部提亮（lift/CLAHE）本来就会放大画面上可测的噪点，
     // 那是提亮的物理必然而非过头，拿它回退会与提亮目标互相打架导致永不锁定。
+    // （CLAHE 的噪声放大改由 constrain 的"噪声感知亮度帽"在决策侧收口——2026-10-18）
     if (outFeats.overexposureRatio - feats.overexposureRatio > kOverprocOverexpDelta) {
         m_feedbackCut = std::min(kOverprocessMax, m_feedbackCut + kOverprocessStep);
     } else if (m_feedbackCut > 0) {
@@ -324,8 +325,6 @@ QImage EnhanceAgent::process(const QImage &in, qint64 positionMs)
     }
 
     ++m_evalFrames;
-    if (m_evalFrames == 1)
-        m_firstScore = score; // 评估首帧自检分（"不变差"判据的基准）
     if (m_hasPrevScore && std::abs(score - m_prevScore) < kScoreStableDelta)
         ++m_stableCount;
     else
@@ -333,9 +332,13 @@ QImage EnhanceAgent::process(const QImage &in, qint64 positionMs)
     m_prevScore = score;
     m_hasPrevScore = true;
 
-    // 锁定判据：稳定（连续 N 帧分差小）**且不变好不恶化**（≥ 首帧分 −3）。
+    // 锁定判据：稳定（连续 N 帧分差小）**且不变好不恶化**（≥ 原始帧分 −3）。
     // 只看稳定会锁死平庸/过头参数——限速爬坡下 45 帧后几乎必然"稳定"。
-    const bool notWorse = score >= m_firstScore - kLockNotWorseDelta;
+    // "不变差"基准 = **当前原始帧自己的综合分**（2026-10-18 由"冷工作区首帧分"改来）：
+    // 首帧分携带爬坡期任意参数/工作区冷启动的偶然性（实测暗帧场景 8.45 vs 6.21 两缘之差
+    // 决定永锁/永 unlocking），原始帧分才是"增强有没有把画面弄差"的语义正确的参照；
+    // 且暗场等"提亮必然放大噪点"的场景有确定性的收敛目标（把力度收敛到代价可接受处即锁）。
+    const bool notWorse = score >= FrameAnalysis::compositeScore(feats) - kLockNotWorseDelta;
     if (m_evalFrames >= kLockMinEvalFrames && m_stableCount >= kLockStableFrames && notWorse) {
         // 锁定基调 = 决策目标的完整约束、不含过渡期速率限制中间值（避免爬坡中途锁定污染基调）；
         // 锁定后从基调重新限速过渡，画面平滑收敛
@@ -350,7 +353,6 @@ QImage EnhanceAgent::process(const QImage &in, qint64 positionMs)
             m_stableCount = 0;
             m_evalFrames = 0;
             m_hasPrevScore = false;
-            m_firstScore = score; // 以当前为基准重新判"变好"
             emitState(QStringLiteral("增强效果未达标，目标已收敛重评"));
         } else {
             VideoFx::Options settled = constrain(target, feats, /*rangeOnly=*/true);
@@ -804,6 +806,15 @@ VideoFx::Options EnhanceAgent::constrain(const VideoFx::Options &raw,
     if (f.noise > kNoiseHigh)
         out.sharpen.strength = std::min(out.sharpen.strength, kNoisySharpenCap);
     out.sharpen.on = out.sharpen.on && out.sharpen.strength > 0;
+
+    // ③' 亮度帽（噪声感知，2026-10-18）：CLAHE 会放大画面原有噪点/纹理——合成理想帧
+    //    实测 noise 14.4（棋盘纹理计入）、强噪帧 45.4。原始噪点越高亮度力度越收，
+    //    阈值取两者之间；与 ③ 的锐化帽同族。
+    if (f.noise > 25.0)
+        out.tone.strength = std::min(out.tone.strength, 20);
+    else if (f.noise > 16.0)
+        out.tone.strength = std::min(out.tone.strength, 35);
+    out.tone.on = out.tone.on && out.tone.strength > 0;
 
     // ④ 每帧参数变化速率限制：相对上一实际应用的参数平滑过渡（锁定结算时跳过）
     if (!rangeOnly) {

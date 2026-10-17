@@ -20,9 +20,11 @@ constexpr int kMaxNodes = 80;  // 节点总数上限（防模型输出失控撑�
 constexpr int kTitleCap = 40;  // 标题入库上限（提示词要求 ≤12 字，这里兜底）
 
 // 递归解析一个 JSON 对象为节点。budget 为剩余节点预算（共享指针，全树共 80 个额度，
-// 进入即扣减：实际解析的节点数恒 ≤ 上限）。
+// 进入即扣减：实际解析的节点数恒 ≤ 上限）。leafTitles 为全树已见的叶子标题集——
+// 去重护栏（2026-10-18）：glm-4-flash 实测会把同一要点按材料出处复制成一墙同名叶子
+//（38×质心位置/22×质心计算 撞满 80 节点预算），提示词约束不住，必须在解析端硬去重。
 bool parseNode(const QJsonObject &o, int depth, int *budget, const RefResolver &resolve,
-               Node *out)
+               QSet<QString> *leafTitles, Node *out)
 {
     if (*budget <= 0)
         return false;
@@ -47,7 +49,21 @@ bool parseNode(const QJsonObject &o, int depth, int *budget, const RefResolver &
             if (!v.isObject())
                 continue;
             Node child;
-            if (parseNode(v.toObject(), depth + 1, budget, resolve, &child))
+            if (!parseNode(v.toObject(), depth + 1, budget, resolve, leafTitles, &child))
+                continue;
+            // 同名兄弟分支合并：先到者保留，后到者的子树并入（叶撞叶/叶撞枝则无可并，
+            // 自然丢弃）。不同父节点下的同名分支不受影响——那是合法结构。
+            const QString key = child.title.toLower();
+            Node *dup = nullptr;
+            for (Node &e : n.children) {
+                if (e.title.toLower() == key) {
+                    dup = &e;
+                    break;
+                }
+            }
+            if (dup)
+                dup->children += child.children;
+            else
                 n.children << child;
         }
     }
@@ -57,6 +73,13 @@ bool parseNode(const QJsonObject &o, int depth, int *budget, const RefResolver &
         return false;
     if (n.title.isEmpty())
         n.title = QStringLiteral("…");
+    // 叶子同名去重（全树只留首个，大小写不敏感）：导图里同一要点只该有一个节点
+    if (n.children.isEmpty()) {
+        const QString key = n.title.toLower();
+        if (leafTitles->contains(key))
+            return false;
+        leafTitles->insert(key);
+    }
     *out = n;
     return true;
 }
@@ -198,8 +221,9 @@ bool parseLlmJson(const QString &text, const RefResolver &resolve, Node *root)
     }
 
     int budget = kMaxNodes;
+    QSet<QString> leafTitles;
     Node r;
-    if (!parseNode(doc.object(), 1, &budget, resolve, &r))
+    if (!parseNode(doc.object(), 1, &budget, resolve, &leafTitles, &r))
         return false;
     *root = r;
     return true;
