@@ -119,13 +119,14 @@ void removeCachedWav(const QString &mediaPath)
 }
 
 QString sliceWindow(const QString &sourcePath, qint64 startMs, qint64 durationMs,
-                    const QString &ffmpeg, bool fromCache, bool *ok)
+                    const QString &ffmpeg, bool fromCache, bool *ok,
+                    const QString &targetDir)
 {
     if (ok)
         *ok = false;
     // 哈希之外追加每次唯一的后缀：两条识别链路对同一视频同一起点窗口并发切片时
     // 写同一文件会互相踩坏（先完成方 remove 还会删掉对方正要用的切片）
-    const QString out = QDir::temp().filePath(
+    const QString out = QDir(targetDir.isEmpty() ? QDir::tempPath() : targetDir).filePath(
         QStringLiteral("ssv_asr_slice_%1_%2.wav")
             .arg(QCryptographicHash::hash(
                      QStringLiteral("%1|%2|%3")

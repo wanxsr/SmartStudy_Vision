@@ -17,6 +17,7 @@
 #include <QJsonObject>
 #include <QProcess>
 #include <QSettings>
+#include <QTemporaryFile>
 #include <QThread>
 #ifdef Q_OS_WIN
 #include <windows.h>
@@ -168,10 +169,10 @@ QVector<Subtitle::Cue> tokensToCues(const QVector<TokenItem> &tokens, qint64 sta
 }
 
 #ifdef Q_OS_WIN
-// 取 8.3 短路径（纯 ASCII）。文件须已存在；卷禁用 8.3 名时拿不到，原样返回。
-// 用途：sherpa-onnx 的 Windows 构建命令行通路非 Unicode 安全（见 runRange 内注释），
-// 参数路径含非 ASCII（「知映-portable」目录、中文用户名的 %TEMP% 等）时以
-// "xxx does not exist / Errors in config!" 退出 -1。
+// 取 8.3 短路径。文件须已存在；拿不到时原样返回。注意：**短路径在 CJK 机器上
+// 不保证 ASCII**——GBK 系统给纯中文名生成的"短名"形如「中文临~1」（2026-10-17
+// 中文 TEMP 实测），所以这只是尽力而为的兜底，主力机制是 CWD+文件名（见
+// runRange 注释）。
 QString asciiShortPath(const QString &path)
 {
     const std::wstring w = QDir::toNativeSeparators(path).toStdWString();
@@ -229,6 +230,25 @@ QVector<Subtitle::Cue> SenseVoiceEngine::runRange(const QString &mediaPath, qint
     };
     report(5, QStringLiteral("准备音频"));
 
+    // ---- 0) 引擎定位提前：切片要落进模型目录（下方"sherpa 参数路径"注释说明原因）
+    const SenseVoicePaths p = locateSenseVoice();
+    if (p.cli.isEmpty() || p.model.isEmpty() || p.tokens.isEmpty()) {
+        Logger::instance().warn(QStringLiteral(
+            "SenseVoice: 引擎文件不全(cli=%1 model=%2 tokens=%3)")
+                                    .arg(p.cli, p.model, p.tokens));
+        return {};
+    }
+    const QDir modelDir = QFileInfo(p.model).dir();
+    // 切片落点 = 模型目录（与模型/词表同目录才能以"CWD+文件名"传参）。模型目录
+    // 可能只读（Program Files 安装）：写入探测失败退回系统临时目录，此时仅当
+    // %TEMP% 全路径含非 ASCII（中文用户名）才会触发 sherpa 的路径缺陷，日志可见。
+    QDir sliceDir = modelDir;
+    {
+        QTemporaryFile probe(modelDir.filePath(QStringLiteral("ssv_probe_XXXXXX")));
+        if (!probe.open())
+            sliceDir.setPath(QDir::tempPath());
+    }
+
     // ---- 1) 有缓存用缓存(流复制)，没缓存直接从媒体切窗口 ----
     // 切片多带 2s 尾部语境：让跨窗句子在下一窗起点前自然收尾，字幕结束才能跟音对齐
     const QString ff = MediaUtils::findFfmpeg();
@@ -238,20 +258,13 @@ QVector<Subtitle::Cue> SenseVoiceEngine::runRange(const QString &mediaPath, qint
     bool ok = false;
     const QString cached = AsrHelpers::cachedWavPathIfReady(mediaPath, durationMs);
     if (!cached.isEmpty())
-        wav = AsrHelpers::sliceWindow(cached, startMs, durationMs + 2000, ff, true, &ok);
+        wav = AsrHelpers::sliceWindow(cached, startMs, durationMs + 2000, ff, true, &ok,
+                                      sliceDir.path());
     if (wav.isEmpty() && !ff.isEmpty())
-        wav = AsrHelpers::sliceWindow(mediaPath, startMs, durationMs + 2000, ff, false, &ok);
+        wav = AsrHelpers::sliceWindow(mediaPath, startMs, durationMs + 2000, ff, false, &ok,
+                                      sliceDir.path());
     if (wav.isEmpty()) {
         Logger::instance().warn(QStringLiteral("SenseVoice: 音频切片失败(缓存/媒体均未成功)"));
-        return {};
-    }
-
-    // ---- 2) sherpa-onnx-offline 识别窗口 ----
-    const SenseVoicePaths p = locateSenseVoice();
-    if (p.cli.isEmpty() || p.model.isEmpty() || p.tokens.isEmpty()) {
-        Logger::instance().warn(QStringLiteral(
-            "SenseVoice: 引擎文件不全(cli=%1 model=%2 tokens=%3)")
-                                    .arg(p.cli, p.model, p.tokens));
         return {};
     }
     report(20, QStringLiteral("语音识别"));
@@ -266,18 +279,20 @@ QVector<Subtitle::Cue> SenseVoiceEngine::runRange(const QString &mediaPath, qint
     // fopen，不做宽字符转换）：模型/词表/wav 任一参数路径含非 ASCII（安装目录
     // 「知映-portable」、中文用户名的 %TEMP% 等）必报 "xxx does not exist /
     // Errors in config!" 退出 -1，QProcess 侧只剩 exit=-1 无因可查（2026-10-16
-    // 新机字幕不能生成的根因）。规避（两类均实测有效）：
-    //   模型/词表 → 工作目录切到其所在目录，传纯 ASCII 文件名（定位器的文件名
-    //   固定 ASCII；词表与模型不在同目录时退回短路径）；
-    //   wav（%TEMP% 切片）→ GetShortPathNameW 换 8.3 短路径（NTFS 默认给 8.3
-    //   名，必为 ASCII）；卷禁用 8.3 时拿不到则原样传（仅 wav 路径本身含非
-    //   ASCII 才会失败，日志可见）。
+    // 新机字幕不能生成的根因）。唯一可靠的规避 = **CWD + 纯 ASCII 文件名**：
+    // 相对名由进程按宽字符 CWD 解析，与系统代码页无关。注意 8.3 短路径在 CJK
+    // 机器上不可用——GBK 系统给纯中文名生成的"短名"就是「中文临~1」这种含中文
+    // 形式（2026-10-17 中文 TEMP 实测），并非 ASCII。
+    //   模型/词表 → 工作目录切到其所在目录，传文件名（定位器文件名固定 ASCII；
+    //   词表与模型不在同目录时退回短路径，仅英文代码页机器能救）；
+    //   wav → 切片直接写进模型目录（见上方 sliceDir），传文件名；模型目录只读
+    //   时退回 %TEMP% + 短路径（仅 %TEMP% 全路径 ASCII 时有效）。
     // exe 仍用绝对路径启动：其依赖 DLL（onnxruntime 等）按 exe 自身目录解析，
     // 与工作目录无关。
     QProcess proc;
     proc.setProcessChannelMode(QProcess::MergedChannels);
-    const QDir modelDir = QFileInfo(p.model).dir();
     const bool tokensBeside = QFileInfo(p.tokens).dir() == modelDir;
+    const bool wavBeside = QFileInfo(wav).dir() == modelDir;
     proc.setWorkingDirectory(modelDir.path());
     proc.start(p.cli, {QStringLiteral("--sense-voice-model=")
                            + (tokensBeside ? QFileInfo(p.model).fileName()
@@ -287,7 +302,7 @@ QVector<Subtitle::Cue> SenseVoiceEngine::runRange(const QString &mediaPath, qint
                                            : asciiShortPath(p.tokens)),
                        langFlag,
                        QStringLiteral("--num-threads=") + QString::number(threads),
-                       asciiShortPath(wav)});
+                       wavBeside ? QFileInfo(wav).fileName() : asciiShortPath(wav)});
     ProcessRegistry::add(&proc); // 退出时统一补杀外部进程
     if (!proc.waitForStarted(15000)) {
         QFile::remove(wav);

@@ -31,8 +31,12 @@ void removeCachedWav(const QString &mediaPath);
 
 // 从 source 切出窗口音频：fromCache=true(16k wav 缓存)时 PCM 流复制瞬时完成；
 // false(直接切媒体文件)时转码为 16k 单声道。失败返回空串。
+// targetDir 非空时切片写到该目录（默认系统临时目录）——SenseVoice 引擎要求
+// sherpa 参数路径纯 ASCII（CJK 机器上 8.3 短名也可能含中文），需要把切片与
+// 模型放同一目录以"CWD+文件名"方式传参，见 sensevoiceengine::runRange。
 QString sliceWindow(const QString &sourcePath, qint64 startMs, qint64 durationMs,
-                    const QString &ffmpeg, bool fromCache, bool *ok);
+                    const QString &ffmpeg, bool fromCache, bool *ok,
+                    const QString &targetDir = QString());
 
 // 对音频做 silencedetect，返回人声(非静音)区间（秒）。
 // 供 ASR 剔除配乐/片头音乐区的幻觉 token；noiseDb 为判定门限（-40 保留弱人声 /
