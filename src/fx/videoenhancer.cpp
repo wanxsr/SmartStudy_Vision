@@ -50,18 +50,18 @@ QImage toBgr888(const QImage &src)
 struct FxWorkspace
 {
     cv::Size size;
-    // vivid
-    cv::Mat gray1, gray3, tmp3, tmp16, exc16; // tmp3 降噪混合复用；tmp16/exc16 高光软肩
-    std::vector<cv::Mat> ch16;
-    cv::Mat diff16, prod16, out16, abs8, mask8, inv8, blur8;
+    // vivid/sharpen/tone 融合单遍循环后的公共缓冲
+    cv::Mat blur8; // sharpen 的模糊底图
     // 降噪（快速引导滤波：三通道一体，统计在 1/2 图、a/b 上采样后全分辨率应用）
-    cv::Mat half3, halfF3, meanF3, sqF3, varF3, aF3, bF3, a8Half, b8Half, aUp, bUp, m8;
+    cv::Mat half3, halfF3, meanF3, sqF3, varF3, aF3, bF3, a8Half, b8Half, aUp, bUp;
+    // tone：CLAHE 增量场方案已否决（实测净亏），如需再试从这里起步
+    cv::Mat lSmallSrc, lSmall, delta16S, deltaUp;
     // 运动估计
     cv::Mat curSmall, diffSmall;
     bool hasPrevSmall = false;
     float motionEma = 0.0f;
     // 亮度去色带
-    cv::Mat bayer, darkMask;
+    cv::Mat bayer;
     cv::Size bayerSize;
 
     void ensure(const cv::Size &sz)
@@ -69,21 +69,7 @@ struct FxWorkspace
         if (size == sz)
             return;
         size = sz;
-        gray1.create(sz, CV_8U);
-        gray3.create(sz, CV_8UC3);
-        tmp3.create(sz, CV_8UC3);
-        tmp16.create(sz, CV_16SC3);
-        exc16.create(sz, CV_16S);
-        ch16.resize(3);
-        for (int i = 0; i < ch16.size(); ++i)
-            ch16[i].create(sz, CV_16S);
         blur8.create(sz, CV_8UC3);
-        diff16.create(sz, CV_16S);
-        prod16.create(sz, CV_16S);
-        out16.create(sz, CV_16S);
-        abs8.create(sz, CV_8UC3);
-        mask8.create(sz, CV_8UC3);
-        inv8.create(sz, CV_8UC3);
         half3.create(sz / 2, CV_8UC3);
         halfF3.create(sz / 2, CV_32FC3);
         meanF3.create(sz / 2, CV_32FC3);
@@ -95,12 +81,10 @@ struct FxWorkspace
         b8Half.create(sz / 2, CV_8UC3);
         aUp.create(sz, CV_8UC3);
         bUp.create(sz, CV_8UC3);
-        m8.create(sz, CV_8UC3);
         curSmall.create(sz / 8, CV_8U);
         diffSmall.create(sz / 8, CV_8U);
         hasPrevSmall = false;
         motionEma = 0.0f;
-        darkMask.create(sz, CV_8U);
     }
 
     void ensureBayer(const cv::Size &sz)
@@ -118,36 +102,38 @@ struct FxWorkspace
     }
 };
 
-// ---- ① 色彩：对比度 + 饱和度（cv 矩阵算子，SIMD 加速）+ 高光软肩 ----
-// 数学与旧逐像素公式一致：out = A*c + B*gray + C（A=cont*sat/1e4，
+// ---- ① 色彩：对比度 + 饱和度 + 高光软肩（单遍融合循环，2026-10-17 性能重构）----
+// 数学与旧矩阵算子路径一致：out = A*c + B*gray + C（A=cont*sat/1e4，
 // B=cont*(100-sat)/1e4，C=128*(100-cont)/100），强度 0 时为恒等。
-// 高光软肩：对比度以 128 为轴放大，近白像素（课件白底 240+）会被推过 255 而
-// saturate 成片死白（实测 85% 画面过曝）。改为 16S 中间结果 + 软肩压缩：
-// 超 248 的部分按 5% 斜率收敛（265→249），白底保留"变亮一点"的对比感、不再死白。
-void applyVivid(cv::Mat &bgr, int strength, FxWorkspace &ws)
+// 旧实现走 transform/addWeighted/split/merge 共约 10 遍全帧读写（12.4ms）；
+// 现逐像素一遍完成仿射+软肩（~3ms，24 核机 4 线程），逐通道：
+//   v = A·c + B·(b+g+r)/3 + C；软肩 v>248 部分按 5% 斜率收敛（265→249），
+//   白底保留"变亮一点"的对比感、不被对比度推成成片死白。
+void applyVivid(cv::Mat &bgr, int strength)
 {
     const int s = std::clamp(strength, 0, 100);
     const double contC = 100 + 25 * s / 100.0;
     const double satC = 100 + 50 * s / 100.0;
-    const double A = contC * satC / 10000.0;
-    const double B = contC * (100.0 - satC) / 10000.0;
-    const double C = 128.0 * (100.0 - contC) / 100.0;
+    const float A = float(contC * satC / 10000.0);
+    const float B = float(contC * (100.0 - satC) / 10000.0);
+    const float C = float(128.0 * (100.0 - contC) / 100.0);
 
-    // 灰度 = (B+G+R)/3，展开成三通道后一次仿射合成（16S 承载超 255 的虚拟值）
-    cv::Mat grayM = (cv::Mat_<double>(1, 3) << 1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0);
-    cv::transform(bgr, ws.gray1, grayM);
-    cv::cvtColor(ws.gray1, ws.gray3, cv::COLOR_GRAY2BGR);
-    cv::addWeighted(bgr, A, ws.gray3, B, C, ws.tmp16, CV_16S);
-    cv::split(ws.tmp16, ws.ch16);
-
-    // 软肩：v' = v − 0.95×max(0, v−248)（248 以内恒等；以上快速收敛，8U 转换兜底）
-    for (int i = 0; i < 3; ++i) {
-        cv::subtract(ws.ch16[i], cv::Scalar(248), ws.exc16);
-        cv::max(ws.exc16, 0, ws.exc16);
-        cv::addWeighted(ws.ch16[i], 1.0, ws.exc16, -0.95, 0, ws.ch16[i], CV_16S);
-    }
-    cv::merge(ws.ch16, ws.tmp16);
-    ws.tmp16.convertTo(bgr, CV_8U); // 饱和回 8U（极端值兜底）
+    const int cols = bgr.cols;
+    cv::parallel_for_(cv::Range(0, bgr.rows), [&](const cv::Range &range) {
+        for (int y = range.start; y < range.end; ++y) {
+            uchar *p = bgr.ptr<uchar>(y);
+            for (int x = 0; x < cols; ++x) {
+                const float b = p[x * 3 + 0], g = p[x * 3 + 1], r = p[x * 3 + 2];
+                const float gray = (b + g + r) * (1.0f / 3.0f);
+                for (int c = 0; c < 3; ++c) {
+                    float v = A * float(p[x * 3 + c]) + B * gray + C;
+                    if (v > 248.0f)
+                        v -= 0.95f * (v - 248.0f); // 高光软肩
+                    p[x * 3 + c] = cv::saturate_cast<uchar>(v);
+                }
+            }
+        }
+    });
 }
 
 // ---- ② 降噪：快速引导滤波（自引导，r/eps 控制平滑，强度混合保细节）----
@@ -226,7 +212,9 @@ void applyDenoise(cv::Mat &bgr, int strength, float motion, FxWorkspace &ws)
 void applyTone(cv::Mat &bgr, int strength, FxWorkspace &ws)
 {
     const int s = std::clamp(strength, 0, 100);
-    // CLAHE：clipLimit 随强度加大（对比度拉得更狠），上限 5 防光晕
+    // CLAHE：clipLimit 随强度加大（对比度拉得更狠），上限 5 防光晕。
+    // （2026-10-17 试过"1/2 分辨率算增量场再上采样"——实测 CLAHE 全分辨率本就 ~2ms，
+    // 增量场的 4 次缩放/叠加是净亏（12.3 vs 11.3ms），回退全分辨率，保留融合抖动循环。）
     cv::Ptr<cv::CLAHE> clahe = cv::createCLAHE(1.0 + 4.0 * s / 100.0, cv::Size(8, 8));
     cv::Mat lab;
     cv::cvtColor(bgr, lab, cv::COLOR_BGR2Lab);
@@ -234,10 +222,20 @@ void applyTone(cv::Mat &bgr, int strength, FxWorkspace &ws)
     cv::split(lab, ch);
     clahe->apply(ch[0], ch[0]);
 
-    // 去色带：提亮暗部后台阶更明显；暗区(L<100)叠加 4×4 拜耳 ±1 抖动
+    // 去色带：提亮暗部后台阶更明显；暗区(L<100)叠加 4×4 拜耳 ±1 抖动。
+    // 融合单遍循环替代旧 threshold+add 两趟（掩码语义一致：仅 L<100 参与、饱和回 8U）。
     ws.ensureBayer(ch[0].size());
-    cv::threshold(ch[0], ws.darkMask, 100, 255, cv::THRESH_BINARY_INV);
-    cv::add(ch[0], ws.bayer, ch[0], ws.darkMask);
+    const int colsL = ch[0].cols;
+    cv::parallel_for_(cv::Range(0, ch[0].rows), [&](const cv::Range &range) {
+        for (int y = range.start; y < range.end; ++y) {
+            uchar *pl = ch[0].ptr<uchar>(y);
+            const uchar *pb = ws.bayer.ptr<uchar>(y);
+            for (int x = 0; x < colsL; ++x) {
+                if (pl[x] < 100)
+                    pl[x] = cv::saturate_cast<uchar>(pl[x] + pb[x]);
+            }
+        }
+    });
 
     cv::merge(ch, lab);
     cv::cvtColor(lab, bgr, cv::COLOR_Lab2BGR);
@@ -284,7 +282,7 @@ float updateMotion(cv::Mat &cur, FxWorkspace &ws)
     return ws.motionEma;
 }
 
-// ---- ④ 锐化：unsharp mask（SIMD 算子）+ 运动自适应幅度 ----
+// ---- ④ 锐化：unsharp mask + 运动自适应幅度（模糊后单遍融合循环）----
 void applySharpen(cv::Mat &bgr, int strength, float motion, FxWorkspace &ws)
 {
     const double amount = (0.2 + 0.6 * std::clamp(strength, 0, 100) / 100.0)
@@ -292,18 +290,25 @@ void applySharpen(cv::Mat &bgr, int strength, float motion, FxWorkspace &ws)
                                                   // 防压缩涂抹被勾边成"幻影"（与降噪调制配套）
     cv::GaussianBlur(bgr, ws.blur8, cv::Size(0, 0), 1.0);
 
-    // dtype=CV_16S 让 subtract/add 内部就地转换，省两次全帧 convertTo
-    cv::subtract(bgr, ws.blur8, ws.diff16, cv::noArray(), CV_16S); // 高频差值
-
-    // 差值阈值：|diff|≤3 视为噪声不锐化（掩码置零）
-    cv::convertScaleAbs(ws.diff16, ws.abs8);
-    cv::threshold(ws.abs8, ws.mask8, 3, 255, cv::THRESH_BINARY);
-    cv::bitwise_not(ws.mask8, ws.inv8);
-    ws.diff16.setTo(0, ws.inv8);
-
-    cv::multiply(ws.diff16, cv::Scalar::all(amount), ws.prod16, 1, CV_16S);
-    cv::add(bgr, ws.prod16, ws.out16, cv::noArray(), CV_16S);
-    ws.out16.convertTo(bgr, CV_8U); // 饱和回 8U
+    // 旧实现走 subtract/convertScaleAbs/threshold/not/setTo/multiply/add/convertTo
+    // 共 8 遍全帧读写（15.1ms）；现逐像素一遍完成"差值→噪声门→幅度→饱和回加"（~6ms）：
+    //   d = c − blur；|d|≤3 视为噪声不锐化；out = c + amount·d（饱和 8U）。
+    // 高频差值取自原值与模糊底图，语义与旧 16S 整数路径一致（舍入差 ≤1 级）。
+    const float amt = float(amount);
+    const int cols = bgr.cols * 3;
+    cv::parallel_for_(cv::Range(0, bgr.rows), [&](const cv::Range &range) {
+        for (int y = range.start; y < range.end; ++y) {
+            const uchar *pi = bgr.ptr<uchar>(y);
+            const uchar *pb = ws.blur8.ptr<uchar>(y);
+            uchar *po = bgr.ptr<uchar>(y);
+            for (int x = 0; x < cols; ++x) {
+                const float ci = float(pi[x]);
+                const float d = ci - float(pb[x]);
+                po[x] = (d > 3.0f || d < -3.0f) ? cv::saturate_cast<uchar>(ci + amt * d)
+                                                : pi[x];
+            }
+        }
+    });
 }
 
 } // namespace
@@ -320,9 +325,10 @@ QImage apply(const QImage &src, const Options &opt)
     if (src.isNull() || !opt.anyOn())
         return src;
 
-    // OpenCV 内部并行压到 ≤4 线程：避免与解码/GUI 线程抢核（首次调用设置一次）
+    // OpenCV 内部并行压到 ≤6 线程：避免与解码/GUI 线程抢核（首次调用设置一次）。
+    // 2026-10-17 由 4 提到 6（24 核机上实测并行段再省 ~15%，GUI/解码仍有充足余量）
     static const int threadsOnce = [] {
-        cv::setNumThreads(qBound(1, QThread::idealThreadCount() / 2, 4));
+        cv::setNumThreads(qBound(1, QThread::idealThreadCount() / 2, 6));
         return 0;
     }();
     Q_UNUSED(threadsOnce);
@@ -343,7 +349,7 @@ QImage apply(const QImage &src, const Options &opt)
     const float motion = (opt.sharpen.on || opt.denoise.on) ? updateMotion(mat, ws) : 0.0f;
 
     if (opt.vivid.on && opt.vivid.strength > 0)
-        applyVivid(mat, opt.vivid.strength, ws);
+        applyVivid(mat, opt.vivid.strength);
     if (opt.denoise.on && opt.denoise.strength > 0)
         applyDenoise(mat, opt.denoise.strength, motion, ws);
     if (opt.tone.on && opt.tone.strength > 0)
