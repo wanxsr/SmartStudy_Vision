@@ -320,7 +320,7 @@ void setWorkResolution(int longSide)
     s_workDim.store(longSide > 0 ? longSide : kDefaultWorkDim);
 }
 
-QImage apply(const QImage &src, const Options &opt)
+QImage apply(const QImage &src, const Options &opt, int maxDim)
 {
     if (src.isNull() || !opt.anyOn())
         return src;
@@ -335,10 +335,11 @@ QImage apply(const QImage &src, const Options &opt)
 
     static thread_local FxWorkspace ws;
 
-    // 长边超工作上限先降采样（负载自适应档位：正常 1920，丢帧时 1280）
+    // 长边超工作上限先降采样（负载自适应档位：正常 1920，丢帧时 1280）；
+    // 离线管线传 maxDim=0 走全分辨率（没有实时预算）
     QImage img = src;
-    const int workDim = s_workDim.load();
-    if (qMax(img.width(), img.height()) > workDim)
+    const int workDim = maxDim >= 0 ? maxDim : s_workDim.load();
+    if (workDim > 0 && qMax(img.width(), img.height()) > workDim)
         img = img.scaled(workDim, workDim, Qt::KeepAspectRatio, Qt::SmoothTransformation);
     img = toBgr888(img);
 

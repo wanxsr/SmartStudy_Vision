@@ -26,8 +26,10 @@ struct Options
     bool anyOn() const { return vivid.on || denoise.on || tone.on || sharpen.on; }
 };
 
-// 返回增强后的帧（BGR888/RGB888 与输入同格式）；无任何段开启时原样返回
-QImage apply(const QImage &src, const Options &opt);
+// 返回增强后的帧（BGR888/RGB888 与输入同格式）；无任何段开启时原样返回。
+// maxDim：工作长边覆盖值——-1（默认）用全局负载自适应档位（播放端），
+// 0 = 不限分辨率（离线管线用：没有实时预算，4K 源也全分辨率处理）
+QImage apply(const QImage &src, const Options &opt, int maxDim = -1);
 
 // 参数 → 等价 FFmpeg 滤镜串（eq/hqdn3d/unsharp，映射与 apply 各段一致）。
 // 实时链是 OpenCV 实现；此串用于状态提示/日志展示，导出端将来可直接复用。
