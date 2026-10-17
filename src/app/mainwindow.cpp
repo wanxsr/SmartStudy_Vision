@@ -595,7 +595,7 @@ void MainWindow::buildMenus()
     registerAction(QStringLiteral("tool.silence"), toolMenu->addAction(QStringLiteral("静音分析")));
     // 注：原「知识中心」菜单项已删——知识五视图并入「AI 助手」窗口（2026-10-07 用户定案取代）
     registerAction(QStringLiteral("tool.assistant"),
-                   toolMenu->addAction(QStringLiteral("AI 助手")));
+                   toolMenu->addAction(QStringLiteral("知识助手")));
     // 右栏显示/隐藏：与右缘细条同一条管线（toggleRightPanel）；勾选态由其双向同步。
     // 收起后细条是唯一常驻入口——历史多次"找不到按钮"，菜单+快捷键是兜底入口
     auto *panelAct = toolMenu->addAction(QStringLiteral("显示/隐藏右侧栏"));
@@ -695,22 +695,15 @@ void MainWindow::buildToolBar()
 
     toolBar->addSeparator();
 
-    // AI 助手提问浮窗 + 知识窗口（两个独立窗口，标题条互开）
+    // 知识助手合并单窗：左对话 + 右知识五视图（2026-10-17 用户定案，永远合并）
     auto *aiBtn = new QToolButton(toolBar);
-    aiBtn->setText(QStringLiteral("助手"));
-    aiBtn->setToolTip(QStringLiteral("AI 助手提问小窗：生成总结/卡片/导图、搜索字幕、答疑、跳转"));
+    aiBtn->setText(QStringLiteral("知识助手"));
+    aiBtn->setToolTip(QStringLiteral("知识助手：左侧对话生成总结/卡片/导图、答疑、跳转；"
+                                     "右侧知识内容（总览/知识文档）"));
     aiBtn->setMinimumSize(80, 30);
     aiBtn->setToolButtonStyle(Qt::ToolButtonTextOnly);
     toolBar->addWidget(aiBtn);
     connect(aiBtn, &QToolButton::clicked, this, &MainWindow::openAssistant);
-
-    auto *kbWinBtn = new QToolButton(toolBar);
-    kbWinBtn->setText(QStringLiteral("知识"));
-    kbWinBtn->setToolTip(QStringLiteral("打开 AI 助手窗口（知识视图在其右侧：总结/卡片/知识点/导图）"));
-    kbWinBtn->setMinimumSize(80, 30);
-    kbWinBtn->setToolButtonStyle(Qt::ToolButtonTextOnly);
-    toolBar->addWidget(kbWinBtn);
-    connect(kbWinBtn, &QToolButton::clicked, this, &MainWindow::openAssistant);
 
     toolBar->addSeparator();
 
