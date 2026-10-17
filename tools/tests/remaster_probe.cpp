@@ -233,6 +233,36 @@ int main(int argc, char **argv)
         check("6 范围1-3s：时长≈2s", qAbs(mi.durationSec - 2.0) < 0.4,
               QString::number(mi.durationSec, 'f', 2));
     }
+    { // 6b) 奇数尺寸源（321x239）：无超分路径也要裁偶成功（R6 边界审查）
+        const QString oddSrc = work + QStringLiteral("/src_odd.mp4");
+        {
+            QProcess p;
+            p.start(ff, { QStringLiteral("-y"), QStringLiteral("-v"), QStringLiteral("error"),
+                          QStringLiteral("-f"), QStringLiteral("lavfi"),
+                          QStringLiteral("-i"),
+                          QStringLiteral("testsrc2=size=321x239:rate=24:duration=1"),
+                          QStringLiteral("-pix_fmt"), QStringLiteral("yuv420p"),
+                          QStringLiteral("-c:v"), QStringLiteral("libx264"),
+                          QStringLiteral("-preset"), QStringLiteral("veryfast"),
+                          oddSrc });
+            p.waitForFinished(30000);
+        }
+        if (QFileInfo::exists(oddSrc)) {
+            Pipeline pipe;
+            Request rq;
+            rq.sourcePath = oddSrc;
+            rq.outputPath = work + QStringLiteral("/out_odd.mp4");
+            rq.enhance = true;
+            rq.fx = fxAll();
+            const RunResult r = runPipe(pipe, rq, 300);
+            check("6b 奇数源：完成（自动裁偶）", r.ok, r.error);
+            const MediaInfo mi = statMedia(ff, rq.outputPath);
+            check("6b 奇数源：320x238（偶数）", mi.ok && mi.width == 320 && mi.height == 238,
+                  QStringLiteral("%1x%2").arg(mi.width).arg(mi.height));
+        } else {
+            std::printf("[跳过] 6b 奇数源：测试视频生成失败\n");
+        }
+    }
     { // 7) 取消：启动后立即取消，应干净退出（无 .part 残留）
         Pipeline pipe;
         Request rq;

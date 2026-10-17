@@ -53,6 +53,8 @@ struct FxWorkspace
     // 时域降噪（2026-10-18 进播放链：静止画面多帧平均，运动/切镜当场跟随）
     cv::Mat temporalSmooth;
     bool temporalHas = false;
+    // CAS 锐化的邻域源副本（in/out 分离：并行下原位读写邻行是数据竞争，R7 修复）
+    cv::Mat casSrc;
     // 降噪（快速引导滤波：三通道一体，统计在 1/2 图、a/b 上采样后全分辨率应用）
     cv::Mat half3, halfF3, meanF3, sqF3, varF3, aF3, bF3, a8Half, b8Half, aUp, bUp;
     // 运动估计
@@ -71,6 +73,7 @@ struct FxWorkspace
         size = sz;
         temporalSmooth.create(sz, CV_8UC3);
         temporalHas = false;
+        casSrc.create(sz, CV_8UC3);
         half3.create(sz / 2, CV_8UC3);
         halfF3.create(sz / 2, CV_32FC3);
         meanF3.create(sz / 2, CV_32FC3);
@@ -318,18 +321,24 @@ float updateMotion(cv::Mat &cur, FxWorkspace &ws)
 //     趋于发散（实测压缩噪声源 ×3+ 放大）——本实现把 |w| 上限压到 0.125（增益封顶 2.0），
 //     保留边缘自适应特性的同时与旧 unsharp 的噪声放大水平相当；
 //   · 保留旧 |差|≤3 噪声门（平坦区噪声不锐化）与运动调制（运动区轻锐化防幻影）。
-void applySharpen(cv::Mat &bgr, int strength, float motion)
+void applySharpen(cv::Mat &bgr, int strength, float motion, FxWorkspace &ws)
 {
     const int s = std::clamp(strength, 0, 100);
     const float wMax = 0.02f + 0.105f * (s / 100.0f); // |w| ∈ [0.02, 0.125] → 增益 ≤ 2.0
     const float motionK = 1.0f - 0.5f * std::clamp(motion, 0.0f, 1.0f);
 
+    // 邻域一律从副本读（R7 审查修复）：原位读写在 parallel_for 下有跨行数据竞争
+    // （A 线程读 y-1 行时 B 线程正在写它），且右邻/左邻会读到本帧已锐化值造成方向偏移。
+    // ffmpeg 原版也是 in/out 分离。副本 + 逐像素写回，代价一次 6MB 拷贝（~1.5ms）。
+    bgr.copyTo(ws.casSrc);
+
     const int cols = bgr.cols;
     cv::parallel_for_(cv::Range(1, bgr.rows - 1), [&](const cv::Range &range) {
         for (int y = range.start; y < range.end; ++y) {
-            const uchar *pu = bgr.ptr<uchar>(y - 1);
+            const uchar *pu = ws.casSrc.ptr<uchar>(y - 1);
             uchar *pc = bgr.ptr<uchar>(y);
-            const uchar *pd = bgr.ptr<uchar>(y + 1);
+            const uchar *pm = ws.casSrc.ptr<uchar>(y);
+            const uchar *pd = ws.casSrc.ptr<uchar>(y + 1);
             // 逐像素（x 步进 3）：噪声门只在 G 通道评一次（平坦区省 2/3 门评估），
             // 通过后 B/G/R 三通道一起做 CAS。BGR 交错：左右同通道 = ±3 字节。
             for (int x = 3; x < cols - 3; ++x) {
@@ -337,7 +346,7 @@ void applySharpen(cv::Mat &bgr, int strength, float motion)
                 // 噪声门（比 unsharp 时代更严——CAS 的四邻差比高斯差对噪声更敏感）：
                 // ① |e-四邻均值|>5（|4e-Σ|>20）；② 四邻自身有真实起伏（max-min≥10）。
                 // 孤立噪声点两条件很难同时满足（R1 实测：只留①时平坦噪声 ×1.8），边缘轻松通过。
-                const int gb = pu[g], gd = pc[g - 3], ge = pc[g], gf = pc[g + 3], gh = pd[g];
+                const int gb = pu[g], gd = pm[g - 3], ge = pm[g], gf = pm[g + 3], gh = pd[g];
                 const int diff = ge * 4 - (gb + gd + gf + gh);
                 const int spread = std::max(std::max(gb, gd), std::max(gf, gh))
                                    - std::min(std::min(gb, gd), std::min(gf, gh));
@@ -345,7 +354,7 @@ void applySharpen(cv::Mat &bgr, int strength, float motion)
                     continue;
                 for (int c = 0; c < 3; ++c) {
                     const int o = x * 3 + c;
-                    const int b = pu[o], d = pc[o - 3], e = pc[o], f = pc[o + 3], h = pd[o];
+                    const int b = pu[o], d = pm[o - 3], e = pm[o], f = pm[o + 3], h = pd[o];
                     const int a = pu[o - 3], cc = pu[o + 3], gg = pd[o - 3], i = pd[o + 3];
                     int mn = std::min(std::min(d, e), std::min(f, std::min(b, h)));
                     const int mn2 = std::min(std::min(mn, a), std::min(std::min(cc, gg), i));
@@ -409,7 +418,7 @@ QImage apply(const QImage &src, const Options &opt, int maxDim)
     if (opt.tone.on && opt.tone.strength > 0)
         applyTone(mat, opt.tone.strength, ws);
     if (opt.sharpen.on && opt.sharpen.strength > 0)
-        applySharpen(mat, opt.sharpen.strength, motion);
+        applySharpen(mat, opt.sharpen.strength, motion, ws);
 
     return img;
 }

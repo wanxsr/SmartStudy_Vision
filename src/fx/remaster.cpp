@@ -203,6 +203,7 @@ static QString configurationSalt()
                ? s.value(QStringLiteral("remaster/srModel"),
                          QStringLiteral("realesr-animevideov3-x2")).toString()
                : QString())
+       << QString::number(s.value(QStringLiteral("remaster/srTile"), 0).toInt()) // tile 影响分块边界产物，入指纹
        << (s.value(QStringLiteral("remaster/interpOn"), false).toBool()
                ? QString::number(s.value(QStringLiteral("remaster/interpFps"), 60.0).toDouble(),
                                  'f', 1)
@@ -293,9 +294,11 @@ void Pipeline::start()
             m_error = QStringLiteral("无法解析输入视频：%1").arg(req.sourcePath);
 
         if (m_error.isEmpty()) {
-            // 最终分辨率/帧率与总帧数（进度基准）
-            m_outW = m_info.width * (req.superres ? req.srScale : 1);
-            m_outH = m_info.height * (req.superres ? req.srScale : 1);
+            // 最终分辨率/帧率与总帧数（进度基准）。
+            // 编码器要求偶数分辨率：统一在此裁偶（奇数宽/高的源在无超分路径会原样出帧
+            // → libx264/nvenc 报错，R6 边界审查修复）
+            m_outW = (m_info.width * (req.superres ? req.srScale : 1)) & ~1;
+            m_outH = (m_info.height * (req.superres ? req.srScale : 1)) & ~1;
             m_outFps = req.interp ? qMax(1.0, req.interpFps) : m_info.fps;
             const double ratio = req.interp ? m_outFps / m_info.fps : 1.0;
             double dur = m_info.durationSec;
@@ -510,6 +513,8 @@ void Pipeline::encodeLoop()
     };
 
     auto consumeFrame = [&](QImage frame) -> bool {
+        if (frame.width() != m_outW || frame.height() != m_outH)
+            frame = frame.copy(0, 0, qMin(frame.width(), m_outW), qMin(frame.height(), m_outH));
         if (m_req.temporalDenoise)
             frame = smoother.apply(frame);
         return emitFrame(frame);
