@@ -203,14 +203,6 @@ void MainWindow::resizeEvent(QResizeEvent *event)
 // 这里统一补杀注册过的 ffmpeg/llama-cli 等外部进程，避免孤儿进程占用 CPU
 void MainWindow::closeEvent(QCloseEvent *event)
 {
-    // 合并态下直接静默拆分（不经 showKnowledgeWindow——那会在退出过程弹知识窗）；
-    // 拆完助手 hideEvent 的自动拆分守卫（m_knowledgeAttached=false）即不再触发
-    if (m_knowledgeMerged && m_assistant) {
-        m_assistant->detachKnowledge();
-        m_knowledgeMerged = false;
-        if (m_hub)
-            m_hub->setParent(this); // detach 把所有权交还：收养回来，避免退出期泄漏
-    }
     // 作废在途的对话嵌帧抓帧（池线程捕获 this；不加此行，退出后线程仍会读成员并
     // invokeMethod 打在半析构对象上——上一轮只中止了三条网络链路，漏了这条线程链路）
     ++m_assistFrameGen;
@@ -342,8 +334,8 @@ void MainWindow::setupCentralLayout()
     m_taskQueuePanel = new TaskQueuePanel(m_taskMgr, m_rightTabs);
     m_rightTabs->addTab(m_taskQueuePanel, QStringLiteral("任务"));
 
-    // 知识内容区（独立窗口 showKnowledgeWindow 的宿主内容）：启动挂主窗口下隐藏，
-    // 首次打开知识窗口时装入（子视图指针即刻可用）
+    // 知识内容区（AI 助手窗口右侧的常驻内容）：启动挂主窗口下隐藏，
+    // 首次 openAssistant 时装入助手右侧（子视图指针即刻可用）
     m_hub = new KnowledgeHubWidget(this);
     m_hub->hide();
     m_summaryWidget = m_hub->summaryWidget();
@@ -479,14 +471,6 @@ bool MainWindow::eventFilter(QObject *obj, QEvent *event)
     if (obj == m_playerWidget->videoSurfaceWidget()
         && (event->type() == QEvent::Resize || event->type() == QEvent::Move)) {
         positionPanelToggle();
-    }
-    // 知识窗口标题条空白处按住 → 系统级拖动移动（与助手窗口同款）
-    if (obj == m_knowledgeTitleBar && event->type() == QEvent::MouseButtonPress) {
-        auto *me = static_cast<QMouseEvent *>(event);
-        if (me->button() == Qt::LeftButton && m_knowledgeWindow && m_knowledgeWindow->windowHandle()) {
-            m_knowledgeWindow->windowHandle()->startSystemMove();
-            return true;
-        }
     }
     return QMainWindow::eventFilter(obj, event);
 }
@@ -722,12 +706,11 @@ void MainWindow::buildToolBar()
 
     auto *kbWinBtn = new QToolButton(toolBar);
     kbWinBtn->setText(QStringLiteral("知识"));
-    kbWinBtn->setToolTip(QStringLiteral("知识窗口：总结/卡片/知识点/导图（独立窗口，"
-                                        "可边看视频边整理；标题条可打开 AI 助手）"));
+    kbWinBtn->setToolTip(QStringLiteral("打开 AI 助手窗口（知识视图在其右侧：总结/卡片/知识点/导图）"));
     kbWinBtn->setMinimumSize(80, 30);
     kbWinBtn->setToolButtonStyle(Qt::ToolButtonTextOnly);
     toolBar->addWidget(kbWinBtn);
-    connect(kbWinBtn, &QToolButton::clicked, this, &MainWindow::showKnowledgeWindow);
+    connect(kbWinBtn, &QToolButton::clicked, this, &MainWindow::openAssistant);
 
     toolBar->addSeparator();
 
@@ -1977,8 +1960,7 @@ void MainWindow::showMapDialog()
         m_mapDialog->raise();
 }
 
-// 「知识」独立窗口已被 AI 助手取代（openAssistant：左对话+右知识五视图）。
-// 原 showKnowledgeWindow 删除；知识五视图实例（m_hub）与全部接线原样保留。
+// 知识视图常驻 AI 助手窗口右侧（openAssistant：左对话+右知识五视图，无独立知识窗口）。
 
 void MainWindow::enqueueCards(const QString &path)
 {
@@ -2504,10 +2486,10 @@ void MainWindow::rebuildRecentMenu()
 void MainWindow::openAssistant()
 {
     if (!m_assistant) {
-        // 提问浮窗（对话）；标题条「知识」钮切换 合并（知识并入右侧）/拆分（回独立窗口）
+        // 提问+知识合并单窗：构造后立即把知识五视图挂进右侧（无独立知识窗口形态）
         m_assistant = new AssistantDialog(this);
-        connect(m_assistant, &AssistantDialog::knowledgeMergeRequested, this,
-                &MainWindow::setKnowledgeMerged);
+        if (m_hub)
+            m_assistant->attachKnowledge(m_hub);
         connect(m_assistant, &AssistantDialog::userSubmitted, this,
                 &MainWindow::handleAssistantUtterance);
         connect(m_assistant, &AssistantDialog::seekRequested, this,
@@ -2857,8 +2839,7 @@ void MainWindow::dispatchAssistantCommand(const AgentCommand &cmd)
     }
     if (action == QLatin1String("terms_graph")) {
         // 术语网已下线（2026-10-07 用户定案）：优雅回执并引导到知识文档
-        if (!m_knowledgeMerged)
-            showKnowledgeWindow(); // hub 在独立窗口：先打开再切页，否则用户看不到
+        openAssistant(); // 知识视图在助手右侧：先确保窗口可见再切页
         m_hub->showSubView(1);
         reply(QStringLiteral("术语网已下线：知识点与出处都在「知识文档」页里，已为你切过去。"));
         return;
@@ -2870,9 +2851,8 @@ void MainWindow::dispatchAssistantCommand(const AgentCommand &cmd)
             return;
         }
         // summary / doc / cards / points / graph 全部归到 总览/知识文档 两页；
-        // hub 在独立知识窗口（未合并）→ 先打开窗口，否则切页用户看不到
-        if (!m_knowledgeMerged)
-            showKnowledgeWindow();
+        // 知识视图在助手右侧 → 先确保窗口可见再切页
+        openAssistant();
         const bool toSummary = cmd.view == QLatin1String("summary");
         m_hub->showSubView(toSummary ? 0 : 1);
         reply(QStringLiteral("已切到「%1」页。").arg(toSummary ? QStringLiteral("总览")
@@ -3304,120 +3284,6 @@ void MainWindow::executeAssistantMaintain(const AgentCommand &cmd)
         return;
     }
     fail(QStringLiteral("暂不支持的维护对象（目前支持知识点与卡片）。"));
-}
-
-// 「知识」：独立知识窗口（与助手窗口相互独立；无边框千问式，标题条互开）。
-// 懒创建；关闭=隐藏不销毁（绑定视频/生成状态/各页内容保留），再次打开直接恢复。
-void MainWindow::showKnowledgeWindow()
-{
-    // 若知识面板当前合并进助手窗口：先拆回独立窗口（hub 摘出、放入本窗布局）
-    if (m_knowledgeMerged)
-        setKnowledgeMerged(false);
-    if (!m_knowledgeWindow) {
-        m_knowledgeWindow = new QDialog(this, Qt::Window | Qt::FramelessWindowHint);
-        m_knowledgeWindow->setWindowTitle(QStringLiteral("知识 — 知映"));
-        m_knowledgeWindow->resize(760, 640);
-        m_knowledgeWindow->setMinimumSize(560, 420);
-        const QByteArray geo =
-            QSettings().value(QStringLiteral("knowledge/windowGeometry2")).toByteArray();
-        if (!geo.isEmpty())
-            m_knowledgeWindow->restoreGeometry(geo);
-
-        auto *rootLay = new QVBoxLayout(m_knowledgeWindow);
-        rootLay->setContentsMargins(0, 0, 0, 0);
-        rootLay->setSpacing(0);
-
-        // 自绘标题条（拖动 / 打开助手 / 合并到助手 / 最小化 / 关闭）
-        m_knowledgeTitleBar = new QWidget(m_knowledgeWindow);
-        m_knowledgeTitleBar->setObjectName(QStringLiteral("assistantTitleBar")); // 复用助手标题条样式
-        m_knowledgeTitleBar->setFixedHeight(34);
-        m_knowledgeTitleBar->setStyleSheet(QStringLiteral(
-            "#assistantTitleBar { background:#333333; border-bottom:1px solid #444444; }"));
-        auto *tl = new QHBoxLayout(m_knowledgeTitleBar);
-        tl->setContentsMargins(10, 0, 6, 0);
-        tl->setSpacing(2);
-        auto *title = new QLabel(QStringLiteral("知识 — 知映"), m_knowledgeTitleBar);
-        title->setStyleSheet(QStringLiteral("color:#E6E6E6; font-weight:bold;"));
-        title->setAttribute(Qt::WA_TransparentForMouseEvents);
-        tl->addWidget(title);
-        tl->addStretch(1);
-        auto mkBtn = [&](const QString &text, const QString &tip) {
-            auto *btn = new QToolButton(m_knowledgeTitleBar);
-            btn->setText(text);
-            btn->setToolTip(tip);
-            btn->setAutoRaise(true);
-            btn->setFocusPolicy(Qt::NoFocus);
-            btn->setStyleSheet(QStringLiteral(
-                "QToolButton { border:none; padding:2px 8px; color:#E6E6E6; }"
-                "QToolButton:hover { background:#4A4A4A; border-radius:3px; }"));
-            tl->addWidget(btn);
-            return btn;
-        };
-        auto *askBtn = mkBtn(QStringLiteral("助手"), QStringLiteral("打开 AI 助手提问小窗（并列使用）"));
-        connect(askBtn, &QToolButton::clicked, this, &MainWindow::openAssistant);
-        auto *mergeBtn = mkBtn(QStringLiteral("合并到助手"),
-                                QStringLiteral("把知识面板并入 AI 助手窗口右侧（本窗口收起）"));
-        connect(mergeBtn, &QToolButton::clicked, this,
-                [this] { setKnowledgeMerged(true); });
-        auto *minBtn = mkBtn(QStringLiteral("—"), QStringLiteral("最小化"));
-        connect(minBtn, &QToolButton::clicked, m_knowledgeWindow, &QWidget::showMinimized);
-        auto *closeBtn = mkBtn(QStringLiteral("✕"), QStringLiteral("关闭"));
-        connect(closeBtn, &QToolButton::clicked, m_knowledgeWindow, &QWidget::close);
-        m_knowledgeTitleBar->installEventFilter(this); // 拖动移动
-
-        rootLay->addWidget(m_knowledgeTitleBar);
-        auto *bodyWrap = new QWidget(m_knowledgeWindow);
-        m_knowledgeBodyLay = new QVBoxLayout(bodyWrap);
-        m_knowledgeBodyLay->setContentsMargins(6, 6, 6, 6);
-        m_knowledgeBodyLay->setSpacing(0);
-        m_knowledgeBodyLay->addWidget(m_hub); // addWidget 自动改挂父级；m_hub 此前挂在主窗口下隐藏
-        m_hub->show();
-        rootLay->addWidget(bodyWrap, 1);
-
-        // 右下角缩放柄
-        m_knowledgeGrip = new QSizeGrip(m_knowledgeWindow);
-        m_knowledgeGrip->setFixedSize(16, 16);
-        connect(m_knowledgeWindow, &QDialog::finished, this, [this](int) {
-            QSettings().setValue(QStringLiteral("knowledge/windowGeometry2"),
-                                 m_knowledgeWindow->saveGeometry());
-        });
-        Logger::instance().info(QStringLiteral("知识窗口已打开（独立于助手窗口）"));
-    } else {
-        // 复用窗口：hub 可能刚从助手拆回（无父）→ 重新放回布局
-        m_knowledgeBodyLay->addWidget(m_hub);
-        m_hub->show();
-    }
-    if (m_knowledgeGrip)
-        m_knowledgeGrip->move(m_knowledgeWindow->width() - 16, m_knowledgeWindow->height() - 16);
-    if (!m_knowledgeWindow->isVisible())
-        m_knowledgeWindow->show();
-    else
-        m_knowledgeWindow->raise();
-    m_knowledgeWindow->activateWindow();
-}
-
-// 知识面板 合并/拆分 切换（助手标题条「知识」钮 / 知识窗口「合并到助手」钮共用）：
-// merged=true → 面板从知识窗口摘出、挂进助手窗口右侧分栏（助手自动加宽、知识窗口收起）；
-// false → 拆回独立知识窗口并显示。addWidget/removeWidget 换父；幂等守卫。
-void MainWindow::setKnowledgeMerged(bool merged)
-{
-    if (merged == m_knowledgeMerged)
-        return;
-    if (merged) {
-        if (!m_assistant)
-            openAssistant(); // 确保助手浮窗存在并显示
-        m_assistant->attachKnowledge(m_hub); // 换父进助手右侧挂载点
-        if (m_knowledgeWindow)
-            m_knowledgeWindow->hide(); // 并列形态的知识窗口收起
-        m_knowledgeMerged = true;
-        Logger::instance().info(QStringLiteral("知识面板：已合并到助手窗口"));
-    } else {
-        if (m_assistant)
-            m_assistant->detachKnowledge(); // hub 摘出（无父）
-        m_knowledgeMerged = false;
-        showKnowledgeWindow(); // 放回知识窗口布局并显示（内部处理建窗/复挂）
-        Logger::instance().info(QStringLiteral("知识面板：已拆分回独立知识窗口"));
-    }
 }
 
 // 画面抓取进对话（frame 指令与回答自动嵌帧共用）：

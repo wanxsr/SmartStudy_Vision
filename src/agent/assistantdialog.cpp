@@ -74,21 +74,19 @@ AssistantDialog::AssistantDialog(QWidget *parent)
     : QDialog(parent, Qt::Window | Qt::FramelessWindowHint) // 千问式无边框小窗（自绘标题条）
 {
     setWindowTitle(QStringLiteral("AI 助手 — 知映"));
-    // 置顶悬浮（千问小窗的灵魂：浮在视频上方边看边问）；记忆用户上次选择
-    m_pinned = QSettings().value(QStringLiteral("assistant/alwaysOnTop"), true).toBool();
-    setWindowFlag(Qt::WindowStaysOnTopHint, m_pinned);
-    resize(440, 660);
-    setMinimumSize(380, 520);
+    // 左右分栏的合并单窗：右=知识五视图（主窗口构造后立即 attachKnowledge 挂入）
+    resize(1120, 640);
+    setMinimumSize(960, 560);
     const QByteArray geo = QSettings().value(QStringLiteral("assistant/windowGeometry2")).toByteArray();
     if (!geo.isEmpty())
-        restoreGeometry(geo);
+        restoreGeometry(geo); // 恢复的旧几何会被 setMinimumSize 钳到分栏可用宽度
 
     auto *rootLay = new QVBoxLayout(this);
     rootLay->setContentsMargins(0, 0, 0, 0);
     rootLay->setSpacing(0);
     rootLay->addWidget(buildTitleBar());
 
-    // 分栏体：左=对话列（常驻），右=知识面板挂载点（并列态隐藏；合并时挂入）
+    // 分栏体：左=对话列，右=知识面板挂载点（attachKnowledge 常驻挂入，无拆分态）
     auto *split = new QSplitter(Qt::Horizontal, this);
     split->setChildrenCollapsible(false);
     split->addWidget(buildChatColumn(split));
@@ -97,18 +95,10 @@ AssistantDialog::AssistantDialog(QWidget *parent)
     auto *rl = new QVBoxLayout(m_rightPlace);
     rl->setContentsMargins(4, 4, 4, 4);
     rl->setSpacing(4);
-    m_knowledgeHint = new QLabel(
-        QStringLiteral("知识面板已拆回独立知识窗口。\n点标题条「知识」重新合并到本窗口。"),
-        m_rightPlace);
-    m_knowledgeHint->setAlignment(Qt::AlignCenter);
-    m_knowledgeHint->setWordWrap(true);
-    m_knowledgeHint->setStyleSheet(QStringLiteral("color:#9E9E9E;"));
-    rl->addWidget(m_knowledgeHint, 1);
     m_knowledgeSlot = new QWidget(m_rightPlace);
     auto *sl = new QVBoxLayout(m_knowledgeSlot);
     sl->setContentsMargins(0, 0, 0, 0);
     rl->addWidget(m_knowledgeSlot, 1);
-    m_rightPlace->hide(); // 默认：并列形态，知识在独立窗口
 
     split->addWidget(m_rightPlace);
     split->setStretchFactor(0, 0);
@@ -143,7 +133,7 @@ AssistantDialog::AssistantDialog(QWidget *parent)
     render();
 }
 
-// 自绘标题条：拖动区（空白处按住移动窗口）+ 置顶 + 知识拉出/放回 + 最小化 + 关闭
+// 自绘标题条：拖动区（空白处按住移动窗口）+ 最小化 + 关闭
 QWidget *AssistantDialog::buildTitleBar()
 {
     m_titleBar = new QWidget(this);
@@ -174,27 +164,6 @@ QWidget *AssistantDialog::buildTitleBar()
         lay->addWidget(btn);
         return btn;
     };
-    m_pinBtn = mkBtn(QStringLiteral("置顶"), QStringLiteral("窗口置顶开关（悬浮在视频上方边看边问）"));
-    m_pinBtn->setCheckable(true);
-    m_pinBtn->setChecked(m_pinned);
-    connect(m_pinBtn, &QToolButton::clicked, this, [this](bool checked) {
-        m_pinned = checked;
-        QSettings().setValue(QStringLiteral("assistant/alwaysOnTop"), m_pinned);
-        // 先立标记再改窗口标志：setWindowFlag 内部经 setParent 路径会**同步**发一次
-        // 非自发 QHideEvent——标记设晚了防护完全罩不住，合并态点置顶会误拆知识面板
-        m_pinFlip = true;
-        setWindowFlag(Qt::WindowStaysOnTopHint, m_pinned);
-        hide(); // 窗口标志变更需重建原生窗口：闪一下是 Qt 的固有代价
-        show();
-        m_pinFlip = false;
-    });
-    // 知识面板合并/拆分开关（与独立知识窗口两种形态；实际搬移由主窗口执行）
-    m_kbBtn = mkBtn(QStringLiteral("知识"), QStringLiteral("合并/拆分知识面板：合并=知识视图并入本窗右侧；"
-                                                          "拆分=知识回到独立窗口"));
-    m_kbBtn->setCheckable(true);
-    connect(m_kbBtn, &QToolButton::clicked, this, [this](bool checked) {
-        emit knowledgeMergeRequested(checked);
-    });
     auto *minBtn = mkBtn(QStringLiteral("—"), QStringLiteral("最小化"));
     connect(minBtn, &QToolButton::clicked, this, &QWidget::showMinimized);
     auto *closeBtn = mkBtn(QStringLiteral("✕"), QStringLiteral("关闭"));
@@ -204,55 +173,13 @@ QWidget *AssistantDialog::buildTitleBar()
     return m_titleBar;
 }
 
-// 知识面板挂进本窗右侧（面板已由主窗口从知识窗口摘出；这里挂载并切分栏 UI）
+// 知识面板挂进本窗右侧（主窗口在构造后立即调用；常驻，无拆分路径）
 void AssistantDialog::attachKnowledge(QWidget *w)
 {
     if (!m_knowledgeSlot || !w)
         return;
     m_knowledgeSlot->layout()->addWidget(w);
     w->show();
-    m_knowledgeHint->hide();
-    m_knowledgeAttached = true;
-    applyKnowledgeAttachedUi(true);
-}
-
-// 拆分：面板交还主窗口（放回独立知识窗口）；本窗回到纯对话小窗尺寸
-void AssistantDialog::detachKnowledge()
-{
-    m_knowledgeAttached = false;
-    if (m_knowledgeSlot->layout()) {
-        while (m_knowledgeSlot->layout()->count() > 0) {
-            QLayoutItem *it = m_knowledgeSlot->layout()->takeAt(0);
-            if (it->widget())
-                it->widget()->setParent(nullptr); // 所有权交还调用方
-            delete it;
-        }
-    }
-    m_rightPlace->hide();
-    m_knowledgeHint->show();
-    applyKnowledgeAttachedUi(false);
-}
-
-// 合并/拆分状态切换的窗口级 UI：尺寸/最小值/按钮勾选/右栏显隐
-void AssistantDialog::applyKnowledgeAttachedUi(bool attached)
-{
-    if (m_kbBtn)
-        m_kbBtn->setChecked(attached);
-    if (attached) {
-        m_rightPlace->show();
-        // 合并态最小宽度无条件设置（此前只在"当前不足 960"分支里设：先拉宽再合并
-        // 仍可把窗口缩到右栏不可用）
-        setMinimumSize(960, 560);
-        if (width() < 960)
-            resize(qMax(1120, width()), qMax(640, height()));
-    } else {
-        m_rightPlace->hide();
-        if (width() > 640) {
-            setMinimumSize(380, 520);
-            resize(440, qMax(560, height()));
-        }
-    }
-    positionPanelGrip();
 }
 
 // 左侧对话列：视频状态行 + 聊天区 + 状态行 + 快捷短语 + 输入行（单一构建点，
@@ -561,11 +488,6 @@ void AssistantDialog::saveGeometry_() const
 void AssistantDialog::hideEvent(QHideEvent *event)
 {
     saveGeometry_();
-    // 合并状态下关窗：自动拆分（知识面板回独立窗口并显示，防滞留在隐藏窗里）。
-    // 两种不算真关闭的情况跳过：置顶切换的 hide/show 过程（m_pinFlip）；
-    // 最小化——最小化也发 hide 事件，拆分会凭空弹出独立知识窗口，恢复后右栏却空了。
-    if (m_knowledgeAttached && !m_pinFlip && !event->spontaneous() && !isMinimized())
-        emit knowledgeMergeRequested(false);
     QDialog::hideEvent(event);
 }
 

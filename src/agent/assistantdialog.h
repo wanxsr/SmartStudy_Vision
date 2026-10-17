@@ -1,8 +1,8 @@
-// ===== AI 助手提问浮窗（千问式无边框悬浮小窗；仅对话，与知识窗口相互独立）=====
-//        助手拆分后的「提问部分」：视频状态行/聊天区/快捷短语/输入行。
-//        标题条「知识」按钮打开知识窗口（独立窗口，与本窗互不嵌套）；
+// ===== AI 助手对话窗（千问式无边框；左=对话列，右=知识五视图，永远合并单窗）=====
+//        知识不再是独立窗口：本窗创建后由主窗口把知识面板挂进右侧（attachKnowledge），
+//        主窗口所有"打开知识"的入口都落到本窗（自动合并，无合并/拆分开关、无置顶）。
 //        对话内对知识内容的增删改查经意图指令（maintain/generate 等）由主窗口执行。
-//        无边框：自绘标题条（拖动/置顶/知识/最小化/关闭），右下角 QSizeGrip 缩放。
+//        无边框：自绘标题条（拖动/最小化/关闭），右下角 QSizeGrip 缩放。
 //        对话区：用户气泡 / 助手流式气泡 / 系统提示 / 画面缩略图嵌帧；时间戳可点。
 #ifndef ASSISTANTDIALOG_H
 #define ASSISTANTDIALOG_H
@@ -48,11 +48,8 @@ public:
     // 新对话：清空消息流与流式状态（对话历史重置经 newChatRequested 由主窗口做）
     void clearConversation();
 
-    // 知识面板合并（主窗口 setKnowledgeMerged 执行搬移；这里只挂载与切 UI 状态）
+    // 知识面板挂载（主窗口在创建本窗后立即调用，把知识五视图挂进右侧；此后常驻）
     void attachKnowledge(QWidget *w);
-    void detachKnowledge();
-    void applyKnowledgeAttachedUi(bool attached);
-    bool knowledgeAttached() const { return m_knowledgeAttached; }
 
     // 纯文本 → HTML：转义后把 [HH:MM:SS] 换成可点链接（anchor "#t=秒"）
     static QString linkifyTimestamps(const QString &plain);
@@ -67,9 +64,6 @@ signals:
     void seekRequested(qint64 ms);
     void stopRequested();    // 生成/作答中点「暂停」（主窗口中止在途请求）
     void newChatRequested(); // 「新对话」（主窗口重置意图引擎的对话历史）
-    // 知识面板合并/拆分开关（标题条「知识」钮）：merged=true 知识并入本窗右侧；
-    // false 拆回独立知识窗口。实际搬移由主窗口 setKnowledgeMerged 执行。
-    void knowledgeMergeRequested(bool merged);
 
 protected:
     bool eventFilter(QObject *watched, QEvent *event) override; // 标题条拖动移动窗口
@@ -104,18 +98,11 @@ private:
     bool m_busy = false;
     bool m_flushPending = false;
 
-    // 知识面板合并状态（merged=知识面板在本窗右侧；拆分时右栏隐藏）
-    bool m_knowledgeAttached = false;
     QWidget *m_titleBar = nullptr;
-    QToolButton *m_pinBtn = nullptr;   // 置顶悬浮开关
-    QToolButton *m_kbBtn = nullptr;    // 知识合并/拆分开关
-    QSizeGrip *m_grip = nullptr;       // 右下角拖拽缩放
-    QWidget *m_rightPlace = nullptr;   // 右侧分栏容器（拆分时隐藏）
+    QSizeGrip *m_grip = nullptr;        // 右下角拖拽缩放
+    QWidget *m_rightPlace = nullptr;    // 右侧分栏容器（知识面板常驻）
     QWidget *m_knowledgeSlot = nullptr; // 知识面板挂载点
-    QLabel *m_knowledgeHint = nullptr; // 拆分态提示
-    bool m_pinned = false;             // 置顶悬浮（记忆）
-    bool m_pinFlip = false;            // 置顶切换的 hide/show 过程标记（防误触发拆分）
-    qint64 m_stopGuardMs = 0;          // 刚点过暂停的时间戳：双击暂停的第二击不转发送
+    qint64 m_stopGuardMs = 0;           // 刚点过暂停的时间戳：双击暂停的第二击不转发送
 
     QTextBrowser *m_chat = nullptr;
     QLabel *m_video = nullptr;

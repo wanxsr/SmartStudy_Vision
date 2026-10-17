@@ -225,20 +225,13 @@ private:
     LiveSubtitleController *m_liveSub = nullptr;
     // 知识内容区（AI 助手窗口右侧，原独立知识中心窗内容）：总览 | 知识文档 两页签
     // （卡片/知识点/导图统一组稿进知识文档页；导图弹窗化；术语网已下线，2026-10-07）。
-    // 创建时挂在主窗口下保持隐藏，首次打开经 openAssistant 装入助手窗口右侧。
+    // 创建时挂在主窗口下保持隐藏，首次 openAssistant 装入助手窗口右侧（此后常驻）。
     KnowledgeHubWidget *m_hub = nullptr;
     // 子视图指针（hub 的访问器缓存）：接线方式与拆分前一致
     VideoSummaryWidget *m_summaryWidget = nullptr; // 总览（内容总结详细笔记）
     KnowledgeDocWidget *m_docWidget = nullptr;     // 知识文档页（统一组稿渲染）
     QDialog *m_mapDialog = nullptr;              // 知识地图弹窗（非模态，懒创建）
     KnowledgeMapWidget *m_mapDialogView = nullptr; // 弹窗内的思维导图页实例
-    // 知识窗口（与助手窗口可并列/合并）：m_hub 的宿主；无边框+自绘标题条，标题条互开
-    QDialog *m_knowledgeWindow = nullptr;
-    QWidget *m_knowledgeTitleBar = nullptr;      // 知识窗口标题条（拖动）
-    QSizeGrip *m_knowledgeGrip = nullptr;        // 知识窗口右下角缩放柄
-    QVBoxLayout *m_knowledgeBodyLay = nullptr;   // 知识窗口内容布局（合并/拆分时重挂 hub）
-    bool m_knowledgeMerged = false;              // 知识面板是否已合并进助手窗口
-    void setKnowledgeMerged(bool merged);        // 合并/拆分切换（搬移 m_hub）
     // 右栏「课程」页：面板下拉与堆栈（标签/静音/任务 三选一切换）
     // 知识点高级编辑弹窗（对话维护为主，弹窗做批量增删改；挂主窗口下隐藏）
     KnowledgePointsPanel *m_pointsPanel = nullptr;

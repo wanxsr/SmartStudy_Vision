@@ -21,7 +21,8 @@ void cleanupLegacySettings()
     for (const char *k : {"llm/summaryModel", "llm/detectModel", "llm/provider",
                           "whisper/cli", "whisper/model", "whisper/useVad",
                           "ui/panelExpanded", "enhance/pinVivid", "enhance/pinDenoise",
-                          "enhance/pinTone", "enhance/pinSharpen", "subtitle/engine"}) {
+                          "enhance/pinTone", "enhance/pinSharpen", "subtitle/engine",
+                          "assistant/alwaysOnTop"}) { // 助手窗已无置顶（2026-10-17 永远合并单窗）
         s.remove(QString::fromLatin1(k));
     }
 }
