@@ -28,6 +28,9 @@ class AsrEngine;
 class MindMapGenerator;
 class KeyframePicker;
 class QuizGenerator;
+namespace Remaster {
+class Pipeline;
+}
 
 class TaskManager : public QObject
 {
@@ -111,6 +114,7 @@ private:
     void proceedCards(); // 卡片管线的抓帧/OCR 就绪后：组帧便签并启动云端生成
     void beginPolish(const TaskItem &item);  // 优化字幕：分块交给 TextPolisher，按块计数推进
     void beginDenoise(const TaskItem &item); // 生成降噪音频副本（视频流复制，仅处理音轨）
+    void beginRemaster(const TaskItem &item); // 生成AI画质副本（离线重制管线：真链增强/时域/超分/插帧）
     void runPolishNext();                   // 提交下一块（GUI 线程）
     void finishTask(int id, bool ok, const QString &message,
                     const QString &resultText = QString());
@@ -160,6 +164,8 @@ private:
     QMap<qint64, QString> m_cardOcrTexts;           // 帧 OCR 文本（缓存命中+新识别合并）
     TextPolisher *m_polisher = nullptr;       // 优化字幕专用（与主窗口实时校对的实例分开）
     QProcess *m_denoiseProc = nullptr;        // 降噪音频生成进程（取消/收尾用）
+    Remaster::Pipeline *m_remasterPipe = nullptr; // AI画质副本管线（取消/收尾用）
+    int m_remasterId = -1;                    // 在跑 Remaster 任务的 id（回调守卫）
     AsrEngine *m_subEngine = nullptr;       // 正在执行的批量识别引擎（cancelTask 杀进度用）
     std::atomic<bool> m_subCancelRequested{false}; // 识别任务取消已请求（引擎入口会重置自身标志，须另记）
     // m_clipFinder 单实例复用，但它有两条线（自动识别 / 给本地检测结果起名）：

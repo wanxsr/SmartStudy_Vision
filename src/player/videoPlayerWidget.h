@@ -98,6 +98,10 @@ public:
     void applyDenoiseCopyIfActive(const QString &logicalPath); // 副本就绪后应用（任务队列回调）
     void removeDenoiseCopy(const QString &logicalPath); // 删除该视频的降噪副本（清理数据用）
     void invalidateDenoiseCopy(); // 降噪配置变更：换回原声并删除在播的旧副本（旧缓存键已失效）
+    // AI画质副本（离线重制版，开「画质增强」时优先播放它、实时增强链自动旁路防二次增强）
+    void applyRemasterCopyIfActive(const QString &logicalPath); // 副本就绪后应用（任务队列回调）
+    void removeRemasterCopy(const QString &logicalPath);        // 删除该视频的重制副本（清理数据用）
+    bool remasterCopyActive() const { return !m_remasterActiveFile.isEmpty(); }
     void setSilenceSkipEnabled(bool on);
     void setSilenceRegions(const QVector<QPair<qint64, qint64>> &ranges);
     void setBadgeText(const QString &text);
@@ -116,6 +120,12 @@ public:
     void loadEnhancePreferenceJson(const QString &json);
     QImage lastRawFrame() const { return m_lastRaw; }        // 最近原帧（设置页预览用）
     VideoFx::Options enhanceAgentOptions() const { return m_enhanceAgent.lastApplied(); } // Agent 当前参数
+    // 当前生效的四段参数（智能=Agent 快照 / 手动=滑杆值）：导出真链重制联动用
+    VideoFx::Options currentEnhanceOptions() const
+    {
+        return m_enhanceAgentMode ? m_enhanceAgent.lastApplied() : m_enhanceOpt;
+    }
+    bool enhanceEnabled() const { return m_enhanceOn; }
 
 public slots:
     bool openMedia(const QString &filePath);
@@ -223,6 +233,7 @@ private:
     // 音频降噪状态
     bool m_denoiseAudioOn = false;
     QString m_denoiseActiveFile;        // 非空 = 当前实际播放的是降噪副本
+    QString m_remasterActiveFile;       // 非空 = 当前实际播放的是 AI 画质重制副本
     qint64 m_resumePosMs = -1;          // 续播位置（openMedia 时转入 pendingRestore 恢复）
     qint64 m_restoreTarget = -1;        // 恢复校验目标（首个位置回报≈0 时补 seek 用）
     qint64 m_pendingRestorePos = -1;    // 换源后待恢复的播放位置（LoadedMedia 时生效）

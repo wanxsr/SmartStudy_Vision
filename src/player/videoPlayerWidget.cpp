@@ -6,6 +6,7 @@
 #include "processregistry.h"
 #include "silencedetector.h"
 #include "denoisepreset.h"
+#include "remaster.h"
 #include "videoenhancer.h"
 #include "videoframeview.h"
 #include "videofxworker.h"
@@ -906,8 +907,9 @@ VideoPlayerWidget::VideoPlayerWidget(QWidget *parent)
         if (img.isNull())
             return;
         m_lastRaw = img;
-        // 视频未加载不进行画质调整（理论上无帧时回调不触发，这里双保险）
-        if (m_enhanceOn && m_fxWorker && hasMedia())
+        // 视频未加载不进行画质调整（理论上无帧时回调不触发，这里双保险）。
+        // 正在播 AI 画质重制副本时旁路实时增强链（副本已是离线重制画面，再叠实时链=二次增强）
+        if (m_enhanceOn && m_fxWorker && hasMedia() && m_remasterActiveFile.isEmpty())
             m_fxWorker->submit(img, m_player ? m_player->position() : 0); // 滤镜/Agent 在后台线程执行
         else
             m_view->setImage(img);   // 未开滤镜：原帧直通，保证流畅
@@ -1232,6 +1234,17 @@ bool VideoPlayerWidget::openMedia(const QString &filePath)
             emit denoiseCopyRequested(m_logicalPath);
         }
     }
+    // 画质增强开着且已有 AI 画质重制副本（配置指纹命中）：优先播重制版
+    //（重制版画面已含增强，实时链自动旁路；降噪副本与重制副本同时存在时重制版优先——
+    //  它的画面/音轨都是重制产物。此处只查不触发生成，副本由用户在画质页/右键显式发起）
+    if (m_enhanceOn) {
+        const QString rc = Remaster::remasterCachePath(m_logicalPath);
+        if (QFileInfo::exists(rc)) {
+            actual = rc;
+            m_remasterActiveFile = rc;
+        }
+    }
+    m_loadedPath = actual; // 播的可能是副本：实际媒体路径随之（换源判定依赖它）
 
     m_player->setSource(QUrl::fromLocalFile(actual));
     m_player->play();
@@ -1576,6 +1589,14 @@ void VideoPlayerWidget::setEnhanceEnabled(bool on)
 {
     m_enhanceOn = on;
     Logger::instance().info(QStringLiteral("实时画质增强：%1").arg(on ? QStringLiteral("ON") : QStringLiteral("OFF")));
+    if (hasMedia()) {
+        if (on) {
+            // 已有 AI 画质重制副本（配置指纹命中）直接无缝换到重制版（实时链随之旁路）
+            applyRemasterCopyIfActive(m_logicalPath);
+        } else if (!m_remasterActiveFile.isEmpty()) {
+            swapPlaybackTo(m_logicalPath, m_logicalPath); // 关增强：切回原片
+        }
+    }
     applyFxConfig();
 }
 
@@ -1757,6 +1778,34 @@ void VideoPlayerWidget::removeDenoiseCopy(const QString &logicalPath)
     QFile::remove(cached + QStringLiteral(".part"));
 }
 
+// ---- AI 画质重制副本（离线重制管线产物；开「画质增强」时优先播放它） ----
+
+// 副本生成完毕（任务队列回调）：若画质增强开着且仍在播该视频 → 无缝换到重制版。
+// 换源后实时增强链自动旁路（副本已是重制画面，再叠实时链=二次增强）。
+void VideoPlayerWidget::applyRemasterCopyIfActive(const QString &logicalPath)
+{
+    if (!m_enhanceOn || logicalPath.isEmpty() || !hasMedia()
+        || m_logicalPath != logicalPath)
+        return;
+    const QString cached = Remaster::remasterCachePath(logicalPath);
+    if (QFileInfo::exists(cached) && m_loadedPath != cached) {
+        m_remasterActiveFile = cached;
+        swapPlaybackTo(cached, logicalPath);
+    }
+}
+
+// 移除课程等"彻底清理"时删除该视频的重制副本（生成耗时较长，正在生成中的 .part 不动）
+void VideoPlayerWidget::removeRemasterCopy(const QString &logicalPath)
+{
+    if (logicalPath.isEmpty())
+        return;
+    const QString cached = Remaster::remasterCachePath(logicalPath);
+    if (cached == m_remasterActiveFile || cached == m_loadedPath)
+        return; // 在播的副本不删（文件占用也删不掉），切走/关增强后由 TEMP 清理兜底
+    QFile::remove(cached);
+    QFile::remove(cached + QStringLiteral(".part"));
+}
+
 // 降噪配置（算法/强度/模型）变更：换回原声并删除在播的旧副本。
 // 旧副本的缓存键含旧配置指纹，设置已改便无法再算出旧键路径——只能靠活动文件指针清理。
 // 删除后由主窗口按新配置重新入队生成，完成后 applyDenoiseCopyIfActive 无缝换回降噪版。
@@ -1781,15 +1830,17 @@ void VideoPlayerWidget::swapPlaybackTo(const QString &actualFile, const QString 
     m_restoreTarget = -1; // 清旧武装：LoadedMedia 按 m_pendingRestorePos 重新武装
     m_loadedPath = actualFile;
     m_denoiseActiveFile = (actualFile != logicalPath) ? actualFile : QString();
+    if (actualFile == logicalPath)
+        m_remasterActiveFile.clear(); // 切回原片：重制副本活动态一并清除
     m_pendingRestorePos = pos;
     m_pendingRestorePlay = wasPlaying;
     m_endReached = false;
     m_endPaused = false;
     m_player->setSource(QUrl::fromLocalFile(actualFile));
     const bool back = (actualFile == logicalPath);
-    Logger::instance().info(back ? QStringLiteral("已切回原声：%1").arg(QFileInfo(logicalPath).fileName())
-                                 : QStringLiteral("已切换到降噪音频：%1").arg(QFileInfo(logicalPath).fileName()));
-    emit statusMessage(back ? QStringLiteral("已切回原声") : QStringLiteral("已切换到降噪音频"));
+    Logger::instance().info(back ? QStringLiteral("已切回原片：%1").arg(QFileInfo(logicalPath).fileName())
+                                 : QStringLiteral("已切换到高画质副本：%1").arg(QFileInfo(actualFile).fileName()));
+    emit statusMessage(back ? QStringLiteral("已切回原片") : QStringLiteral("已切换到高画质副本"));
 }
 
 void VideoPlayerWidget::setSilenceSkipEnabled(bool on)

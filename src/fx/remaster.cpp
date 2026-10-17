@@ -194,6 +194,15 @@ QString remasterCachePath(const QString &videoPath)
     return QDir::temp().filePath(QStringLiteral("ssv_remaster_%1.mkv").arg(key));
 }
 
+int scaleOfModel(const QString &model)
+{
+    if (model.endsWith(QStringLiteral("-x3")))
+        return 3;
+    if (model.endsWith(QStringLiteral("-x4")) || model.contains(QStringLiteral("x4plus")))
+        return 4;
+    return 2;
+}
+
 // ---- 媒体探测 ----
 
 MediaInfo probeMedia(const QString &ffmpeg, const QString &media)
@@ -229,13 +238,21 @@ Pipeline::Pipeline(QObject *parent)
 {
 }
 
-Pipeline::~Pipeline() = default;
+Pipeline::~Pipeline()
+{
+    // 工作线程 lambda 捕获 this：析构必须等它结束（否则 finished/成员访问悬垂）。
+    // stopAll/窗体关闭路径不等待直接析构时，这里兜底。
+    m_cancelled = true;
+    m_future.waitForFinished();
+}
 
 void Pipeline::start()
 {
+    if (m_future.isRunning())
+        return; // 单发：上一次还没结束（队列串行下不应发生）
     m_cancelled = false;
     const Request req = m_req;
-    (void)QtConcurrent::run([this, req]() {
+    m_future = QtConcurrent::run([this, req]() {
         m_error.clear();
         const QString ff = MediaUtils::findFfmpeg();
         if (ff.isEmpty()) {

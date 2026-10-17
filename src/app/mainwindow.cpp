@@ -1202,11 +1202,11 @@ bool MainWindow::hasActiveTaskFor(const QString &path) const
         return false;
     for (const TaskItem &t : m_taskMgr->tasks()) {
         // 实时字幕监视行、内容总结、AI 自动断点、知识点抽取、知识卡片、思维导图（只读型
-        // 操作）、降噪音频（生成期间必须能切回该视频看效果）不参与播放互斥
+        // 操作）、降噪音频、AI画质副本（生成期间必须能切回该视频看效果）不参与播放互斥
         if (t.live || t.op == TaskOp::Summary || t.op == TaskOp::AiClip
             || t.op == TaskOp::Knowledge || t.op == TaskOp::Cards || t.op == TaskOp::Denoise
             || t.op == TaskOp::MindMap || t.op == TaskOp::Keyframes
-            || t.op == TaskOp::Quiz)
+            || t.op == TaskOp::Quiz || t.op == TaskOp::Remaster)
             continue;
         if (t.path == path
             && (t.state == TaskState::Queued || t.state == TaskState::Running))
@@ -1296,6 +1296,19 @@ void MainWindow::onBatchTaskCompleted(int id, const QString &path, TaskOp op, bo
         else
             showStatusMessage(QStringLiteral("音频降噪处理失败，继续播放原声"), 5000);
         Logger::instance().info(QStringLiteral("生成降噪音频%1：%2 — %3")
+                                    .arg(ok ? QStringLiteral("完成") : QStringLiteral("失败"))
+                                    .arg(name, message));
+        return;
+    }
+    if (op == TaskOp::Remaster) {
+        // AI画质副本就绪：若画质增强开着且仍在播该视频 → 无缝换到重制版（实时链旁路）
+        if (ok && action(QStringLiteral("toggle.enhance"))->isChecked())
+            m_playerWidget->applyRemasterCopyIfActive(path);
+        else if (ok)
+            showStatusMessage(QStringLiteral("AI画质副本已生成，开启「画质增强」后自动使用"), 6000);
+        else
+            showStatusMessage(QStringLiteral("AI画质副本生成失败：%1").arg(message), 8000);
+        Logger::instance().info(QStringLiteral("生成AI画质副本%1：%2 — %3")
                                     .arg(ok ? QStringLiteral("完成") : QStringLiteral("失败"))
                                     .arg(name, message));
         return;
@@ -1424,6 +1437,13 @@ void MainWindow::exportVideo()
     dlg.setEnhanceChainProvider([this, path]() {
         return path == m_playerWidget->currentFilePath() ? m_playerWidget->enhanceFfmpegChain()
                                                          : QString();
+    });
+    // 真链参数（勾「画质增强」时走 Remaster 管线，OpenCV 全分辨率逐帧所见即所得）：
+    // 同样仅当前播放视频提供快照；导出别的视频时由管线内 Agent 全片自动调参
+    dlg.setEnhanceParamsProvider([this, path]() {
+        return path == m_playerWidget->currentFilePath()
+                   ? m_playerWidget->currentEnhanceOptions()
+                   : VideoFx::Options{};
     });
     dlg.exec();
 }
@@ -2333,6 +2353,7 @@ void MainWindow::purgeVideoData(const QString &path)
     HistoryStore::instance().removeRecord(path); // 观看历史（续播位置/播放次数）
     AsrHelpers::removeCachedWav(path);           // 整片识别用的音频缓存
     m_playerWidget->removeDenoiseCopy(path);     // 音频降噪副本
+    m_playerWidget->removeRemasterCopy(path);    // AI画质重制副本
     m_assistChain.remove(path); // 助手链式续跑（该视频不会有字幕完成事件了，防残留）
 
     // 最近播放菜单（QSettings 独立列表）
@@ -2462,6 +2483,18 @@ void MainWindow::handleCourseAction(const QString &path, const QString &op)
         showStatusMessage(QStringLiteral("已开启画质增强（作用于当前播放画面）"), 4000);
         Logger::instance().info(QStringLiteral("课程操作[enhance] 开启实时画质增强：%1")
                                     .arg(QFileInfo(path).fileName()));
+    } else if (op == QStringLiteral("remaster")) {
+        // AI画质副本：按设置页「画质」区的管线配置生成重制副本（真链增强+时域，
+        // 可选超分/插帧），完成后开启「画质增强」即可自动播放重制版
+        QStringList sel = m_courseList->selectedPaths();
+        if (sel.isEmpty())
+            sel << path; // 右键单项且不在选区：处理被点中的那个
+        const int n = enqueueTasks(sel, TaskOp::Remaster,
+                                   action(QStringLiteral("toggle.denoise"))->isChecked()
+                                       ? QStringLiteral("denoise")
+                                       : QString());
+        showStatusMessage(QStringLiteral("已加入 %1 个AI画质副本生成任务（进度见任务队列）").arg(n),
+                          5000);
     } else {
         Logger::instance().info(QStringLiteral("未识别的课程操作[%1]：%2").arg(op, path));
     }

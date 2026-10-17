@@ -30,6 +30,7 @@
 #include <QPushButton>
 #include <QRadioButton>
 #include <QRegularExpression>
+#include <QSettings>
 #include <QTimeEdit>
 #include <QVBoxLayout>
 #include <QtConcurrent>
@@ -298,13 +299,18 @@ ExportDialog::ExportDialog(const QString &srcPath, qint64 durationMs, QWidget *p
     // ---- 处理选项 ----
     auto *optBox = new QGroupBox(QStringLiteral("处理选项"), this);
     auto *olay = new QVBoxLayout(optBox);
-    m_enhance = new QCheckBox(QStringLiteral("画质增强（提高饱和度 / 对比度）"), optBox);
+    m_enhance = new QCheckBox(QStringLiteral("画质增强（OpenCV 真链重制，与播放所见一致）"), optBox);
     m_denoise = new QCheckBox(QStringLiteral("降噪（音频降噪，抑制背景噪声）"), optBox);
     m_skipSilence = new QCheckBox(QStringLiteral("跳过静音段（按静音分析结果裁剪）"), optBox);
     m_burnSub = new QCheckBox(QStringLiteral("烧录字幕（把已有字幕写进画面）"), optBox);
-    m_enhance->setToolTip(QStringLiteral("与播放器「画质增强」效果一致"));
-    m_denoise->setToolTip(QStringLiteral("对音轨做降噪处理（算法与强度在 设置→通用→音频降噪），画面保持原样；"
-                                         "播放器工具栏的「降噪」同样只处理声音"));
+    m_srCheck = new QCheckBox(QStringLiteral("AI 超分（Real-ESRGAN 放大重细节，较慢）"), optBox);
+    m_interpCheck = new QCheckBox(QStringLiteral("AI 插帧（RIFE 补帧顺滑化，较慢）"), optBox);
+    m_enhance->setToolTip(QStringLiteral("OpenCV 全分辨率逐帧重制（真链：软肩/CLAHE/运动自适应全保留），"
+                                         "叠加时域降噪；效果与播放器所见一致且强于旧版滤镜串导出"));
+    m_denoise->setToolTip(QStringLiteral("对音轨做降噪处理（算法与强度在 设置→通用→音频降噪），"
+                                         "勾「画质增强」时降噪音轨直接进重制副本"));
+    m_srCheck->setToolTip(QStringLiteral("用 tools/realesrgan 的本地 Vulkan 模型放大画面（模型/倍率在 设置→画质）"));
+    m_interpCheck->setToolTip(QStringLiteral("用 tools/rife 的本地 Vulkan 模型补帧到目标帧率（设置→画质）"));
     if (!m_hasRanges) {
         m_skipSilence->setEnabled(false);
         m_skipSilence->setToolTip(QStringLiteral("当前视频还没有静音分析结果，请先在「静音分析」中分析"));
@@ -313,10 +319,20 @@ ExportDialog::ExportDialog(const QString &srcPath, qint64 durationMs, QWidget *p
         m_burnSub->setEnabled(false);
         m_burnSub->setToolTip(QStringLiteral("当前视频还没有字幕，请先生成或导入字幕"));
     }
+    if (Remaster::locateRealesrgan().isEmpty()) {
+        m_srCheck->setEnabled(false);
+        m_srCheck->setToolTip(QStringLiteral("未找到 tools/realesrgan（realesrgan-ncnn-vulkan），超分不可用"));
+    }
+    if (Remaster::locateRife().isEmpty()) {
+        m_interpCheck->setEnabled(false);
+        m_interpCheck->setToolTip(QStringLiteral("未找到 tools/rife（rife-ncnn-vulkan），插帧不可用"));
+    }
     olay->addWidget(m_enhance);
     olay->addWidget(m_denoise);
     olay->addWidget(m_skipSilence);
     olay->addWidget(m_burnSub);
+    olay->addWidget(m_srCheck);
+    olay->addWidget(m_interpCheck);
     lay->addWidget(optBox);
 
     m_hint = new QLabel(
@@ -427,6 +443,8 @@ ExportDialog::ExportDialog(const QString &srcPath, qint64 durationMs, QWidget *p
         m_cancelled = true;
         if (m_proc)
             m_proc->kill();
+        if (m_pipe)
+            m_pipe->cancel(); // 管线取消是异步的：finished 回调里并入状态机收尾
         m_cancel->setEnabled(false);
         m_status->setText(QStringLiteral("正在取消…"));
     });
@@ -435,7 +453,7 @@ ExportDialog::ExportDialog(const QString &srcPath, qint64 durationMs, QWidget *p
 // 导出进行中不允许关窗：exec 返回即析构栈对象——会杀 ffmpeg、残留临时目录与半截输出
 void ExportDialog::closeEvent(QCloseEvent *event)
 {
-    if (m_proc) {
+    if (m_proc || m_pipe) {
         event->ignore();
         m_status->setText(QStringLiteral("导出进行中——请先点「取消」再关闭"));
         return;
@@ -446,7 +464,7 @@ void ExportDialog::closeEvent(QCloseEvent *event)
 // Esc 走 reject：同样拦住"进行中"的静默中止
 void ExportDialog::reject()
 {
-    if (m_proc) {
+    if (m_proc || m_pipe) {
         m_status->setText(QStringLiteral("导出进行中——请先点「取消」再关闭"));
         return;
     }
@@ -743,11 +761,17 @@ void ExportDialog::buildPlans()
     }
 
     // ---- 阶段二：最终写出 ----
+    // 三条路：① 勾了画质增强/AI超分/AI插帧 → Remaster 管线（OpenCV 真链逐帧 + 可选 AI 段，
+    //   NVENC 编码，所见即所得）；② 普通 ffmpeg 重编码/复制（旧路径不变）。
     // 视频滤镜非空才重编码视频；只有音频滤镜时视频流直接复制（快且无损）。
     // 注意 -vf 绝不能带空串：ffmpeg 会报 "No filters specified"（自定义时间段必失败的老 bug）。
+    const bool usePipe = m_enhance->isChecked()
+                         || (m_srCheck && m_srCheck->isChecked())
+                         || (m_interpCheck && m_interpCheck->isChecked());
     const bool needsRangeCut = custom && !remove;
-    const bool plainCopy = vf.isEmpty() && af.isEmpty() && !needsRangeCut;
+    const bool plainCopy = !usePipe && vf.isEmpty() && af.isEmpty() && !needsRangeCut;
 
+    // 旧 ffmpeg 路径（未勾增强/AI段）与兼容回退共用的参数构造
     auto encodeArgs = [this, &vf, &af, startMs, endMs](const QString &src, bool withRange,
                                                        bool forceReencode) -> QStringList {
         QStringList a{QStringLiteral("-y")};
@@ -783,7 +807,53 @@ void ExportDialog::buildPlans()
     };
 
     Plan fin;
-    if (plainCopy) {
+    if (usePipe) {
+        // ---- 管线最终步：请求在 buildPlans 组装好，startNext→startPipelineStep 执行 ----
+        fin.pipeline = true;
+        m_pipeReq = Remaster::Request();
+        m_pipeReq.sourcePath = mergeSrc;
+        m_pipeReq.outputPath = m_out;
+        if (needsRangeCut) {
+            m_pipeReq.startSec = startMs / 1000.0;
+            m_pipeReq.endSec = endMs / 1000.0;
+        }
+        m_pipeReq.enhance = m_enhance->isChecked();
+        if (m_pipeReq.enhance) {
+            if (m_enhanceParamsProvider && m_enhanceParamsProvider().anyOn()) {
+                m_pipeReq.fx = m_enhanceParamsProvider(); // 播放器当前生效参数（所见即所得）
+            } else {
+                m_pipeReq.fxAgentDriven = true; // 无可用参数：管线内 Agent 全片自动调参
+            }
+            m_pipeReq.temporalDenoise = AppSettings::remasterTemporalOn();
+            m_pipeReq.temporalStrength = AppSettings::remasterTemporalStrength() / 100.0;
+        }
+        if (m_srCheck && m_srCheck->isChecked()) {
+            m_pipeReq.superres = true;
+            m_pipeReq.srModel = AppSettings::remasterSrModel();
+            m_pipeReq.srScale = Remaster::scaleOfModel(m_pipeReq.srModel);
+            m_pipeReq.srTile = AppSettings::remasterSrTile();
+        }
+        if (m_interpCheck && m_interpCheck->isChecked()) {
+            m_pipeReq.interp = true;
+            m_pipeReq.interpFps = AppSettings::remasterInterpFps();
+        }
+        m_pipeReq.encodeVf = vf.join(QLatin1Char(',')); // 烧录字幕等画面滤镜落在编码侧
+        m_pipeReq.encodeAf = af.join(QLatin1Char(',')); // 音频降噪链
+        m_pipeReq.nvenc = true;
+        fin.label = QStringLiteral("真链重制输出%1%2")
+                        .arg(m_pipeReq.superres ? QStringLiteral("+AI超分") : QString(),
+                             m_pipeReq.interp ? QStringLiteral("+AI插帧") : QString());
+        m_log->appendPlainText(
+            QStringLiteral("重制方式：OpenCV 真链逐帧%1%2%3（编码：%4）")
+                .arg(m_pipeReq.enhance ? QStringLiteral(" + 增强/时域") : QString())
+                .arg(m_pipeReq.superres ? QStringLiteral(" + 超分x%1").arg(m_pipeReq.srScale)
+                                        : QString())
+                .arg(m_pipeReq.interp
+                         ? QStringLiteral(" + 插帧@%1").arg(m_pipeReq.interpFps, 0, 'f', 0)
+                         : QString())
+                .arg(Remaster::nvencAvailable() ? QStringLiteral("NVENC")
+                                                : QStringLiteral("libx264（NVENC 不可用）")));
+    } else if (plainCopy) {
         fin.args = {QStringLiteral("-y"), QStringLiteral("-i"), mergeSrc,
                     QStringLiteral("-c"), QStringLiteral("copy"),
                     QStringLiteral("-movflags"), QStringLiteral("+faststart"), m_out};
@@ -859,6 +929,12 @@ void ExportDialog::startNext()
     //（此前任意一步失败就无条件删 m_out，会误删上一次成功导出的成片——红队复审 2026-10-14）
     m_outTouched = (m_step == m_plans.size() - 1);
 
+    // 管线步骤（真链增强/AI超分/插帧）：不走 ffmpeg QProcess，交给重制管线
+    if (p.pipeline) {
+        startPipelineStep();
+        return;
+    }
+
     // 注意 prepend 是"后插的排前面"：依次 prepend(-progress/pipe:1/-hide_banner) 会得到
     // "pipe:1 -progress" 的错序，ffmpeg 把 pipe:1 当输入文件而报错——必须按正确顺序拼接
     QStringList args;
@@ -918,6 +994,39 @@ void ExportDialog::startNext()
     if (!m_proc)
         return;
     ProcessRegistry::add(m_proc);
+}
+
+// 管线步骤：真链增强/AI超分/插帧的离线重制。进度并入步骤状态机；
+// 失败经 onFinished(-22) 走统一的兼容回退分支（近似滤镜链重编码兜底）。
+void ExportDialog::startPipelineStep()
+{
+    if (m_pipe) {
+        m_pipe->deleteLater();
+        m_pipe = nullptr;
+    }
+    m_pipe = new Remaster::Pipeline(this);
+    connect(m_pipe, &Remaster::Pipeline::progress, this, [this](int pct, const QString &stage) {
+        if (m_step >= m_plans.size())
+            return;
+        const qint64 w = m_plans.at(m_step).weightMs;
+        m_status->setText(QStringLiteral("%1 … %2%").arg(stage).arg(qBound(0, pct, 100)));
+        if (pct > 0)
+            m_outWriteSeen = true; // 管线已开写 .part（removeTouchedOutput 判据）
+        if (m_totalMs > 0 && w > 0)
+            m_progress->setValue(int((m_doneMs + w * qBound(0, pct, 100) / 100.0) * 100.0
+                                         / m_totalMs
+                                     + 0.5));
+    });
+    connect(m_pipe, &Remaster::Pipeline::finished, this, [this](bool ok, const QString &err) {
+        if (m_pipe) {
+            m_pipe->deleteLater();
+            m_pipe = nullptr;
+        }
+        m_errBuf = err.toUtf8();
+        onFinished(ok ? 0 : -22); // 成败都并入步骤状态机（失败→兼容回退）
+    });
+    m_pipe->setRequest(m_pipeReq);
+    m_pipe->start();
 }
 
 // 仅当 ffmpeg 本次确实写过目标文件才删半截输出。判据（任一即删）：

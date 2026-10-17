@@ -2,6 +2,7 @@
 
 #include "fontlibrary.h"
 #include "llmutils.h"
+#include "remaster.h"
 #include "uihelpers.h"
 
 #include <QCheckBox>
@@ -13,6 +14,7 @@
 #include <QFileInfo>
 #include <QFormLayout>
 #include <QFrame>
+#include <QGridLayout>
 #include <QGroupBox>
 #include <QHBoxLayout>
 #include <QHeaderView>
@@ -334,6 +336,17 @@ QString enhanceMode()
                ? QStringLiteral("manual")
                : QStringLiteral("agent");
 }
+
+// ---- AI 画质副本 / 真链导出（Remaster 管线；键同时参与副本缓存指纹）----
+bool remasterTemporalOn() { QSettings s; return s.value(QStringLiteral("remaster/temporalOn"), true).toBool(); }
+int remasterTemporalStrength() { QSettings s; return s.value(QStringLiteral("remaster/temporalStrength"), 35).toInt(); }
+bool remasterDeband() { QSettings s; return s.value(QStringLiteral("remaster/deband"), false).toBool(); }
+bool remasterDeblock() { QSettings s; return s.value(QStringLiteral("remaster/deblock"), false).toBool(); }
+bool remasterSrOn() { QSettings s; return s.value(QStringLiteral("remaster/srOn"), false).toBool(); }
+QString remasterSrModel() { QSettings s; return s.value(QStringLiteral("remaster/srModel"), QStringLiteral("realesr-animevideov3-x2")).toString(); }
+int remasterSrTile() { QSettings s; return s.value(QStringLiteral("remaster/srTile"), 0).toInt(); }
+bool remasterInterpOn() { QSettings s; return s.value(QStringLiteral("remaster/interpOn"), false).toBool(); }
+double remasterInterpFps() { QSettings s; return s.value(QStringLiteral("remaster/interpFps"), 60.0).toDouble(); }
 
 } // namespace AppSettings
 
@@ -1012,13 +1025,95 @@ QWidget *SettingsDialog::makeEnhancePage()
     });
     form->addRow(QStringLiteral("手动干预"), autoBtn);
 
+    // ---- AI 画质副本 / 真链导出（Remaster 管线：导出勾「画质增强」与「生成AI画质副本」共用）----
+    auto *rmBox = new QGroupBox(QStringLiteral("AI 画质副本 / 真链导出（离线重制管线）"), w);
+    auto *rmGrid = new QGridLayout(rmBox);
+    int rmRow = 0;
+    m_rmTemporalChk = new QCheckBox(QStringLiteral("时域降噪（静止画面多帧平均去噪斑，运动区自动跟随）"), rmBox);
+    m_rmTemporalChk->setChecked(AppSettings::remasterTemporalOn());
+    m_rmTemporalChk->setToolTip(QStringLiteral("离线专属：播放端为保实时只做空域降噪；"
+                                               "副本/导出按帧序列平均，干净度更高且不拖影"));
+    rmGrid->addWidget(m_rmTemporalChk, rmRow++, 0, 1, 3);
+    rmGrid->addWidget(new QLabel(QStringLiteral("时域降噪强度"), rmBox), rmRow, 0);
+    m_rmTemporalSpin = new QSpinBox(rmBox);
+    m_rmTemporalSpin->setRange(0, 100);
+    m_rmTemporalSpin->setValue(AppSettings::remasterTemporalStrength());
+    m_rmTemporalSpin->setFixedWidth(64);
+    m_rmTemporalSpin->setStyleSheet(QStringLiteral("QSpinBox{padding:1px 2px;}"));
+    rmGrid->addWidget(m_rmTemporalSpin, rmRow, 1);
+    ++rmRow;
+    m_rmDebandChk = new QCheckBox(QStringLiteral("去色带（天空/渐变区的色阶断裂，HEVC 低码率源常见）"), rmBox);
+    m_rmDebandChk->setChecked(AppSettings::remasterDeband());
+    rmGrid->addWidget(m_rmDebandChk, rmRow++, 0, 1, 3);
+    m_rmDeblockChk = new QCheckBox(QStringLiteral("去块（低码率压缩块缘，画质差的老录屏适用）"), rmBox);
+    m_rmDeblockChk->setChecked(AppSettings::remasterDeblock());
+    rmGrid->addWidget(m_rmDeblockChk, rmRow++, 0, 1, 3);
+    m_rmSrChk = new QCheckBox(QStringLiteral("AI 超分（Real-ESRGAN，画面放大重细节）"), rmBox);
+    m_rmSrChk->setChecked(AppSettings::remasterSrOn());
+    rmGrid->addWidget(m_rmSrChk, rmRow, 0, 1, 3);
+    ++rmRow;
+    rmGrid->addWidget(new QLabel(QStringLiteral("超分模型"), rmBox), rmRow, 0);
+    m_rmSrModel = new QComboBox(rmBox);
+    m_rmSrModel->addItem(QStringLiteral("realesr-animevideov3-x2（视频模型·快·2倍）"),
+                         QStringLiteral("realesr-animevideov3-x2"));
+    m_rmSrModel->addItem(QStringLiteral("realesr-animevideov3-x3（视频模型·快·3倍）"),
+                         QStringLiteral("realesr-animevideov3-x3"));
+    m_rmSrModel->addItem(QStringLiteral("realesr-animevideov3-x4（视频模型·快·4倍）"),
+                         QStringLiteral("realesr-animevideov3-x4"));
+    m_rmSrModel->addItem(QStringLiteral("realesrgan-x4plus（通用照片模型·慢·4倍）"),
+                         QStringLiteral("realesrgan-x4plus"));
+    m_rmSrModel->setCurrentIndex(qMax(0, m_rmSrModel->findData(AppSettings::remasterSrModel())));
+    rmGrid->addWidget(m_rmSrModel, rmRow, 1, 1, 2);
+    ++rmRow;
+    rmGrid->addWidget(new QLabel(QStringLiteral("超分显存分块"), rmBox), rmRow, 0);
+    m_rmSrTile = new QComboBox(rmBox);
+    m_rmSrTile->addItem(QStringLiteral("自动"), 0);
+    m_rmSrTile->addItem(QStringLiteral("256（显存紧张/游戏同开）"), 256);
+    m_rmSrTile->addItem(QStringLiteral("384"), 384);
+    m_rmSrTile->addItem(QStringLiteral("512"), 512);
+    m_rmSrTile->setCurrentIndex(qMax(0, m_rmSrTile->findData(AppSettings::remasterSrTile())));
+    rmGrid->addWidget(m_rmSrTile, rmRow, 1, 1, 2);
+    ++rmRow;
+    m_rmInterpChk = new QCheckBox(QStringLiteral("AI 插帧（RIFE 补帧，低帧率录屏顺滑化）"), rmBox);
+    m_rmInterpChk->setChecked(AppSettings::remasterInterpOn());
+    rmGrid->addWidget(m_rmInterpChk, rmRow, 0, 1, 3);
+    ++rmRow;
+    rmGrid->addWidget(new QLabel(QStringLiteral("目标帧率"), rmBox), rmRow, 0);
+    m_rmInterpFps = new QComboBox(rmBox);
+    m_rmInterpFps->addItem(QStringLiteral("48"), 48.0);
+    m_rmInterpFps->addItem(QStringLiteral("60"), 60.0);
+    m_rmInterpFps->addItem(QStringLiteral("120"), 120.0);
+    const double wantFps = AppSettings::remasterInterpFps();
+    int fpsIdx = m_rmInterpFps->findData(wantFps);
+    if (fpsIdx < 0)
+        fpsIdx = 1;
+    m_rmInterpFps->setCurrentIndex(fpsIdx);
+    rmGrid->addWidget(m_rmInterpFps, rmRow, 1, 1, 2);
+    ++rmRow;
+    if (Remaster::locateRealesrgan().isEmpty() || Remaster::locateRife().isEmpty()) {
+        auto *miss = new QLabel(
+            QStringLiteral("提示：%1%2 未找到，对应 AI 段不可用（可从 GitHub 下载 ncnn-vulkan "
+                           "预编译包放到 tools/ 下）")
+                .arg(Remaster::locateRealesrgan().isEmpty()
+                         ? QStringLiteral("tools/realesrgan")
+                         : QString(),
+                     Remaster::locateRife().isEmpty() ? QStringLiteral("、tools/rife") : QString()),
+            rmBox);
+        miss->setWordWrap(true);
+        miss->setStyleSheet(QStringLiteral("color:#FFB020;"));
+        rmGrid->addWidget(miss, rmRow++, 0, 1, 3);
+    }
+    form->addRow(QStringLiteral(""), rmBox);
+
     auto *tip = new QLabel(
         QStringLiteral("工具栏「画质增强」为总开关。智能 Agent 模式：每帧自动分析亮度/对比度/"
                        "锐度/噪点/饱和度，评估稳定后锁定参数，场景切换或手动调参会重新评估；"
                        "AI 自动标签/手动断点标注的重点片段内会用更激进的参数。"
                        "强度含义（0~100）：色彩 40 ≈ 对比度×1.10+饱和度×1.20，亮度 50 ≈ Gamma 0.83 提亮暗部，"
                        "锐化 50 ≈ unsharp 量 0.50，降噪 50 ≈ 引导滤波混合 65%；0 = 该段不调整。"
-                       "手动模式：本页四段滑杆直接控制，顺序固定 色彩→降噪→亮度→锐化。"),
+                       "手动模式：本页四段滑杆直接控制，顺序固定 色彩→降噪→亮度→锐化。"
+                       "「AI 画质副本」按上面的管线设置生成高画质副本（课程列表右键或下方按钮发起），"
+                       "完成后开启「画质增强」自动播放重制版。"),
         w);
     tip->setWordWrap(true);
     form->addRow(QStringLiteral(""), tip);
@@ -1319,6 +1414,25 @@ void SettingsDialog::save()
                m_enSharpenChk && m_enSharpenChk->isChecked());
     s.setValue(QStringLiteral("enhance/sharpenStrength"),
                m_enSharpenSpin ? m_enSharpenSpin->value() : 50);
+    // AI 画质副本 / 真链导出（这些键参与副本缓存指纹：改动后旧副本自动失效、需重新生成）
+    s.setValue(QStringLiteral("remaster/temporalOn"),
+               m_rmTemporalChk && m_rmTemporalChk->isChecked());
+    s.setValue(QStringLiteral("remaster/temporalStrength"),
+               m_rmTemporalSpin ? m_rmTemporalSpin->value() : 35);
+    s.setValue(QStringLiteral("remaster/deband"),
+               m_rmDebandChk && m_rmDebandChk->isChecked());
+    s.setValue(QStringLiteral("remaster/deblock"),
+               m_rmDeblockChk && m_rmDeblockChk->isChecked());
+    s.setValue(QStringLiteral("remaster/srOn"), m_rmSrChk && m_rmSrChk->isChecked());
+    s.setValue(QStringLiteral("remaster/srModel"),
+               m_rmSrModel ? m_rmSrModel->currentData().toString()
+                           : QStringLiteral("realesr-animevideov3-x2"));
+    s.setValue(QStringLiteral("remaster/srTile"),
+               m_rmSrTile ? m_rmSrTile->currentData().toInt() : 0);
+    s.setValue(QStringLiteral("remaster/interpOn"),
+               m_rmInterpChk && m_rmInterpChk->isChecked());
+    s.setValue(QStringLiteral("remaster/interpFps"),
+               m_rmInterpFps ? m_rmInterpFps->currentData().toDouble() : 60.0);
     // 增强模式 + 手动干预：智能模式下滑杆为「微调」语义——跟随回写的值不算用户修改；
     // 只有用户真正动过滑杆（m_followAgent=false）时，保存才把差异交给主窗口换算成偏移
     // 下发（设置页不直接持有 Agent，偏移计算在 MainWindow::applyEnhanceSettings 做）

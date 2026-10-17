@@ -44,7 +44,12 @@ enum class TaskOp
     // Quiz 为"生成型"任务（自测题）：按整片字幕+卡片标题出问答式自测题，结果进
     // doc_assets 表（知识文档「自测题」节，Obsidian 折叠答案 callout）。
     // 只读型，不参与播放互斥
-    Quiz // 生成自测题
+    Quiz, // 生成自测题
+    // Remaster 为"处理型"任务（AI画质副本）：离线重制管线（OpenCV 真链增强+时域降噪，
+    // 可选 RIFE 插帧 / Real-ESRGAN 超分）生成临时目录的高画质副本，完成后播放器
+    // 无缝换源。产物按配置指纹缓存（同 Denoise 副本语义）。只读源文件，
+    // 不参与"队列任务阻塞播放"互斥（生成期间要能切回该视频）
+    Remaster // 生成AI画质副本
 };
 
 inline QString taskOpName(TaskOp op)
@@ -74,6 +79,8 @@ inline QString taskOpName(TaskOp op)
         return QStringLiteral("挑选关键画面");
     case TaskOp::Quiz:
         return QStringLiteral("生成自测题");
+    case TaskOp::Remaster:
+        return QStringLiteral("生成AI画质副本");
     }
     return QString();
 }
@@ -82,7 +89,7 @@ inline QString taskOpName(TaskOp op)
 inline bool isBatchOp(TaskOp op)
 {
     return op == TaskOp::Subtitle || op == TaskOp::Clip || op == TaskOp::Silence
-           || op == TaskOp::Polish || op == TaskOp::Denoise;
+           || op == TaskOp::Polish || op == TaskOp::Denoise || op == TaskOp::Remaster;
 }
 
 // 完成后是否仍允许再次入队。
@@ -98,11 +105,14 @@ inline bool isBatchOp(TaskOp op)
 //    挡住会让卡片管线刷新出来的知识点补跑失效。
 //  · 生成思维导图：总结/知识点/卡片更新后导图即过时，需可重跑刷新（整行替换语义），
 //    挡住会让知识页的「生成导图」按钮失效。
+//  · 生成AI画质副本：幂等的缓存生成（配置指纹命中则秒完成，同降噪副本），且
+//    设置一变缓存键即变必须允许重跑，挡住会让画质页的「生成副本」按钮失效。
 inline bool repeatableAfterDone(TaskOp op)
 {
     return op == TaskOp::Clip || op == TaskOp::AiClip || op == TaskOp::Summary
            || op == TaskOp::Denoise || op == TaskOp::Cards || op == TaskOp::Knowledge
-           || op == TaskOp::MindMap || op == TaskOp::Keyframes || op == TaskOp::Quiz;
+           || op == TaskOp::MindMap || op == TaskOp::Keyframes || op == TaskOp::Quiz
+           || op == TaskOp::Remaster;
 }
 
 // addTasks 的入队结果：added 为实际入队条数；pending/completed 为被跳过的原因计数

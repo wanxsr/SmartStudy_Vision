@@ -11,6 +11,7 @@
 #ifndef REMASTER_H
 #define REMASTER_H
 
+#include <QFuture>
 #include <QImage>
 #include <QObject>
 #include <QString>
@@ -35,6 +36,10 @@ bool nvencAvailable();
 // 副本缓存路径：%TEMP%/ssv_remaster_<键>.mkv；键=路径+大小+mtime+配置指纹。
 // 配置（增强参数/时域/去色带/超分/插帧）一变键即变，旧副本天然失效（与降噪副本同约定）。
 QString remasterCachePath(const QString &videoPath);
+
+// 从完整模型名推断实际放大倍率（-x2/-x3/-x4 后缀或 x4plus 系固定 4，默认 2）。
+// 供输出分辨率计算（管线 -s 与调用方预估一致）。
+int scaleOfModel(const QString &model);
 
 // 一个重制请求
 struct Request
@@ -118,6 +123,7 @@ private:
     double m_outFps = 25.0;      // 最终输出帧率（插帧后）
     qint64 m_totalOutFrames = 0;
     qint64 m_doneOutFrames = 0;
+    QFuture<void> m_future;      // 工作线程句柄：析构时置取消并等待，防 this 悬垂
 };
 
 } // namespace Remaster

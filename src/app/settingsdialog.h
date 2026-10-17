@@ -63,6 +63,13 @@ bool enhanceDenoiseOn(); int enhanceDenoiseStrength(); // 双边降噪(半分辨
 bool enhanceToneOn();    int enhanceToneStrength();    // 亮度(CLAHE+Gamma)
 bool enhanceSharpenOn(); int enhanceSharpenStrength(); // 锐化(unsharp)
 QString enhanceMode();   // 增强模式: "agent"(默认, 画质Agent自动调参) / "manual"(滑杆直控)
+
+// AI 画质副本 / 真链导出（Remaster 管线）：这些键同时参与副本缓存指纹（改动即失效重建）
+bool remasterTemporalOn();     int remasterTemporalStrength(); // 时域降噪(0~100，副本默认开)
+bool remasterDeband();         bool remasterDeblock();         // 去色带/去块（编码侧软滤镜）
+bool remasterSrOn();           QString remasterSrModel();      // AI 超分开关与完整模型名
+int  remasterSrTile();                                         // ncnn tile(0=auto，显存紧张用 256)
+bool remasterInterpOn();       double remasterInterpFps();     // AI 插帧开关与目标帧率
 }
 
 // 快捷键表一行
@@ -194,6 +201,16 @@ private:
     bool m_autoRestore = false; // 「恢复全自动」被点击
     bool m_stageTouched[4] = { false, false, false, false }; // 各段是否被用户改过
     void updateFollowHint();
+    // AI 画质副本 / 真链导出（Remaster 管线）
+    QCheckBox *m_rmTemporalChk = nullptr;
+    QSpinBox *m_rmTemporalSpin = nullptr;
+    QCheckBox *m_rmDebandChk = nullptr;
+    QCheckBox *m_rmDeblockChk = nullptr;
+    QCheckBox *m_rmSrChk = nullptr;
+    QComboBox *m_rmSrModel = nullptr;
+    QComboBox *m_rmSrTile = nullptr;
+    QCheckBox *m_rmInterpChk = nullptr;
+    QComboBox *m_rmInterpFps = nullptr;
     // 知识卡片（Obsidian 导出）
     QLineEdit *m_vaultEdit = nullptr;   // Vault 目录
     bool m_autoExportCards = false;     // 生成卡片后自动导出

@@ -9,6 +9,7 @@
 #include "clipstore.h"
 #include "mediautils.h"
 #include "denoisepreset.h"
+#include "remaster.h"
 #include "framegrabber.h"
 #include "frameocr.h"
 #include "historystore.h"
@@ -232,6 +233,8 @@ void TaskManager::stopAll()
         m_denoiseProc->deleteLater();
         m_denoiseProc = nullptr;
     }
+    if (m_remasterPipe)
+        m_remasterPipe->cancel(); // 析构链在 TaskManager 销毁时等待工作线程自然结束
     abortRest();
 }
 
@@ -428,6 +431,9 @@ void TaskManager::runTask(int id)
         break;
     case TaskOp::Denoise:
         beginDenoise(item);
+        break;
+    case TaskOp::Remaster:
+        beginRemaster(item);
         break;
     case TaskOp::Knowledge:
         beginKnowledge(item);
@@ -1556,6 +1562,12 @@ void TaskManager::cancelTask(int id)
                       + QStringLiteral(".part"));
         finishCancelled(id, QStringLiteral("用户取消"));
         return;
+    case TaskOp::Remaster:
+        // 管线的 cancel 只置原子标志：工作线程在轮询间隙自行杀进程、清 .part，
+        // finished(已取消) 回调里 finishCancelled（不跨线程碰 QProcess）
+        if (m_remasterPipe)
+            m_remasterPipe->cancel();
+        return;
     }
 }
 
@@ -1715,6 +1727,105 @@ void TaskManager::beginDenoise(const TaskItem &item)
                      QStringLiteral("-b:a"), QStringLiteral("160k"),
                      QStringLiteral("-f"), QStringLiteral("matroska"),
                      part});
+}
+
+// ---- 生成AI画质副本（离线重制管线：真链增强/时域降噪，可选插帧/超分；产物供播放器换源） ----
+
+void TaskManager::beginRemaster(const TaskItem &item)
+{
+    const int id = item.id;
+    const QString path = item.path;
+    if (m_remasterPipe) { // 不应发生（队列串行），防御性收尾
+        m_remasterPipe->cancel();
+        m_remasterPipe->deleteLater();
+        m_remasterPipe = nullptr;
+    }
+    m_remasterId = id;
+
+    const QString out = Remaster::remasterCachePath(path);
+    if (QFileInfo::exists(out)) {
+        finishTask(id, true, QStringLiteral("已有AI画质副本，直接可用"));
+        return;
+    }
+
+    Remaster::Request rq;
+    rq.sourcePath = path;
+    rq.outputPath = out;
+
+    // 增强参数：手动模式用设置里的四段滑杆；智能模式由管线内自持 Agent 逐帧调参
+    //（离线无实时预算，Agent 全片评估的质量只高不低）
+    if (AppSettings::enhanceMode() == QStringLiteral("manual")) {
+        rq.fx.vivid = { AppSettings::enhanceVividOn(), AppSettings::enhanceVividStrength() };
+        rq.fx.denoise = { AppSettings::enhanceDenoiseOn(), AppSettings::enhanceDenoiseStrength() };
+        rq.fx.tone = { AppSettings::enhanceToneOn(), AppSettings::enhanceToneStrength() };
+        rq.fx.sharpen = { AppSettings::enhanceSharpenOn(), AppSettings::enhanceSharpenStrength() };
+        rq.enhance = rq.fx.anyOn();
+    } else {
+        rq.enhance = true;
+        rq.fxAgentDriven = true;
+    }
+    // 时域降噪（离线专属，默认开；设置存 0~100，管线用 0~1）
+    rq.temporalDenoise = AppSettings::remasterTemporalOn();
+    rq.temporalStrength = AppSettings::remasterTemporalStrength() / 100.0;
+    // AI 段
+    rq.superres = AppSettings::remasterSrOn();
+    rq.srModel = AppSettings::remasterSrModel();
+    rq.srScale = Remaster::scaleOfModel(rq.srModel);
+    rq.srTile = AppSettings::remasterSrTile();
+    rq.interp = AppSettings::remasterInterpOn();
+    rq.interpFps = AppSettings::remasterInterpFps();
+    // 去色带/去块（编码侧软滤镜，可选）
+    QStringList vf;
+    if (AppSettings::remasterDeband())
+        vf << QStringLiteral("deband=0.03:0.03:0.03:0.03:24");
+    if (AppSettings::remasterDeblock())
+        vf << QStringLiteral("deblock=filter=weak:block=4");
+    rq.encodeVf = vf.join(QLatin1Char(','));
+    // 音频：入队时音频降噪开着（arg 带 "denoise"）→ 副本音轨一并降噪
+    if (item.arg.contains(QLatin1String("denoise")))
+        rq.encodeAf = DenoisePreset::buildDenoiseChain();
+
+    if (rq.superres && Remaster::locateRealesrgan().isEmpty()) {
+        finishTask(id, false, QStringLiteral("未找到 realesrgan-ncnn-vulkan（tools/realesrgan），超分段不可用"));
+        return;
+    }
+    if (rq.interp && Remaster::locateRife().isEmpty()) {
+        finishTask(id, false, QStringLiteral("未找到 rife-ncnn-vulkan（tools/rife），插帧段不可用"));
+        return;
+    }
+    if (!rq.enhance && !rq.superres && !rq.interp && !rq.temporalDenoise
+        && rq.encodeVf.isEmpty() && rq.encodeAf.isEmpty()) {
+        finishTask(id, true, QStringLiteral("未开启任何画质处理，跳过生成"));
+        return;
+    }
+
+    setStatus(id, TaskState::Running, QStringLiteral("准备AI画质副本…"));
+    m_remasterPipe = new Remaster::Pipeline(this);
+    connect(m_remasterPipe, &Remaster::Pipeline::progress, this,
+            [this, id](int pct, const QString &stage) {
+                if (m_remasterId != id)
+                    return; // 迟到信号守卫
+                setStatus(id, TaskState::Running, QStringLiteral("%1 %2%").arg(stage).arg(pct));
+            });
+    connect(m_remasterPipe, &Remaster::Pipeline::finished, this,
+            [this, id](bool ok, const QString &err) {
+                if (m_remasterId != id)
+                    return; // 已被取消/替换：迟到回调忽略
+                m_remasterPipe->deleteLater();
+                m_remasterPipe = nullptr;
+                m_remasterId = -1;
+                if (!ok) {
+                    if (err == QStringLiteral("已取消"))
+                        finishCancelled(id, QStringLiteral("用户取消"));
+                    else
+                        finishTask(id, false, err);
+                    return;
+                }
+                finishTask(id, true,
+                           QStringLiteral("已生成AI画质副本（开启画质增强自动换源）"));
+            });
+    m_remasterPipe->setRequest(rq);
+    m_remasterPipe->start();
 }
 
 void TaskManager::finishTask(int id, bool ok, const QString &message,

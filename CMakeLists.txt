@@ -145,6 +145,8 @@ set(PROJECT_SOURCES
         src/fx/enhanceagent.h
         src/fx/videoenhancer.cpp
         src/fx/videoenhancer.h
+        src/fx/remaster.cpp
+        src/fx/remaster.h
         src/fx/videofxworker.cpp
         src/fx/videofxworker.h
         src/task/taskmanager.cpp

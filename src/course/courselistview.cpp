@@ -259,6 +259,8 @@ void CourseListView::showContextMenu(const QPoint &pos)
         menu.addAction(QStringLiteral("生成知识卡片"))->setData(QStringLiteral("cards"));
         menu.addAction(QStringLiteral("去静音分析"))->setData(QStringLiteral("silence"));
         menu.addAction(QStringLiteral("应用画质增强"))->setData(QStringLiteral("enhance"));
+        menu.addAction(QStringLiteral("生成AI画质副本（增强/超分/插帧）"))
+            ->setData(QStringLiteral("remaster"));
         menu.addSeparator();
         menu.addAction(QStringLiteral("移除"))->setData(QStringLiteral("remove"));
     }
