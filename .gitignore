@@ -97,4 +97,8 @@ err.log
 .vscode/
 .vs/
 /tools/opencv/
+# 画质 AI 工具链（ncnn-vulkan 预编译包+模型约 120MB），脚本重下见 tools/download_quality_ai_tools.sh
+/tools/realesrgan/
+/tools/rife/
+/tools/_dl/
 /.zcode/

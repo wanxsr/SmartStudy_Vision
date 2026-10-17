@@ -9,6 +9,19 @@
 
 namespace FrameAnalysis {
 
+// ---- 老片发灰/发雾判定阈值（决策与评分共用的同一套口径）----
+// 决策侧（enhanceagent decide）据此给出发雾主药；评分侧（compositeScore）据此
+// 对仍发雾的帧扣分——消除"白卡增强了反而扣分"的评分盲区（2026-10-17）。
+// 黑白内容不发雾 vivid 只提 tone 的约定也在决策侧，评分不区分色彩。
+inline constexpr double kHazeBlackOk = 40.0;        // 黑位 ≤ 此值 = 黑够黑
+inline constexpr double kHazeBlackAbsent = 150.0;   // 黑位 ≥ 此值 = 场景本无暗部（黑路不评分）
+inline constexpr double kHazeWhiteOk = 225.0;       // 白位 ≥ 此值 = 白够白
+inline constexpr double kHazeWhiteFull = 195.0;     // 白位 ≤ 此值 = 乳白拉满
+inline constexpr double kHazeCardMedianLo = 195.0;  // 主体中位数低于此 = 普通中间调场景（卡路不触发）
+inline constexpr double kHazeCardMedianOk = 235.0;  // 主体中位数 ≥ 此值 = 健康白卡（卡路不触发）
+inline constexpr double kHazeCardMedianDull = 205.0; // 主体中位数 ≤ 此值 = 发闷拉满
+
+
 // 4×4 分块统计（局部感知：识别局部过曝/背光等全局均值掩盖的问题）
 struct BlockGrid
 {
@@ -56,8 +69,13 @@ struct FrameFeatures
 FrameFeatures analyze(const QImage &frame, BlockGrid *blocks = nullptr);
 
 // 综合分 0~100：各特征对理想区间的贴近度加权，再扣噪点/过曝惩罚。
+// 发雾帧额外扣发雾分（hazeLevel），浅底主导帧的"白场占比"不再按过曝惩罚。
 // 感知用不上它（感知只取特征），自检与状态机的稳定判定使用。
 double compositeScore(const FrameFeatures &f);
+
+// 发雾程度 [0,1]：黑路（黑位抬而未黑）/白路（白位发闷）/卡路（褪色白卡）三路取最大，
+// 与决策侧三路完全同式——评分与决策对"什么是发雾"永远口径一致。
+double hazeLevel(const FrameFeatures &f);
 
 } // namespace FrameAnalysis
 

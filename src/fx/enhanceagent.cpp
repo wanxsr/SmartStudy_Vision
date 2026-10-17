@@ -76,13 +76,14 @@ constexpr int kDocToneCap = 45;           // 课件模式亮度段上限（白�
 // 卡路=主体灰度偏高但不到健康白卡水平、且白位仍在（高光/白字存在）——褪色白卡的
 // 两端分位被暗角/白字占住"看似健康"，只有主体中位数暴露发闷。
 // 黑白内容不发雾 vivid（灰阶内容补饱和无意义），只提 tone（CLAHE 拉开雾里的小对比）。
-constexpr double kHazeBlackOk = 40.0;        // 黑位 ≤ 此值 = 黑够黑
-constexpr double kHazeBlackAbsent = 150.0;   // 黑位 ≥ 此值 = 场景本无暗部（黑路不评分）
-constexpr double kHazeWhiteOk = 225.0;       // 白位 ≥ 此值 = 白够白
-constexpr double kHazeWhiteFull = 195.0;     // 白位 ≤ 此值 = 乳白拉满
-constexpr double kHazeCardMedianLo = 195.0;  // 主体中位数低于此 = 普通中间调场景（卡路不触发）
-constexpr double kHazeCardMedianOk = 235.0;  // 主体中位数 ≥ 此值 = 健康白卡（卡路不触发）
-constexpr double kHazeCardMedianDull = 205.0; // 主体中位数 ≤ 此值 = 发闷拉满
+// 判定阈值上移到 frameanalyzer.h 与评分侧（compositeScore/hazeLevel）共用同一套口径。
+using FrameAnalysis::kHazeBlackOk;
+using FrameAnalysis::kHazeBlackAbsent;
+using FrameAnalysis::kHazeWhiteOk;
+using FrameAnalysis::kHazeWhiteFull;
+using FrameAnalysis::kHazeCardMedianLo;
+using FrameAnalysis::kHazeCardMedianOk;
+using FrameAnalysis::kHazeCardMedianDull;
 constexpr int kHazeToneBase = 22;            // 发雾 tone（CLAHE 局部对比）起点
 constexpr int kHazeToneSpan = 40;            // tone 随发雾程度增幅（22~62）
 constexpr int kHazeVividBase = 14;           // 发雾 vivid（压灰黑/推乳白+补饱和）起点

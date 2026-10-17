@@ -693,6 +693,64 @@ int main()
               analyze(big).sampleRatio);
     }
 
+    // ================= T23 评分盲区修复：发雾扣分 + 浅底过曝豁免 =================
+    {
+        // (a) 黑路发雾扣分：同特征仅差黑位，干净帧必须更高
+        FrameAnalysis::FrameFeatures fClean;
+        fClean.contentBright = 120;
+        fClean.contentContrast = 55;
+        fClean.sharpness = 300;
+        fClean.saturation = 0.3;
+        fClean.noise = 0;
+        fClean.overexposureRatio = 0.0;
+        fClean.blackLevel = 15;
+        fClean.whiteLevel = 252;
+        fClean.medianLevel = 110;
+        FrameAnalysis::FrameFeatures fHazy = fClean;
+        fHazy.blackLevel = 80; // 黑路：haze=(80−40)/110≈0.36 → 扣 ~4.4
+        const double sClean = compositeScore(fClean);
+        const double sHazy = compositeScore(fHazy);
+        check("T23 黑路发雾帧扣分（干净帧高 ≥3 分）", sClean - sHazy >= 3.0, sClean - sHazy);
+
+        // (b) 白路发雾：白位 200（乳白）haze≈0.83；健康白位不触发
+        FrameAnalysis::FrameFeatures fMilky = fClean;
+        fMilky.whiteLevel = 200;
+        check("T23 白路 hazeLevel≈0.83", hazeLevel(fMilky) > 0.7 && hazeLevel(fMilky) <= 0.85,
+              hazeLevel(fMilky));
+        check("T23 健康白位不触发 haze", hazeLevel(fClean) == 0.0, hazeLevel(fClean));
+
+        // (c) 浅底主导帧的过曝豁免：同 20% 高 L 占比，白卡主体（median 220）不扣，
+        //     普通场景（median 110）照扣 → 分差 ≥15；整屏纯白仍罚（无信息不得美化）
+        FrameAnalysis::FrameFeatures fCardBright = fClean;
+        fCardBright.overexposureRatio = 0.20;
+        fCardBright.medianLevel = 220;
+        fCardBright.whiteLevel = 240; // 避开卡路（<245），隔离过曝门控变量
+        FrameAnalysis::FrameFeatures fSceneBlown = fClean;
+        fSceneBlown.overexposureRatio = 0.20;
+        fSceneBlown.medianLevel = 110;
+        const double dOver = compositeScore(fCardBright) - compositeScore(fSceneBlown);
+        check("T23 浅底帧过曝豁免（分差 ≥15）", dOver >= 15.0, dOver);
+        FrameAnalysis::FrameFeatures fAllWhite = fCardBright;
+        fAllWhite.medianLevel = 255;
+        const double dWhite = compositeScore(fCardBright) - compositeScore(fAllWhite);
+        check("T23 整屏纯白仍罚过曝（分差 ≥15）", dWhite >= 15.0, dWhite);
+
+        // (d) 端到端回归：褪色白卡经 Agent 锁定参数增强后，综合分不得再低于原图
+        //     （修复前实测 −3.9：提亮把白场推过 250、反吃过曝惩罚，Agent 自检误判变差）
+        EnhanceAgent agent;
+        VideoFx::Options locked;
+        agent.setStateCallback([&](int st, const VideoFx::Options &p, const QString &) {
+            if (st == EnhanceAgent::Locked)
+                locked = p;
+        });
+        feed(agent, makeHazyCard(), 60, 100000);
+        check("T23 前置：褪色白卡已锁定", agent.state() == EnhanceAgent::Locked, agent.state());
+        const QImage enhanced = VideoFx::apply(makeHazyCard(), locked);
+        const double sRaw = compositeScore(analyze(makeHazyCard()));
+        const double sEnh = compositeScore(analyze(enhanced));
+        check("T23 褪色白卡增强后评分不再倒退（增强 ≥ 原图−1）", sEnh >= sRaw - 1.0, sEnh - sRaw);
+    }
+
     std::printf(g_fail ? "\n%d 项失败\n" : "\n全部通过\n", g_fail);
     return g_fail ? 1 : 0;
 }

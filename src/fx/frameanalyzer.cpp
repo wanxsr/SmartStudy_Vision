@@ -28,6 +28,26 @@ constexpr double kIdealSatLo = 0.20, kIdealSatHi = 0.55;
 constexpr double kSharpFull = 350.0;      // Laplacian 方差达到即视为足够清晰
 constexpr double kNoisePenaltyW = 4.0;    // 噪点惩罚系数（|∇|均值×4）
 constexpr double kOverexpPenaltyW = 500.0; // 过曝惩罚系数（3% → 15 分）
+constexpr double kHazePenaltyW = 12.0;    // 发雾惩罚权重（发雾拉满 → 扣 12 分）
+
+// 浅底主导帧（白卡/白板/纸面）的过曝豁免门控：
+//   median ≤150        → 普通场景，高 L 占比是真过曝（天空/灯），全罚；
+//   median 150~180     → 线性过渡到豁免；
+//   median 180~246     → 浅底主导：白本就是 250+，高 L 占比是"正确终态"，不罚——
+//                        这是"白卡增强后被扣分"盲区的根因（提亮把更多像素推过 250）；
+//   median 246~254     → 近乎整屏纯白（无信息），线性恢复全罚（亮度/对比项此时也归零）。
+double overexpScaleFor(double medianLevel)
+{
+    if (medianLevel <= 150.0)
+        return 1.0;
+    if (medianLevel < 180.0)
+        return 1.0 - (medianLevel - 150.0) / 30.0;
+    if (medianLevel < 246.0)
+        return 0.0;
+    if (medianLevel < 254.0)
+        return (medianLevel - 246.0) / 8.0;
+    return 1.0;
+}
 
 // 梯形打分：lo1~hi1 之间得满分，向两侧线性衰减到 lo0/hi0 处为 0
 double trapezoid(double v, double lo0, double lo1, double hi1, double hi0)
@@ -221,6 +241,30 @@ FrameFeatures analyze(const QImage &frame, BlockGrid *blocks)
     return f;
 }
 
+double hazeLevel(const FrameFeatures &f)
+{
+    // 与决策侧（enhanceagent decide 发灰/发雾检测）完全同式的三路判定：
+    // 黑路：黑位抬而未黑（灰黑）——仅当场景确有暗部且未到"整屏无黑"；
+    // 白路：白位不够白（乳白感）；
+    // 卡路：整屏浅底（中位数进入白卡区间）且主体不够白——褪色白卡两端分位都
+    //       "看似健康"，只有中位数暴露发闷（健康白卡的白位 ≥245 已由门槛保证）。
+    double haze = 0.0;
+    if (f.blackLevel > kHazeBlackOk && f.blackLevel < kHazeBlackAbsent) {
+        haze = std::min(1.0, (f.blackLevel - kHazeBlackOk)
+                                 / (kHazeBlackAbsent - kHazeBlackOk));
+    }
+    if (f.whiteLevel < kHazeWhiteOk) {
+        haze = std::max(haze, std::min(1.0, (kHazeWhiteOk - f.whiteLevel)
+                                                / (kHazeWhiteOk - kHazeWhiteFull)));
+    }
+    if (f.medianLevel >= kHazeCardMedianLo && f.medianLevel < kHazeCardMedianOk
+        && f.whiteLevel >= 245.0) {
+        haze = std::max(haze, std::min(1.0, (kHazeCardMedianOk - f.medianLevel)
+                                                / (kHazeCardMedianOk - kHazeCardMedianDull)));
+    }
+    return haze;
+}
+
 double compositeScore(const FrameFeatures &f)
 {
     // 亮度/对比度按"信息区"口径评估（与决策的 contentBright/Contrast 同源）：
@@ -232,10 +276,13 @@ double compositeScore(const FrameFeatures &f)
     const double sharp = 100.0 * std::min(1.0, f.sharpness / kSharpFull);
     const double sat = trapezoid(f.saturation, 0.02, kIdealSatLo, kIdealSatHi, 0.85);
 
-    // 加权求和后扣两项惩罚（最多各扣 25 分，避免单项一票否决）
+    // 加权求和后扣三项惩罚（噪点/过曝最多各扣 25 分，发雾最多扣 12 分，避免单项一票否决）。
+    // 过曝惩罚带浅底门控：白卡/白板提亮后白场占比上升是"变好了"，不再倒扣（评分盲区修复）。
     double score = 0.30 * bright + 0.30 * contrast + 0.20 * sharp + 0.20 * sat;
     score -= std::min(25.0, f.noise * kNoisePenaltyW);
-    score -= std::min(25.0, f.overexposureRatio * kOverexpPenaltyW);
+    score -= std::min(25.0, f.overexposureRatio * kOverexpPenaltyW)
+             * overexpScaleFor(f.medianLevel);
+    score -= std::min(12.0, hazeLevel(f) * kHazePenaltyW);
     return std::clamp(score, 0.0, 100.0);
 }
 
