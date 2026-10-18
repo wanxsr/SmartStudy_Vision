@@ -178,8 +178,11 @@ private:
     // 统一入队入口：所有 addTasks 调用都走这里——不自动切换标签页，
     // 并按入队结果显示状态栏反馈（已完成/已在队列时说明为何没加入）。返回实际入队条数。
     // note 为附注（如"正在播放的视频已跳过"），拼在反馈消息里。
+    // waitOps：前置任务门（同视频这些操作在排队/执行中则本任务留在队列等，
+    // 见 TaskManager::hasPendingOpFor）——知识链排序用（导图等知识点）。
     int enqueueTasks(const QStringList &paths, TaskOp op, const QString &arg = QString(),
-                     bool quiet = false, const QString &note = QString());
+                     bool quiet = false, const QString &note = QString(),
+                     const QVector<TaskOp> &waitOps = QVector<TaskOp>());
     void onBatchTaskCompleted(int id, const QString &path, TaskOp op, bool ok,
                               const QString &message, const QString &resultText);
 

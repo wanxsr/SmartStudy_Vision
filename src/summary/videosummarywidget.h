@@ -19,6 +19,9 @@ public:
     explicit VideoSummaryWidget(QWidget *parent = nullptr);
 
     QString videoPath() const { return m_path; }
+    // 头部信息条（"当前视频：…"/"已识别字幕 至 …"两行，右对齐）：不在本页布局内，
+    // 由 KnowledgeHubWidget 取走放到页签行右侧（QTabWidget 角落），文本更新仍由本类驱动。
+    QWidget *headerWidget() const { return m_header; }
     // 绑定视频（切换视频时调用）；durationMs<=0 表示未知。会清空上一份总结。
     void setVideo(const QString &path, qint64 durationMs);
     // 生成中/排队中：显示状态（由主窗口驱动）
@@ -38,6 +41,7 @@ private:
     void renderCurrent(); // m_savedText/流式文本 → MdRender 渲染
     void updateCoverage(); // 已识别字幕覆盖时长 vs 总时长
 
+    QWidget *m_header = nullptr; // 头部信息条容器（被知识面板设为页签角落部件）
     QLabel *m_title = nullptr;
     QLabel *m_coverage = nullptr;
     QTextBrowser *m_view = nullptr; // 内容区（Markdown 渲染；时间戳锚点可点）

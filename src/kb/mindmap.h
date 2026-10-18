@@ -54,9 +54,16 @@ bool parseLlmJson(const QString &text, const RefResolver &resolve, Node *root);
 QJsonObject toJson(const Node &root);
 bool fromJson(const QJsonObject &o, Node *root);
 
-// 材料指纹：总结正文 + 知识点数 + 分段卡数 的 SHA1。
+// 材料指纹：总结正文 + 知识点数 + 分段卡数 + 断点标签摘要（clipDigest，可空）的 SHA1。
 // 生成侧（TaskManager）与展示侧（知识页）用同一函数比对，材料变了提示可重新生成。
-QString materialFingerprint(const QString &summary, int pointCount, int cardCount);
+// clipDigest 让"重打断点标签"也触发过时提示（2026-10-18 前只比前三者，标签改了图悄悄变旧）。
+QString materialFingerprint(const QString &summary, int pointCount, int cardCount,
+                            const QString &clipDigest = QString());
+
+// 生成结果质量体检（2026-10-18）：空串=合格；非空=不达标原因（供生成端自动重试一次）。
+// 依据材料规模分级判定——小材料不苛求：节点过少 / 分支过少 / 全平铺无层级 /
+// 大量叶子不带 ref（材料有时间戳而模型无视行号协议）。
+QString assessQuality(const Node &root, int materialLines, int withTsLines);
 
 // ---- 树布局（经典思维导图：根居中，子树按体量对半分到左右两侧）----
 struct Vec2

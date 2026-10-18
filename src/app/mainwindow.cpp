@@ -1222,11 +1222,11 @@ bool MainWindow::hasActiveTaskFor(const QString &path) const
 //  ① 不切换底部标签页——加任务不再把界面从当前页拽走，要看进度用户自己去「任务队列」；
 //  ② 结果一定给出反馈——被跳过（已完成/已在队列）时说明原因，否则点了没反应会像卡死。
 int MainWindow::enqueueTasks(const QStringList &paths, TaskOp op, const QString &arg, bool quiet,
-                             const QString &note)
+                             const QString &note, const QVector<TaskOp> &waitOps)
 {
     if (!m_taskMgr || paths.isEmpty())
         return 0;
-    const TaskAddResult r = m_taskMgr->addTasks(paths, op, arg);
+    const TaskAddResult r = m_taskMgr->addTasks(paths, op, arg, waitOps);
     if (quiet)
         return r.added;
     const QString name = taskOpName(op);
@@ -3086,11 +3086,23 @@ QString MainWindow::enqueueKnowledgeDoc(const QString &path)
     if (!hasSummary) {
         missing << QStringLiteral("内容总结");
         enqueueTasks({path}, TaskOp::Summary, QString(), true, QFileInfo(path).fileName());
+        // 知识点/导图由完成接力入队（只在 ok 后接棒，总结失败不空转云端）——
+        // 此时若在此预排会带着 waitOps 门在总结失败后照跑，故保留接力方式
     } else {
-        if (!hasPoints)
-            enqueueTasks({path}, TaskOp::Knowledge, QString(), true, QFileInfo(path).fileName());
-        if (!hasMap)
-            enqueueTasks({path}, TaskOp::MindMap, QString(), true, QFileInfo(path).fileName());
+        // 总结已就绪：知识点 → 导图 按依赖序预排在卡片/关键画面之前——
+        // 导图只依赖总结+知识点，此前接力式入队把它压到队尾、全链最后才出图（2026-10-18）
+        QVector<TaskOp> mapGate;
+        if (!hasPoints) {
+            missing << QStringLiteral("知识点");
+            enqueueTasks({path}, TaskOp::Knowledge, QString(), true,
+                         QFileInfo(path).fileName());
+            mapGate << TaskOp::Knowledge; // 导图等知识点抽完（材料才齐）
+        }
+        if (!hasMap) {
+            missing << QStringLiteral("思维导图");
+            enqueueTasks({path}, TaskOp::MindMap, QString(), true, QFileInfo(path).fileName(),
+                         mapGate);
+        }
     }
     if (!hasCards) {
         missing << QStringLiteral("知识卡片");
@@ -3098,10 +3110,6 @@ QString MainWindow::enqueueKnowledgeDoc(const QString &path)
                      AppSettings::cardsWithFrames() ? QStringLiteral("frames") : QString(), true,
                      QFileInfo(path).fileName());
     }
-    if (!hasPoints)
-        missing << QStringLiteral("知识点");
-    if (!hasMap)
-        missing << QStringLiteral("思维导图");
     // 关键画面自动补缺（用户拍板：画面进编排、题目只按需）——有断点才有候选帧
     if (!hasKeyframes) {
         ClipStore::instance().loadClips(path);

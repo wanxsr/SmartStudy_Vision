@@ -45,6 +45,7 @@ public:
         const QVector<QPair<qint64, QString>> &clips, int maxLines = 180);
 
     // 生成（异步，一次云端请求）。finish 返回的根节点带反查好的时间戳与出处。
+    // 结果经质量体检不达标时自动换措辞重试一次（2026-10-18）。
     void generateAsync(const QString &videoPath, const QVector<MaterialLine> &lines);
     void stop(); // 中止在跑请求并作废在途结果
 
@@ -54,6 +55,11 @@ signals:
     void stateChanged(const QString &info);
 
 private:
+    // 发一次请求（attempt 从 0 起；rejectReason 非空=上一轮被体检退回的原因，
+    // 追加进提示词纠偏）。gen 为本代次号（stop 后失效）。
+    void startRequest(int gen, const QString &videoPath, const QVector<MaterialLine> &lines,
+                      int attempt, const QString &rejectReason);
+
     bool m_busy = false;
     std::atomic<int> m_generation{0};
     QNetworkReply *m_reply = nullptr; // 在跑请求（供 stop 中止；对象由 LlmUtils 释放）

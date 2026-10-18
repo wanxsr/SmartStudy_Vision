@@ -8,6 +8,9 @@
 #include <QRegularExpression>
 #include <QSet>
 
+#include <algorithm>
+#include <memory>
+
 // ===== MindMapGenerator 实现 =====
 // 材料按行编号 → 模型回 JSON 层级（叶子带 ref 行号）→ ref 反查时间/来源/原文。
 
@@ -41,7 +44,8 @@ const QRegularExpression &listMarkerRe()
     return re;
 }
 
-QString buildPrompt(const QVector<MindMapGenerator::MaterialLine> &lines)
+QString buildPrompt(const QVector<MindMapGenerator::MaterialLine> &lines,
+                    const QString &retryNote)
 {
     QString body;
     body.reserve(lines.size() * 48);
@@ -64,8 +68,9 @@ QString buildPrompt(const QVector<MindMapGenerator::MaterialLine> &lines)
         "4. 所有 title 都要短（不超过 12 字），是提炼概括而不是照抄原句；\n"
         "5. 同名节点全图绝不允许重复：材料里同一概念/要点出现多少次都只建一个节点，"
         "只挑最典型的一个行号当 ref，其余出处直接舍弃；不要解释、不要注释；"
-        "确实无法整理时只输出 {\"title\":\"无\"}。\n\n"
-        "材料：\n%1").arg(body);
+        "确实无法整理时只输出 {\"title\":\"无\"}。"
+        "%1\n\n"
+        "材料：\n%2").arg(retryNote, body);
 }
 
 } // namespace
@@ -207,7 +212,13 @@ void MindMapGenerator::generateAsync(const QString &videoPath,
     m_reply = nullptr;
 
     emit stateChanged(QStringLiteral("整理思维导图…"));
+    startRequest(gen, videoPath, lines, 0, QString());
+}
 
+void MindMapGenerator::startRequest(int gen, const QString &videoPath,
+                                    const QVector<MaterialLine> &lines, int attempt,
+                                    const QString &rejectReason)
+{
     LlmUtils::ChatParams params;
     // 4000：glm-4-flash 上限内给足余量（2048 实测被大材料截断 → JSON 无效）；
     // 即便仍截断，MindMap::parseLlmJson 的截断抢救也能补齐救活
@@ -215,6 +226,15 @@ void MindMapGenerator::generateAsync(const QString &videoPath,
     params.temperature = 0.2;
     // 云端并发闸：与其他批量管线（总结/卡片/知识点）并跑时排队而非连环 429
     params.queueIfBusy = true;
+
+    // 被质量体检退回的第二次请求：把不达标原因写进提示词纠偏
+    QString retryNote;
+    if (attempt > 0)
+        retryNote = QStringLiteral(
+                        "\n6. 上一次整理不合格（%1）。请重新整理：把材料的不同部分"
+                        "归纳进不同分支，建立两级以上层级；每个叶子都带真实存在的 ref 行号，"
+                        "覆盖材料从头到尾的各个部分。")
+                        .arg(rejectReason);
 
     // ref 反查：行号 → 时间/来源/原文（越界行号 = 模型编的，叶子退化为无出处节点）
     auto resolve = [lines](int ref, qint64 *ms, int *source, QString *note) {
@@ -229,9 +249,29 @@ void MindMapGenerator::generateAsync(const QString &videoPath,
             *note = l.text;
     };
 
+    // 流式进度（2026-10-18）：生成期间任务行不再是静态"整理思维导图…"——
+    // 每累计 256 字刷一次，附按 "title" 键数出的近似节点数
+    auto lastReported = std::make_shared<int>(0);
+    const auto onDelta = [this, gen, lastReported](const QString &acc) {
+        if (gen != m_generation.load())
+            return;
+        if (acc.size() - *lastReported < 256)
+            return;
+        *lastReported = acc.size();
+        const int approxNodes = acc.count(QLatin1String("\"title\""));
+        emit stateChanged(QStringLiteral("整理思维导图… 已生成 %1 字%2")
+                              .arg(acc.size())
+                              .arg(approxNodes > 0
+                                       ? QStringLiteral("（约 %1 个节点）").arg(approxNodes)
+                                       : QString()));
+    };
+
+    const int withTsLines = std::count_if(lines.cbegin(), lines.cend(),
+                                          [](const MaterialLine &l) { return l.ms > 0; });
+
     QNetworkReply *reply = LlmUtils::postChat(
-        buildPrompt(lines), params,
-        [this, gen, videoPath, resolve](const QString &text) {
+        buildPrompt(lines, retryNote), params,
+        [this, gen, videoPath, lines, attempt, withTsLines, resolve](const QString &text) {
             if (gen != m_generation.load())
                 return; // 已被 stop() 作废
             m_busy = false;
@@ -246,6 +286,21 @@ void MindMapGenerator::generateAsync(const QString &videoPath,
                 emit failed(videoPath, QStringLiteral("未能从材料整理出思维导图（模型输出无效）"));
                 return;
             }
+            // 质量体检（2026-10-18）：明显退化（节点过少/分支过少/全平铺/叶子大量缺
+            // 出处）自动换措辞重试一次——省掉"等两分钟→失败→用户手动再等两分钟"。
+            // 重试仍不达标则接受第二次结果（聊胜于无），不再循环。
+            const QString bad = MindMap::assessQuality(root, lines.size(), withTsLines);
+            if (!bad.isEmpty() && attempt == 0) {
+                Logger::instance().warn(
+                    QStringLiteral("思维导图：质量体检未过（%1），自动重试").arg(bad));
+                emit stateChanged(QStringLiteral("导图质量自检未过（%1），自动重试…").arg(bad));
+                m_busy = true;
+                startRequest(gen, videoPath, lines, 1, bad);
+                return;
+            }
+            if (!bad.isEmpty())
+                Logger::instance().warn(
+                    QStringLiteral("思维导图：重试后体检仍未过（%1），接受结果").arg(bad));
             emit finished(videoPath, root);
         },
         [this, gen, videoPath](const QString &reason) {

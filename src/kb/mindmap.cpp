@@ -270,12 +270,47 @@ bool fromJson(const QJsonObject &o, Node *root)
     return true;
 }
 
-QString materialFingerprint(const QString &summary, int pointCount, int cardCount)
+QString materialFingerprint(const QString &summary, int pointCount, int cardCount,
+                            const QString &clipDigest)
 {
-    const QString basis =
-        QStringLiteral("%1|%2|%3").arg(summary).arg(pointCount).arg(cardCount);
+    const QString basis = QStringLiteral("%1|%2|%3|%4")
+                              .arg(summary)
+                              .arg(pointCount)
+                              .arg(cardCount)
+                              .arg(clipDigest);
     return QString::fromUtf8(
         QCryptographicHash::hash(basis.toUtf8(), QCryptographicHash::Sha1).toHex());
+}
+
+QString assessQuality(const Node &root, int materialLines, int withTsLines)
+{
+    const int nodes = nodeCount(root) - 1; // 不含根的有效节点数
+    if (materialLines >= 15 && nodes < 4)
+        return QStringLiteral("节点过少（仅 %1 个，材料 %2 行）").arg(nodes).arg(materialLines);
+    if (materialLines >= 20 && root.children.size() < 2)
+        return QStringLiteral("分支过少（仅 %1 个一级分支）").arg(root.children.size());
+    if (materialLines >= 25 && depthOf(root) < 3)
+        return QStringLiteral("没有层级（全部平铺在根下）");
+    // ref 协议体检：材料带足够时间戳时，多数叶子应带出处（模型编行号或无视协议 → 不可信）
+    if (withTsLines >= 10) {
+        int leafMs = 0, leafNoMs = 0;
+        std::function<void(const Node &)> walk = [&](const Node &n) {
+            if (n.children.isEmpty()) {
+                if (n.startMs >= 0)
+                    ++leafMs;
+                else
+                    ++leafNoMs;
+            }
+            for (const Node &c : n.children)
+                walk(c);
+        };
+        walk(root);
+        if (leafNoMs > leafMs)
+            return QStringLiteral("叶子大量缺出处（%1/%2 无 ref）")
+                .arg(leafNoMs)
+                .arg(leafNoMs + leafMs);
+    }
+    return QString();
 }
 
 QVector<FlatNode> flatten(const Node &root)

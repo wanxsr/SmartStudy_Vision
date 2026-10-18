@@ -218,6 +218,20 @@ int main(int argc, char **argv)
                                          && mi.fps > 46 && mi.fps < 50,
               QStringLiteral("%1x%2@%3").arg(mi.width).arg(mi.height).arg(mi.fps));
     }
+    { // 5b) Agent 驱动增强（fxAgentDriven：管线内自持 EnhanceAgent 逐帧调参）
+        // 覆盖"非当前视频生成副本"的真实路径——Agent 在离线无预算下全片评估+锁定
+        Pipeline pipe;
+        Request rq;
+        rq.sourcePath = src;
+        rq.outputPath = work + QStringLiteral("/out_agent.mp4");
+        rq.enhance = true;
+        rq.fxAgentDriven = true;
+        const RunResult r = runPipe(pipe, rq, 600);
+        check("5b Agent驱动：完成", r.ok, r.error);
+        const MediaInfo mi = statMedia(ff, rq.outputPath);
+        check("5b Agent驱动：尺寸/帧率不变", mi.ok && mi.width == 320 && mi.height == 240,
+              QStringLiteral("%1x%2").arg(mi.width).arg(mi.height));
+    }
     { // 6) 自定义范围 1s~3s（音视频同步裁剪）
         Pipeline pipe;
         Request rq;

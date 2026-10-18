@@ -40,15 +40,24 @@ void VideoSummaryWidget::buildUi()
     lay->setContentsMargins(8, 8, 8, 8);
     lay->setSpacing(6);
 
-    m_title = new QLabel(QStringLiteral("未选择视频"), this);
-    m_title->setWordWrap(true);
-    lay->addWidget(m_title);
+    // 头部信息条（"当前视频：…"/"已识别字幕 至 …"）：右对齐两行，不放本页布局——
+    // KnowledgeHubWidget 经 headerWidget() 取走设为页签行右侧角落部件（总览/知识文档共用）。
+    m_header = new QWidget(this);
+    auto *hl = new QVBoxLayout(m_header);
+    hl->setContentsMargins(0, 0, 0, 0);
+    hl->setSpacing(1);
 
-    m_coverage = new QLabel(this);
+    m_title = new QLabel(QStringLiteral("未选择视频"), m_header);
+    m_title->setWordWrap(true);
+    m_title->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    hl->addWidget(m_title, 0, Qt::AlignRight | Qt::AlignVCenter);
+
+    m_coverage = new QLabel(m_header);
     m_coverage->setWordWrap(true);
+    m_coverage->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
     m_coverage->setStyleSheet(QStringLiteral("color:#777;"));
     m_coverage->hide();
-    lay->addWidget(m_coverage);
+    hl->addWidget(m_coverage, 0, Qt::AlignRight | Qt::AlignVCenter);
 
     m_status = new QLabel(this);
     m_status->setWordWrap(true);

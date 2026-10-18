@@ -65,7 +65,7 @@ QString KnowledgeMapWidget::currentVideoPath() const
 }
 
 // 材料指纹与生成侧（TaskManager::beginMindMap）同口径：总结（size/mtime 失效校验）
-// + 知识点数 + 分段卡数。指纹不一致 = 材料更新过，导图可能过时。
+// + 知识点数 + 分段卡数 + 断点标签摘要。指纹不一致 = 材料更新过，导图可能过时。
 QString KnowledgeMapWidget::currentMaterialHash() const
 {
     const QString path = currentVideoPath();
@@ -79,8 +79,14 @@ QString KnowledgeMapWidget::currentMaterialHash() const
                 summary.clear();
         }
     }
+    // 断点标签摘要（与生成侧逐字同构；内存无缓存时先从库载入）
+    ClipStore::instance().loadClips(path);
+    QString clipDigest;
+    for (const Clip &c : ClipStore::instance().clips(path))
+        if (!c.label.trimmed().isEmpty())
+            clipDigest += QStringLiteral("%1|%2;").arg(c.start).arg(c.label.trimmed());
     return MindMap::materialFingerprint(summary, KnowledgeStore::instance().countFor(path),
-                                        CardStore::instance().countFor(path));
+                                        CardStore::instance().countFor(path), clipDigest);
 }
 
 void KnowledgeMapWidget::refreshMindMap()

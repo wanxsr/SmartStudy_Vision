@@ -954,8 +954,14 @@ void TaskManager::beginMindMap(const TaskItem &item)
         return;
     }
 
-    // 材料指纹（总结+知识点数+卡片数）：知识页比对同一指纹，材料变了提示重新生成
-    m_mindMapSrcHash = MindMap::materialFingerprint(summary, myPoints.size(), cards.size());
+    // 材料指纹（总结+知识点数+卡片数+断点标签摘要）：知识页比对同一指纹，
+    // 材料变了提示重新生成。掺标签摘要：重打标签后导图不再悄悄变旧（2026-10-18）
+    QString clipDigest;
+    for (const Clip &c : clips)
+        if (!c.label.trimmed().isEmpty())
+            clipDigest += QStringLiteral("%1|%2;").arg(c.start).arg(c.label.trimmed());
+    m_mindMapSrcHash = MindMap::materialFingerprint(summary, myPoints.size(), cards.size(),
+                                                    clipDigest);
 
     const QVector<MindMapGenerator::MaterialLine> lines =
         MindMapGenerator::buildMaterialLines(summary, myPoints, cards, clipItems);

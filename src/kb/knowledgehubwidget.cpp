@@ -20,6 +20,10 @@ KnowledgeHubWidget::KnowledgeHubWidget(QWidget *parent)
     m_summary = new VideoSummaryWidget(m_tabs);
     m_tabs->addTab(m_summary, QStringLiteral("总览"));
     m_tabs->setTabToolTip(m_tabs->indexOf(m_summary), QStringLiteral("内容总结（详细笔记）"));
+    // 总览的"当前视频/已识别字幕"两行文字放到页签行右侧（角落部件）：页签行不再只放页签，
+    // 总览页顶部两行文字让位给正文（文本更新仍由 VideoSummaryWidget 内部逻辑驱动）
+    if (auto *header = m_summary->headerWidget())
+        m_tabs->setCornerWidget(header, Qt::TopRightCorner);
 
     m_doc = new KnowledgeDocWidget(m_tabs);
     m_tabs->addTab(m_doc, QStringLiteral("知识文档"));
