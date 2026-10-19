@@ -1,6 +1,7 @@
 #include "knowledgemapwidget.h"
 
 #include "cardstore.h"
+#include "clipstore.h"
 #include "historystore.h"
 #include "knowledgestore.h"
 #include "mindmapstore.h"

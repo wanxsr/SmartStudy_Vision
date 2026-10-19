@@ -1,5 +1,5 @@
 // ===== 智能总结生成器：把视频字幕转录交给在线 LLM 生成结构详细的中文学习笔记。
-//        后端：OpenAI 兼容 API（默认指向免费大模型 GLM-4-Flash，用户可在设置里换任意兼容服务）。
+//        后端：OpenAI 兼容 API（默认指向免费大模型 GLM-4-Flash-250414，用户可在设置里换任意兼容服务）。
 //        短转录一次调用直接出详细笔记；长转录走"分块详细笔记 → 全片导读一次调用 →
 //        本地拼接成稿"（不把全部细节再喂给终稿，规避云端单次输出上限截断），
 //        全程异步；失败直接报错；stop() 可终止/作废。
@@ -9,6 +9,7 @@
 #include "generationguard.h"
 #include "subtitletypes.h"
 
+#include <QHash>
 #include <QObject>
 #include <QPair>
 #include <QSet>
@@ -81,7 +82,7 @@ private:
     QVector<QString> m_mapResults;             // 按块下标归位的结果（空=失败跳过）
     int m_mapIndex = 0;                        // 下一个待发块下标
     int m_mapPending = 0;                      // 在途请求数（429 退避等待中也占位，防提前收尾）
-    QSet<int> m_mapRetried;                    // 已安排 429 重试的块下标
+    QHash<int, int> m_mapRetried;             // 每块已 429 重试次数（阶梯退避，上限 2 次）
     std::function<void(const QStringList &)> m_mapDone; // 本批全部完成后的回调
     QVector<QPair<qint64, QString>> m_pendingFrames; // 本次生成的断点画面（视觉模式，{时间ms, jpg路径}）
 };

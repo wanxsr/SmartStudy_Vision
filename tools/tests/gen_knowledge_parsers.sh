@@ -49,8 +49,13 @@ source "$HERE/awk_extract.sh"
     echo '}'
     echo ''
     echo 'namespace Extracted {'
-    grep -E '^constexpr int (kMaxSourceLines|kSnapToleranceMs)' "$SRC"
-    echo 'struct SourceLine { qint64 ms = 0; QString text; bool fromClip = false; };'
+    grep -E '^constexpr int (kMaxSourceLines|kSnapToleranceMs|kMaxPoints)' "$SRC"
+    grep -E '^constexpr qint64 kSectionSlackMs' "$SRC"
+    echo 'struct SourceLine { qint64 ms = 0; qint64 endMs = 0; QString text; bool fromClip = false; bool fromCard = false; bool msApprox = false; };'
+    echo ''
+    extract_fn "$SRC" '^qint64 parseClock'
+    echo ''
+    extract_fn "$SRC" '^bool takeSectionRange'
     echo ''
     extract_fn "$SRC" '^qint64 takeTime'
     echo ''

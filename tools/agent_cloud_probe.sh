@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ===== AI 助手云端意图探针 =====
-# 用真实在线 Key 打一次 glm-4-flash，校验"提示词 → 严格 JSON → 指令"契约
+# 用真实在线 Key 打一次 glm-4-flash-250414，校验"提示词 → 严格 JSON → 指令"契约
 # （见 tools/tests/agent_cloud_probe.cpp）。未配置 Key 时打印 SKIP 正常退出。
 # 用法: bash tools/agent_cloud_probe.sh
 set -uo pipefail

@@ -59,13 +59,13 @@ MODE="${1:-all}"
 case "$MODE" in
     timeout)
         run timeout ;;
-    seed|polish|export|settings|qsel|settings2|export2|qsel2|db5|fuzz6|seed6|fx9)
+    seed|polish|export|settings|qsel|settings2|export2|qsel2|db5|fuzz6|seed6|fx9|subcancel|mockload)
         prepare_fixtures
         run "$MODE" ;;
     all)
         prepare_fixtures
         rc=0
-        for m in timeout seed polish export settings qsel settings2 export2 qsel2 db5 fuzz6 seed6 fx9; do
+        for m in timeout seed subcancel mockload polish export settings qsel settings2 export2 qsel2 db5 fuzz6 seed6 fx9; do
             run "$m" || rc=1
             echo
         done

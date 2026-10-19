@@ -22,9 +22,15 @@ constexpr int kMapOverlapCues = 3;      // 块间重叠，避免在长句中间�
 constexpr int kSingleMaxTokens = 3800;  // 单次/终稿输出预算（约 4K 上限留安全余量）
 constexpr int kMapMaxTokens = 2048;     // 每块详细笔记输出预算（160 条字幕≈700 字笔记，够用）
 constexpr int kOutlineMaxTokens = 1500; // 全片导读（主题+大纲+重点+建议）输出预算
-constexpr int kMapConcurrency = 3;      // map 阶段并发请求数
+constexpr int kMapConcurrency = 2;      // map 阶段并发请求数（2026-10-19 实测免费 Key 在
+                                        // glm-4-flash-250414 上并发红线只有 1~2，3 路必 429）
 // 流式增量上报节流。字幕叠加层用的是 400ms（自动出字），但这里是给人读的正文，密一点更顺
 constexpr int kPartialIntervalMs = 150;
+
+// 图文总结单请求的帧数上限：glm-4v-flash 单请求最多 5 图（超限服务端 HTTP 400
+// "输入图片数量超过限制"——上游抓帧上限是 8 张，断点多时必超）。多于 5 帧按时间
+// 均匀取样（保首尾），画面是辅助语境，5 帧足够覆盖全片关键位置。
+constexpr int kMaxVisionFrames = 5;
 
 QString hms(qint64 sec)
 {
@@ -160,7 +166,7 @@ SummaryGenerator::SummaryGenerator(QObject *parent)
     else
         Logger::instance().info(QStringLiteral(
             "内容总结：默认云端免费 API，但未配置 Key——生成总结时将提示配置"
-            "（open.bigmodel.cn 注册即得免费 GLM-4-Flash）"));
+            "（open.bigmodel.cn 注册即得免费 GLM-4-Flash-250414）"));
 }
 
 SummaryGenerator::~SummaryGenerator()
@@ -204,7 +210,7 @@ void SummaryGenerator::generateAsync(const QString &videoPath,
     if (!onlineConfigured()) {
         emit failed(videoPath, QStringLiteral(
                                    "未配置在线 API Key：请在「设置 → 在线 API」粘贴 Key"
-                                   "（默认免费大模型 GLM-4-Flash，open.bigmodel.cn 注册即得）"));
+                                   "（默认免费大模型 GLM-4-Flash-250414，open.bigmodel.cn 注册即得）"));
         return;
     }
     m_busy = true;
@@ -213,9 +219,18 @@ void SummaryGenerator::generateAsync(const QString &videoPath,
 
     // 图文总结模式（在线视觉模型）：断点画面 + 字幕一次请求。
     if (!frames.isEmpty()) {
-        m_pendingFrames = frames;
+        // 视觉模型单请求最多 5 图：多于 5 帧按时间均匀取样（含首尾帧，覆盖全片）
+        QVector<QPair<qint64, QString>> visionFrames = frames;
+        if (visionFrames.size() > kMaxVisionFrames) {
+            QVector<QPair<qint64, QString>> sampled;
+            sampled.reserve(kMaxVisionFrames);
+            for (int i = 0; i < kMaxVisionFrames; ++i)
+                sampled << visionFrames.at(i * (visionFrames.size() - 1) / (kMaxVisionFrames - 1));
+            visionFrames = sampled;
+        }
+        m_pendingFrames = visionFrames;
         emit stateChanged(QStringLiteral("结合断点画面生成总结…"));
-        runPrompt(gen, videoPath, buildVisionPrompt(cues, frames), kVisionMaxTokens,
+        runPrompt(gen, videoPath, buildVisionPrompt(cues, visionFrames), kVisionMaxTokens,
                   true, // 图文总结是终端产物，边收边显示
                   [this, gen, videoPath](const QString &out) {
                       finish(gen, videoPath, {out});
@@ -331,18 +346,22 @@ void SummaryGenerator::sendBatchChunk(int gen, const QString &path, int idx, boo
               });
 }
 
-// 限流（429）退避：免费 Key 在"提炼 + 总结并发"等场景下突增限流，稍等重发即可
-// 成功——分块直接留空会让汇总缺一大段。每块至多重试一次，防限流期死循环。
+// 限流（429）退避：免费 Key 并发红线实测 1~2（2026-10-19），map 并发 2 仍可能撞线，
+// 稍等重发即可成功——分块直接留空会让汇总缺一大段。阶梯退避（15s/30s）每块至多
+// 重试 2 次，防限流期死循环。
 bool SummaryGenerator::tryRetryMapChunk(int gen, const QString &path, int idx,
                                         const QString &reason)
 {
     if (!reason.contains(QLatin1String("429")))
         return false;
-    if (m_mapRetried.contains(idx))
+    const int tried = m_mapRetried.value(idx, 0);
+    if (tried >= 2)
         return false;
-    m_mapRetried.insert(idx);
-    emit stateChanged(QStringLiteral("在线 API 触发限流（429），15 秒后自动重试…"));
-    QTimer::singleShot(15000, this, [this, gen, path, idx]() {
+    m_mapRetried[idx] = tried + 1;
+    const int delaySec = (tried == 0) ? 15 : 30;
+    emit stateChanged(QStringLiteral("在线 API 触发限流（429），%1 秒后自动重试…")
+                          .arg(delaySec));
+    QTimer::singleShot(delaySec * 1000, this, [this, gen, path, idx]() {
         if (gen != m_generation.current())
             return;
         sendBatchChunk(gen, path, idx, false); // 占位保持，只重发请求

@@ -19,8 +19,8 @@ enum class TaskOp
     // 自动提取关键断点（第一题/第二题/知识点），产出带标签的断点
     AiClip, // AI 自动断点
     // Polish 为"优化型"任务（AI 优化字幕）：本地 1.5B 模型对整片已识别字幕纠错补标点。
-    // 与「生成字幕」成对出现：入队生成字幕时同时排一条优化任务（等待识别完成后执行），
-    // 识别被取消 → 配对的优化任务一并移除
+    // 只由用户手动触发（工具菜单 / 课程右键），识别完成后不再自动排优化任务；
+    // 因此允许在「已完成」后再次入队（改完字幕想重新校对是常态）
     Polish, // 优化字幕（AI 校对）
     // Denoise 为"处理型"任务（生成降噪音频副本）：ffmpeg 只复制视频流、对音轨做降噪，
     // 产物为临时目录的音频副本（视频画面逐比特不变）。完成后播放器无缝换源（若仍在播放该视频）。
@@ -107,12 +107,13 @@ inline bool isBatchOp(TaskOp op)
 //    挡住会让知识页的「生成导图」按钮失效。
 //  · 生成AI画质副本：幂等的缓存生成（配置指纹命中则秒完成，同降噪副本），且
 //    设置一变缓存键即变必须允许重跑，挡住会让画质页的「生成副本」按钮失效。
+//  · 优化字幕：改为手动触发后，用户改完字幕常想重新校对；已完成也须允许再入队。
 inline bool repeatableAfterDone(TaskOp op)
 {
     return op == TaskOp::Clip || op == TaskOp::AiClip || op == TaskOp::Summary
-           || op == TaskOp::Denoise || op == TaskOp::Cards || op == TaskOp::Knowledge
-           || op == TaskOp::MindMap || op == TaskOp::Keyframes || op == TaskOp::Quiz
-           || op == TaskOp::Remaster;
+           || op == TaskOp::Polish || op == TaskOp::Denoise || op == TaskOp::Cards
+           || op == TaskOp::Knowledge || op == TaskOp::MindMap || op == TaskOp::Keyframes
+           || op == TaskOp::Quiz || op == TaskOp::Remaster;
 }
 
 // addTasks 的入队结果：added 为实际入队条数；pending/completed 为被跳过的原因计数

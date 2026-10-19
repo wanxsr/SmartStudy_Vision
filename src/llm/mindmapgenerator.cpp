@@ -4,9 +4,13 @@
 #include "logger.h"
 #include "settingsdialog.h"
 
+#include <QDateTime>
+#include <QDir>
+#include <QFile>
 #include <QNetworkReply>
 #include <QRegularExpression>
 #include <QSet>
+#include <QStandardPaths>
 
 #include <algorithm>
 #include <memory>
@@ -67,7 +71,10 @@ QString buildPrompt(const QVector<MindMapGenerator::MaterialLine> &lines,
         "分支节点不带 ref；\n"
         "4. 所有 title 都要短（不超过 12 字），是提炼概括而不是照抄原句；\n"
         "5. 同名节点全图绝不允许重复：材料里同一概念/要点出现多少次都只建一个节点，"
-        "只挑最典型的一个行号当 ref，其余出处直接舍弃；不要解释、不要注释；"
+        "只挑最典型的一个行号当 ref，其余出处直接舍弃；不要解释、不要注释；\n"
+        "6. 逐行转写不是整理：先把材料归类成不同分支，每个分支只挑 2~6 个真正有信息量"
+        "的要点做叶子；严禁把清单的每一行都机械变成一个叶子、严禁用「质心定义」「XX 概念」"
+        "这类无信息量的词当标题；输出前检查每个 { 和 } 都正确配对；\n"
         "确实无法整理时只输出 {\"title\":\"无\"}。"
         "%1\n\n"
         "材料：\n%2").arg(retryNote, body);
@@ -210,6 +217,7 @@ void MindMapGenerator::generateAsync(const QString &videoPath,
     m_busy = true;
     const int gen = ++m_generation;
     m_reply = nullptr;
+    m_hasRetryFallback = false;
 
     emit stateChanged(QStringLiteral("整理思维导图…"));
     startRequest(gen, videoPath, lines, 0, QString());
@@ -220,10 +228,14 @@ void MindMapGenerator::startRequest(int gen, const QString &videoPath,
                                     const QString &rejectReason)
 {
     LlmUtils::ChatParams params;
-    // 4000：glm-4-flash 上限内给足余量（2048 实测被大材料截断 → JSON 无效）；
+    // 4000：单次输出预算给足余量（2048 实测被大材料截断 → JSON 无效）；
     // 即便仍截断，MindMap::parseLlmJson 的截断抢救也能补齐救活
     params.maxNewTokens = 4000;
-    params.temperature = 0.2;
+    // 0.2 → 0.6 + presence_penalty 0.8（2026-10-19 实测抓包：低温下模型塌缩成
+    // 复读循环——"质心位置" 重复 365 次直到截断；升温+重复惩罚双管治理，
+    // "组织归类"任务本身也不需要低温求稳）
+    params.temperature = 0.6;
+    params.presencePenalty = 0.8;
     // 云端并发闸：与其他批量管线（总结/卡片/知识点）并跑时排队而非连环 429
     params.queueIfBusy = true;
 
@@ -278,12 +290,55 @@ void MindMapGenerator::startRequest(int gen, const QString &videoPath,
             MindMap::Node root;
             if (!MindMap::parseLlmJson(text, resolve, &root) || root.children.isEmpty()
                 || root.title == QStringLiteral("无")) {
-                // 原始输出落日志：下次「模型输出无效」不用再猜是截断还是别的
+                // 全量原文落盘（2026-10-19）：日志只留末尾 120 字不够诊断穿透抢救链的
+                // 罕见坏形态；原文存 AppData/logs/，文件路径写日志，下次可直接复现
+                QString dumpPath;
+                {
+                    const QDir logDir(QStandardPaths::writableLocation(
+                        QStandardPaths::AppDataLocation)
+                        + QStringLiteral("/logs"));
+                    if (logDir.mkpath(QStringLiteral("."))) {
+                        dumpPath = logDir.absoluteFilePath(
+                            QStringLiteral("mindmap_fail_%1.txt")
+                                .arg(QDateTime::currentDateTime().toString(
+                                    QStringLiteral("yyyyMMdd_hhmmss"))));
+                        QFile f(dumpPath);
+                        if (f.open(QIODevice::WriteOnly | QIODevice::Truncate))
+                            f.write(text.toUtf8());
+                        else
+                            dumpPath.clear();
+                    }
+                }
                 Logger::instance().warn(QStringLiteral(
-                    "思维导图：模型输出无法整理成导图（len=%1）末尾120字：%2")
+                    "思维导图：模型输出无法整理成导图（len=%1）开头120字：%2 … "
+                    "末尾120字：%3%4")
                                             .arg(text.size())
-                                            .arg(text.right(120)));
-                emit failed(videoPath, QStringLiteral("未能从材料整理出思维导图（模型输出无效）"));
+                                            .arg(text.left(120).simplified())
+                                            .arg(text.right(120))
+                                            .arg(dumpPath.isEmpty()
+                                                     ? QString()
+                                                     : QStringLiteral(" 全文已存：%1").arg(dumpPath)));
+                // 解析失败自动重试一次（与质量体检共用 attempt 通道）：偶发的非法 JSON
+                // 不再让整个任务直接失败——重试仍失败才放弃（2026-10-19 用户实测
+                // 修复版仍有 1/次 穿透，宁可多一次 ~10s 请求换取链路自愈）
+                if (attempt == 0) {
+                    emit stateChanged(QStringLiteral("模型输出异常，自动重试…"));
+                    m_busy = true;
+                    startRequest(gen, videoPath, lines, 1,
+                                 QStringLiteral("上一次输出不是合法 JSON（原文已存日志），"
+                                                "请严格输出配对正确的 JSON"));
+                    return;
+                }
+                // 重试轮彻底失败：第一轮若有可用成果（被质量体检退回的那份）回落采用
+                if (m_hasRetryFallback) {
+                    Logger::instance().warn(
+                        QStringLiteral("思维导图：重试输出无效，回落采用第一轮结果"));
+                    emit finished(videoPath, m_retryFallback);
+                    return;
+                }
+                emit failed(videoPath,
+                            QStringLiteral("未能从材料整理出思维导图（模型两次输出均无效，"
+                                           "原文已存日志）"));
                 return;
             }
             // 质量体检（2026-10-18）：明显退化（节点过少/分支过少/全平铺/叶子大量缺
@@ -294,6 +349,8 @@ void MindMapGenerator::startRequest(int gen, const QString &videoPath,
                 Logger::instance().warn(
                     QStringLiteral("思维导图：质量体检未过（%1），自动重试").arg(bad));
                 emit stateChanged(QStringLiteral("导图质量自检未过（%1），自动重试…").arg(bad));
+                m_retryFallback = root; // 暂存：重试轮失败时回落采用（聊胜于无）
+                m_hasRetryFallback = true;
                 m_busy = true;
                 startRequest(gen, videoPath, lines, 1, bad);
                 return;
@@ -303,10 +360,18 @@ void MindMapGenerator::startRequest(int gen, const QString &videoPath,
                     QStringLiteral("思维导图：重试后体检仍未过（%1），接受结果").arg(bad));
             emit finished(videoPath, root);
         },
-        [this, gen, videoPath](const QString &reason) {
+        [this, gen, videoPath, attempt](const QString &reason) {
             if (gen != m_generation.load())
                 return;
             m_busy = false;
+            // 重试轮网络层失败（429/超时等）：第一轮有可用成果则回落采用，
+            // 别让重试把已经拿到手的结果拖垮
+            if (attempt > 0 && m_hasRetryFallback) {
+                Logger::instance().warn(QStringLiteral(
+                    "思维导图：重试请求失败（%1），回落采用第一轮结果").arg(reason));
+                emit finished(videoPath, m_retryFallback);
+                return;
+            }
             emit failed(videoPath, reason);
         });
 

@@ -13,10 +13,10 @@
 namespace {
 
 constexpr int kPackCharBudget = 6000; // 每包（一次请求）的分段材料字符预算（输入侧）
-constexpr int kCardsPerPack = 3;      // 每包最多卡片数（输出侧：详解 350 字/卡 × 3 ≈ 3400 tokens，
-                                      // 留出余量防 JSON 被输出上限截断——截断会导致整包解析失败）
+constexpr int kCardsPerPack = 2;      // 每包最多卡片数（输出侧：详解 800 字/卡 × 2 ≈ 2800 tokens
+                                      // + JSON 结构，留余量防输出上限截断——截断会整包解析失败）
 constexpr int kPackConcurrency = 3;   // 并发在途请求数（与内容总结一致，实测无 429）
-constexpr int kPackMaxTokens = 3800;  // GLM-4-Flash 输出上限约 4K tokens，留安全余量
+constexpr int kPackMaxTokens = 4000;  // 单包输出预算：详解较长时防 JSON 被截断
 
 QString hmsLabel(qint64 ms)
 {
@@ -56,16 +56,17 @@ QString buildPackPrompt(const QStringList &bodies)
         "不要输出任何解释文字或代码块标记，格式：\n"
         "[{\"idx\":段号,\"title\":\"简短标题(不超过12字)\","
         "\"summary\":\"本段核心内容概括(100~150字)\","
-        "\"detail\":\"详细讲解(300~500字)\","
+        "\"detail\":\"详细讲解(500~800字)\","
         "\"keywords\":[\"关键词1\",\"关键词2\"],"
         "\"type\":\"summary|keypoint|concept|formula|example\"}]\n"
         "规则：\n"
         "1. type 按内容选：summary=章节总结 keypoint=重点强调 concept=概念讲解 "
         "formula=公式推导 example=例题演示\n"
         "2. summary 是概括：说清这段讲了什么、结论是什么；detail 是详解："
-        "把该段的知识内容展开讲清楚（定义/原理/推导步骤/例子/易错点，按 type 定侧重），"
+        "把该段的知识内容展开讲透（定义/原理/推导步骤/例子/易错点/引申，按 type 定侧重，"
+        "材料里有相关内容就讲到位，不要为篇幅刻意精简），"
         "忠实于字幕材料，不要编造材料里没有的内容，不要写套话\n"
-        "3. detail 里可用「；」或换行分点，控制在 500 字以内，确保 JSON 完整不截断；"
+        "3. detail 里可用「；」或换行分点，控制在 800 字以内，确保 JSON 完整不截断；"
         "detail 内对比/分类/参数类内容可用 Markdown 管道表格（| 列 | 列 |，换行用\\n），"
         "公式用普通字符不要用 LaTeX\n"
         "4. keywords 给 2~5 个该段关键词；idx 必须使用材料中的全局段号\n"
@@ -166,7 +167,7 @@ CardGenerator::CardGenerator(QObject *parent)
     else
         Logger::instance().info(QStringLiteral(
             "知识卡片：未配置在线 API Key——生成时将提示配置"
-            "（open.bigmodel.cn 注册即得免费 GLM-4-Flash）"));
+            "（open.bigmodel.cn 注册即得免费 GLM-4-Flash-250414）"));
 }
 
 CardGenerator::~CardGenerator()
@@ -211,7 +212,7 @@ void CardGenerator::generateAsync(const QString &videoPath,
     if (!available()) {
         emit failed(videoPath, QStringLiteral(
                                    "未配置在线 API Key：请在「设置 → 在线 API」粘贴 Key"
-                                   "（默认免费大模型 GLM-4-Flash，open.bigmodel.cn 注册即得）"));
+                                   "（默认免费大模型 GLM-4-Flash-250414，open.bigmodel.cn 注册即得）"));
         return;
     }
     m_busy = true;

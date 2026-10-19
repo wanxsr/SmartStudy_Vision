@@ -1,5 +1,5 @@
 // ===== AI 助手云端意图探针 =====
-// 用真实在线 Key 打一次 glm-4-flash，校验"提示词 → 严格 JSON → 指令"契约在真模型下
+// 用真实在线 Key 打一次 glm-4-flash-250414，校验"提示词 → 严格 JSON → 指令"契约在真模型下
 // 成立（离线规则另有 agent_rules_selftest，不依赖网络）。读取用户已配置的 llm/apiKey。
 // 用法：见 tools/tests/assistant_cloud_probe.sh（编译运行一步完成）。
 #include <QApplication>

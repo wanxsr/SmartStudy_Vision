@@ -45,6 +45,11 @@ QVector<QPair<double, double>> speechSpansOfAudio(const QString &audioPath,
                                                   const QString &ffmpeg,
                                                   double noiseDb = -30.0);
 
+// 清扫系统临时目录里崩溃/断电遗留的 ASR 孤儿文件：窗口切片（生命周期秒~分钟，
+// 超 6h 判定属主已不在）与整片缓存的半截 .part（大视频写入也就分钟级，超 24h 判孤儿）。
+// 启动时调用一次即可；正在被其他会话使用的文件因年龄阈值不会误删。
+void cleanupStaleTempArtifacts();
+
 } // namespace AsrHelpers
 
 #endif // ASRHELPERS_H

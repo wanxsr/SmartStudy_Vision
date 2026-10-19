@@ -45,10 +45,9 @@ int subtitleWeight();              // 字幕字重 400/600/700(默认 600 半粗
 int silenceKeepMarginMs();         // 导出切静音时每段保留缓冲 ms(默认 150)
 QString llamaCliPath();            // llama-cli 可执行文件(空=自动在 tools/llama 找)
 QString polishModelPath();         // 字幕校对模型 GGUF(空=自动找, 默认 1.5B)
-bool autoPolishSubtitles();        // 识别窗口完成后是否自动 LLM 校对(默认开)
 QString llmApiBase();              // OpenAI 兼容 API 地址(base_url, 如 https://api.xxx/v1)
 QString llmApiKey();               // API Key
-QString llmApiModel();             // 在线模型名
+QString llmApiModel();             // 在线模型名(默认 glm-4-flash-250414，免费)
 QString llmApiVisionModel();       // 视觉模型名(默认 glm-4v-flash，免费图像理解)
 QString denoiseMode();             // 音频降噪算法: "standard"(afftdn, 音乐类适用) / "ai"(默认, arnndn)
 QString denoiseStrength();         // 降噪强度: "light"/"medium"(默认)/"strong"
@@ -151,7 +150,6 @@ private:
     QComboBox *m_asrLang = nullptr;     // 识别语言（zh/en/ja/ko/yue）
     QLineEdit *m_llamaCli = nullptr;      // llama-cli.exe 路径（空=自动在 tools/llama 找）
     QComboBox *m_polishModel = nullptr;   // 字幕校对模型下拉（自动发现 tools/llama 下 .gguf）
-    bool m_autoPolish = true;             // 自动 LLM 校对字幕
     QLineEdit *m_apiBase = nullptr;       // 在线 API base_url
     QLineEdit *m_apiKey = nullptr;        // 在线 API Key
     QLineEdit *m_apiModel = nullptr;      // 在线模型名

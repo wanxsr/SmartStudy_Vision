@@ -32,6 +32,7 @@ public:
 signals:
     void contentChanged();
     void seekRequested(qint64 ms);
+    void polishRequested(); // 手动 AI 校对当前视频字幕（不再自动执行）
 
 private:
     void buildUi();
@@ -43,6 +44,7 @@ private:
     void deleteSelectedRows();          // 删除所选字幕行
     void flashHint(const QString &msg); // 提示行短暂变红显示错误信息
 
+    QPushButton *m_polishBtn = nullptr; // AI 校对（手动触发）
     QPushButton *m_importBtn = nullptr;
     QPushButton *m_exportBtn = nullptr;
     QLabel *m_hintLabel = nullptr;

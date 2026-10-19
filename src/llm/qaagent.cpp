@@ -495,7 +495,7 @@ void QaAgent::askAsync(const QString &videoPath, const QString &question, qint64
     };
     const auto postSingle = [&](const QString &prompt) {
         LlmUtils::ChatParams params;
-        params.maxNewTokens = 2048;
+        params.maxNewTokens = 3072;
         params.temperature = 0.3;
         m_reply = LlmUtils::postChat(prompt, params, okGuard, failGuard, onDelta);
     };
@@ -527,7 +527,8 @@ void QaAgent::askAsync(const QString &videoPath, const QString &question, qint64
             "材料里没有依据的内容不要编造；材料不足时如实说明。"
             "每个 [时:分:秒] 都必须逐字来自材料，禁止编造材料里不存在的时间。"
             "若问题带「这里/现在/这段」等指代，优先依据「当前播放位置附近」的材料。"
-            "回答控制在 300 字内。\n\n%1\n"
+            "回答要讲解全面、条理清晰：先直接回答，再分点展开（背景/原理/步骤/例证，"
+            "按问题性质取用），材料里有相关内容就讲到位，不要为篇幅刻意精简；控制在 900 字内。\n\n%1\n"
             "用户问题：%2")
             .arg(material, m_question));
         return;
@@ -740,7 +741,7 @@ void QaAgent::launchTextChunk(int chunkIndex)
     }
     LlmUtils::ChatParams params;
     params.queueIfBusy = true; // 云端并发闸：提炼链与总结并跑时排队而非连环 429
-    params.maxNewTokens = 2048;
+    params.maxNewTokens = 3072;
     params.temperature = 0.3;
     QNetworkReply *reply = LlmUtils::postChat(
         prompt, params,

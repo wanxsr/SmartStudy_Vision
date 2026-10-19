@@ -53,17 +53,19 @@ public:
     void onRecognitionComplete(const QString &path);
     void onRecognitionFailed(const QString &path, const QString &reason);
     void onPolished(const QString &path);
-    void onChunkFinished(const QString &path);
+    void onChunkFinished(const QString &path, int changed = 0);
 
     // ---- 供主窗口其余流程使用 ----
-    bool polishUsable() const;
-    void polishSubtitles(const QString &path);
+    bool polishUsable() const; // 手动 AI 优化可用（1.5B 模型 + 本地推理通道就绪）
+    void polishSubtitles(const QString &path); // 手动触发整片校对（可重复调用）
     void persistSubtitles(const QString &path);
     void cancelPolishFor(const QString &path); // 移除课程：丢弃该视频排队/在跑校对块
     void shutdownPolish() const;               // 关窗：停校对（杀 llama 进程+清排队块）
 
 signals:
     void notifyUser(const QString &message, int timeoutMs); // → 主窗口状态栏
+    // 校对写回字幕存储后通知宿主刷新画面/编辑器（否则存储已变、屏幕仍是旧文本）
+    void subtitlesChanged(const QString &path);
 
 private:
     void queueSubtitleGeneration(const QString &path, bool quiet);
@@ -71,6 +73,9 @@ private:
     void queueSubtitleGenerationChecked(const QString &path, bool quiet);
     void startRecognitionForMedia(const QString &path, qint64 dur, qint64 resumePos, bool hasCues);
     void ensureLiveSubtitleTask();
+    // 模拟引擎运行警示：mock 输出的是固定演示句而非真实转写，字幕“看着不对”的
+    // 最常见原因就是引擎被切在模拟档——开识别前明确告知（Logger + 状态栏）
+    void warnIfMockEngine();
 
     Context m_ctx;
     TaskManager *m_taskMgr = nullptr;
@@ -80,6 +85,7 @@ private:
     QSet<QString> m_failedAsrPaths;          // 本会话整片零字幕：不再自动重试（手动仍允许）
     QMap<QString, int> m_polishPendingCount; // 实时校对按块计数（归零=优化完毕→已保存）
     QMap<QString, int> m_polishChunkTotal;   // 实时校对总块数（任务队列监视行显示 n/total）
+    QMap<QString, int> m_polishChangedSum;   // 实时校对累计修正行数（完成文案如实汇报）
     quint64 m_audioProbeGen = 0;             // 无音频轨后台预检的代次（换片作废迟到结果）
     QString m_liveTaskPath;                  // 当前实时字幕在队列里的监视行对应视频
     QElapsedTimer m_partialPersistClock;     // 部分进度落盘节流（20s）

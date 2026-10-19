@@ -63,6 +63,10 @@ private:
     bool m_busy = false;
     std::atomic<int> m_generation{0};
     QNetworkReply *m_reply = nullptr; // 在跑请求（供 stop 中止；对象由 LlmUtils 释放）
+    // 第一轮已解析成功、被质量体检退回重试时的成果暂存：重试轮若彻底失败
+    //（解析无效）则回落采用它，不让"更好的尝试"毁掉已有的可用结果
+    MindMap::Node m_retryFallback;
+    bool m_hasRetryFallback = false;
 };
 
 #endif // MINDMAPGENERATOR_H

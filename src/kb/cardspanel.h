@@ -38,7 +38,7 @@ public:
 signals:
     void generateRequested(const QString &path);   // 点「生成卡片」→ 主窗口入队（是否结合断点画面读设置）
     void exportDocRequested(const QString &path);  // 导出菜单「整合文档」→ 主窗口出文件对话框（总结+卡片+地图单文件）
-    void exportRequested(const QString &path);     // 导出菜单「Obsidian Vault」→ 主窗口执行增量同步
+    void exportRequested(const QString &path);     // 导出菜单「Markdown 笔记库」→ 主窗口执行增量同步
     void seekRequested(qint64 ms);                 // 双击卡片/点时间戳 → 跳转视频
     void settingsRequested();                      // 点「设置」→ 打开设置的知识卡片页
     void askRequested(const QString &path, const QString &question); // 答疑提问（云端流式）

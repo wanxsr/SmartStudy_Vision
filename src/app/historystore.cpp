@@ -13,7 +13,15 @@
 
 namespace {
 const QString kDbFile = QStringLiteral("history.db");
+
+// null QString 会被 QSqlQuery 绑定成 SQL NULL，撞 NOT NULL 约束（DEFAULT '' 仅对省略列生效）。
+// 典型现场：字幕成稿 model 未知（空）→ subtitle_text.model NOT NULL 写入失败，
+// 整份字幕成稿落不了库。所有 NOT NULL 文本列一律先收敛成非 null 空串。
+QString nz(const QString &s)
+{
+    return s.isNull() ? QString(QStringLiteral("")) : s;
 }
+} // namespace
 
 HistoryStore &HistoryStore::instance()
 {
@@ -107,9 +115,9 @@ bool HistoryStore::ensureDb()
     // recognized 列缺失 = “两级状态”功能上线前的旧表——旧行只会在成稿时刻写入
     //（识别完整/校对完/编辑），因此一次性补 recognized=1, complete=1，
     // 避免旧成稿被当成“未识别完整”而触发续接任务。迁移后新写入的行不受影响。
-    // polished 列缺失 = “已保存未校对可补跑”功能上线前的旧表——旧行保持 polished=0：
-    // 此前“无优化可跑即视为已保存”固化的成稿并未真正校对过（实测猴博士 227 条 0 标点），
-    // 优化器就绪后由协调器自动补跑一轮校对。
+    // polished 列缺失 = 手动 AI 校对功能上线前的旧表——旧行保持 polished=0：
+    // 这些旧成稿可能从未真正校对过，需要时由用户从「工具 → AI 优化字幕」手动补跑
+    //（识别完成后不再自动校对）。
     if (ok) {
         bool hadRecognized = false;
         bool hadPolished = false;
@@ -138,7 +146,7 @@ bool HistoryStore::ensureDb()
             q.exec(QStringLiteral(
                 "ALTER TABLE subtitle_text ADD COLUMN polished INTEGER NOT NULL DEFAULT 0"));
             Logger::instance().info(QStringLiteral(
-                "字幕成稿：已补 polished 列（旧成稿标记为未校对，将在打开时自动补跑优化）"));
+                "字幕成稿：已补 polished 列（旧成稿标记为未校对，可按需手动 AI 优化）"));
         }
     }
     m_dbOk = ok;
@@ -289,16 +297,16 @@ bool HistoryStore::setSubtitleText(const QString &path, qint64 videoSize, qint64
     q.addBindValue(path);
     q.addBindValue(videoSize);
     q.addBindValue(videoMtimeMs);
-    q.addBindValue(model);
-    q.addBindValue(cuesJson);
+    q.addBindValue(nz(model));
+    q.addBindValue(nz(cuesJson));
     q.addBindValue(complete ? 1 : 0);
     q.addBindValue(recognized ? 1 : 0);
     q.addBindValue(polished ? 1 : 0);
     q.addBindValue(now);
     q.addBindValue(videoSize);
     q.addBindValue(videoMtimeMs);
-    q.addBindValue(model);
-    q.addBindValue(cuesJson);
+    q.addBindValue(nz(model));
+    q.addBindValue(nz(cuesJson));
     q.addBindValue(complete ? 1 : 0);
     q.addBindValue(recognized ? 1 : 0);
     q.addBindValue(polished ? 1 : 0);
@@ -393,11 +401,11 @@ void HistoryStore::setSummaryText(const QString &path, const QString &summaryTex
         "ON CONFLICT(path) DO UPDATE SET summary_text=?, video_size=?, video_mtime=?, updated_at=?"));
     const qint64 now = QDateTime::currentMSecsSinceEpoch();
     q.addBindValue(path);
-    q.addBindValue(summaryText);
+    q.addBindValue(nz(summaryText));
     q.addBindValue(videoSize);
     q.addBindValue(videoMtime);
     q.addBindValue(now);
-    q.addBindValue(summaryText);
+    q.addBindValue(nz(summaryText));
     q.addBindValue(videoSize);
     q.addBindValue(videoMtime);
     q.addBindValue(now);

@@ -9,6 +9,7 @@
 #include "silencedetector.h"
 
 #include <QCoreApplication>
+#include <QDateTime>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -131,10 +132,11 @@ QVector<Subtitle::Cue> tokensToCues(const QVector<TokenItem> &tokens, qint64 sta
     auto flush = [&](double nextStartSec) {
         if (cur.text.isEmpty())
             return;
-        // 条目结束 = 末 token 之后最多 0.8s（可读性保留）；下一句紧随则无缝衔接。
-        // 关键：绝不能跨过大段静音把结束时间拖到下一个 token——否则歌声停顿时
-        // 一条 1~2 字的字幕会挂在画面上十几秒
-        double endSec = lastStart + 0.8;
+        // 条目结束 = 末 token 之后留读秒（可读性保留），长句按字数多留一拍
+        // （28 字 ≈ 1.9s）；下一句紧随则无缝衔接。关键：绝不能跨过大段静音把
+        // 结束时间拖到下一个 token——否则歌声停顿时一条 1~2 字的字幕会挂在
+        // 画面上十几秒
+        double endSec = lastStart + 0.8 + 0.04 * charCount;
         if (nextStartSec > 0)
             endSec = qMin(endSec, nextStartSec);
         qint64 endMs = startMs + qint64(endSec * 1000);
@@ -165,7 +167,29 @@ QVector<Subtitle::Cue> tokensToCues(const QVector<TokenItem> &tokens, qint64 sta
             flush(t.startSec + 0.3);
     }
     flush(-1);
-    return cues;
+    // 2 字碎条并回前条（如“x一”“y一”因说话停顿单独成条，观感差）；前条以“开放
+    // 字”收尾（等/在/和/把…，几乎不会是句子收尾）也并回——两者都要求合并后可见
+    // 字数 ≤24，结束时间取较大者（字幕跨停顿多挂一会可接受）
+    QVector<Subtitle::Cue> mergedOut;
+    mergedOut.reserve(cues.size());
+    const auto visLen = [](const QString &s) {
+        int n = 0;
+        for (const QChar c : s)
+            if (!c.isSpace())
+                ++n;
+        return n;
+    };
+    for (const Subtitle::Cue &c : cues) {
+        if (!mergedOut.isEmpty()
+            && (visLen(c.text) <= 2 || Subtitle::endsWithOpenClassChar(mergedOut.last().text))
+            && visLen(mergedOut.last().text) + visLen(c.text) <= 24) {
+            mergedOut.last().text += c.text;
+            mergedOut.last().end = qMax(mergedOut.last().end, c.end);
+            continue;
+        }
+        mergedOut << c;
+    }
+    return mergedOut;
 }
 
 #ifdef Q_OS_WIN
@@ -211,17 +235,76 @@ bool senseVoiceEngineReady(QString *whyNot)
     return true;
 }
 
+void senseVoiceSweepStaleSlices()
+{
+    // 模型目录是切片的优先落点（与模型同目录才能以"CWD+文件名"传参）：目录可写时
+    // 窗口切片写在这里。临时切片正常生命周期是秒~分钟，超 6h = 属主已崩溃/断电，
+    // 一并清扫（与 AsrHelpers::cleanupStaleTempArtifacts 的临时目录清扫配套）。
+    const SenseVoicePaths p = locateSenseVoice();
+    if (p.model.isEmpty())
+        return;
+    const QDir modelDir = QFileInfo(p.model).dir();
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    int removed = 0;
+    const auto slices = modelDir.entryInfoList(
+        QStringList{QStringLiteral("ssv_asr_slice_*.wav")}, QDir::Files);
+    for (const QFileInfo &fi : slices) {
+        if (now - fi.lastModified().toMSecsSinceEpoch() > 6 * 3600 * 1000LL
+            && QFile::remove(fi.absoluteFilePath()))
+            ++removed;
+    }
+    if (removed > 0)
+        Logger::instance().info(QStringLiteral("SenseVoice：清理模型目录遗留切片 %1 个")
+                                    .arg(removed));
+}
+
 QVector<Subtitle::Cue> SenseVoiceEngine::run(const QString &mediaPath, qint64 durationMs,
                                              const ProgressFn &progress, const CueFn &onCue)
 {
-    return runRange(mediaPath, 0, durationMs, progress, onCue);
+    if (durationMs <= 0)
+        return runRange(mediaPath, 0, durationMs, progress, onCue);
+    // 整片按窗滚动识别。窗取 45s 与实时链路同款——实测 sherpa-onnx 的 SenseVoice
+    // 对 ~180s 整段输入会 fail-fast 崩溃（exit=0xC0000409，长序列注意力激活内存
+    // 失控），窗越大越险；45s 是实时链路数周验证过的稳定值。逐窗上报进度、逐条
+    // onCue 流式回传。整片一次调用的旧做法：任务行进度冻结数分钟、长视频整片
+    // wav 常驻内存（3h ≈ 350MB）、取消只能在整片调用结束后生效，且长片必崩。
+    constexpr qint64 kBatchWindowMs = 45000;
+    QVector<Subtitle::Cue> all;
+    all.reserve(int(durationMs / 3000) + 16); // 经验值：约 3s 一条
+    qint64 cursor = 0;
+    while (cursor < durationMs) {
+        if (m_cancel.load())
+            return {}; // 取消：丢弃全部进度（与旧语义一致，由调用方判 cancelRequested）
+        const qint64 len = qMin(kBatchWindowMs, durationMs - cursor);
+        QVector<Subtitle::Cue> part = runRange(mediaPath, cursor, len, nullptr, onCue);
+        if (m_cancel.load())
+            return {};
+        // 窗口边界劈句去重（与实时链路同口径）：前窗 +2s 尾部语境已完整转写跨界句，
+        // 本窗从句中起切会把重叠段再转写一遍
+        if (!part.isEmpty() && !all.isEmpty()) {
+            const auto merged = Subtitle::mergeBoundaryCues(all.last(), part.first());
+            if (merged) {
+                all.last() = *merged;
+                part.removeFirst();
+            }
+        }
+        all += part;
+        cursor += len;
+        // 识别阶段映射到 20~100%（切片/准备约占前段）
+        if (progress)
+            progress(qBound(20, int(cursor * 80 / durationMs) + 20, 100),
+                     QStringLiteral("语音识别"));
+    }
+    return all;
 }
 
 QVector<Subtitle::Cue> SenseVoiceEngine::runRange(const QString &mediaPath, qint64 startMs,
                                                   qint64 durationMs, const ProgressFn &progress,
                                                   const CueFn &onCue)
 {
-    m_cancel.store(false);
+    // 注意：这里绝不能重置 m_cancel——run() 的分块循环逐窗调用本函数，入口重置会
+    // 抹掉窗间落下的取消请求。两个调用方（实时控制器每窗新引擎 resetCancel /
+    // 批量任务新建引擎）都自行负责初始态。
     if (durationMs <= 0)
         return {};
     auto report = [&progress](int pct, const QString &step) {
@@ -267,6 +350,12 @@ QVector<Subtitle::Cue> SenseVoiceEngine::runRange(const QString &mediaPath, qint
         Logger::instance().warn(QStringLiteral("SenseVoice: 音频切片失败(缓存/媒体均未成功)"));
         return {};
     }
+    // 切片用完即删（RAII 兜底）：BGM 事件门/无结果 JSON 等早退路径也绝不能泄漏
+    // 临时切片——此前这些路径不删，每个失败窗口向模型目录/临时目录漏 ~1.4MB
+    struct SliceCleanup {
+        QString path;
+        ~SliceCleanup() { QFile::remove(path); }
+    } sliceGuard{wav};
     report(20, QStringLiteral("语音识别"));
     // 线程数压到一半(≤6)：识别与视频解码共存，避免抢占解码导致丢帧
     const int threads = qBound(2, QThread::idealThreadCount() / 2, 6);
@@ -305,7 +394,6 @@ QVector<Subtitle::Cue> SenseVoiceEngine::runRange(const QString &mediaPath, qint
                        wavBeside ? QFileInfo(wav).fileName() : asciiShortPath(wav)});
     ProcessRegistry::add(&proc); // 退出时统一补杀外部进程
     if (!proc.waitForStarted(15000)) {
-        QFile::remove(wav);
         Logger::instance().warn(QStringLiteral("SenseVoice: 无法启动 %1").arg(p.cli));
         return {};
     }
@@ -314,7 +402,6 @@ QVector<Subtitle::Cue> SenseVoiceEngine::runRange(const QString &mediaPath, qint
         if (m_cancel.load()) {
             proc.kill();
             proc.waitForFinished(3000);
-            QFile::remove(wav);
             return {};
         }
         if (proc.waitForReadyRead(200))
@@ -323,7 +410,6 @@ QVector<Subtitle::Cue> SenseVoiceEngine::runRange(const QString &mediaPath, qint
     proc.waitForFinished(-1);
     out += proc.readAllStandardOutput();
     if (proc.exitCode() != 0) {
-        QFile::remove(wav);
         // sherpa 的 stderr 混在合并流里，此前失败路径直接丢弃 → exit=-1 无因可查
         //（2026-10-16 新机「字幕不能生成」的定位正是靠手工复刻才拿到那行 stderr）
         const QString tail =
@@ -346,7 +432,13 @@ QVector<Subtitle::Cue> SenseVoiceEngine::runRange(const QString &mediaPath, qint
         }
     }
     if (doc.isNull()) {
-        Logger::instance().warn(QStringLiteral("SenseVoice: 输出中无结果 JSON"));
+        // 带上原始输出首尾：无 JSON 的因可能藏在 stderr 混流里（截断/进程异常/版本差异）
+        const QString head = QString::fromUtf8(out.left(200)).simplified();
+        const QString tail = QString::fromUtf8(out.right(400)).simplified();
+        Logger::instance().warn(QStringLiteral(
+            "SenseVoice: 输出中无结果 JSON（exit=0，out=%1B）首:%2 尾:%3")
+                                    .arg(out.size())
+                                    .arg(head, tail));
         return {};
     }
     const QJsonObject obj = doc.object();
@@ -378,10 +470,8 @@ QVector<Subtitle::Cue> SenseVoiceEngine::runRange(const QString &mediaPath, qint
 
     // ---- 3) 人声区间过滤：片头曲/间奏里的纯配乐会诱导幻觉 token，剔除之 ----
     // 门限为设置「人声判定灵敏度」三档（-40 保留弱人声 / -30 标准 / -20 强过滤）
-    // 注意 wav 在此之后才没有别的用途——曾有过早删除导致本过滤静默失效的回归
     const auto spans =
         AsrHelpers::speechSpansOfAudio(wav, ff, AppSettings::asrSpeechGateDb());
-    QFile::remove(wav); // 临时窗口切片用完即删
     if (!spans.isEmpty()) {
         QVector<TokenItem> voiced;
         voiced.reserve(items.size());

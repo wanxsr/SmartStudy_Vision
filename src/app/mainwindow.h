@@ -104,8 +104,8 @@ private:
     void syncSubtitlesFor(const QString &path);
     // 薄转发到 m_subCoord（识别/校对/固化等逻辑的宿主在协调器）
     void persistSubtitles(const QString &path);
-    void polishSubtitles(const QString &path);
-    bool polishUsable() const;
+    // 手动「AI 优化字幕」：当前片直接跑，其他片入队；已保存字幕也可重跑
+    void optimizeSubtitles(const QStringList &paths);
     void startSubtitleGeneration(const QString &path, bool quiet = false);
     // 内容总结成稿：生成完成后落库、打开视频时回填（size/mtime 新鲜度与字幕成稿一致）
     void persistSummary(const QString &path, const QString &text);

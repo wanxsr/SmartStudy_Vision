@@ -51,6 +51,7 @@
 #include <QCloseEvent>
 #include <QResizeEvent>
 #include <QDialog>
+#include <QScreen>
 #include <QDir>
 #include <QAction>
 #include <QActionGroup>
@@ -203,6 +204,10 @@ void MainWindow::resizeEvent(QResizeEvent *event)
 // 这里统一补杀注册过的 ffmpeg/llama-cli 等外部进程，避免孤儿进程占用 CPU
 void MainWindow::closeEvent(QCloseEvent *event)
 {
+    // 助手窗已无 parent（任务栏独立显示）：主窗口关闭时必须显式一并关闭，
+    // 否则它作为最后一个窗口会让进程继续存活（quitOnLastWindowClosed 不触发）
+    if (m_assistant)
+        m_assistant->close();
     // 作废在途的对话嵌帧抓帧（池线程捕获 this；不加此行，退出后线程仍会读成员并
     // invokeMethod 打在半析构对象上——上一轮只中止了三条网络链路，漏了这条线程链路）
     ++m_assistFrameGen;
@@ -287,6 +292,14 @@ void MainWindow::setupCentralLayout()
     m_subCoord = new SubtitleCoordinator(std::move(ctx), m_taskMgr, m_liveSub, this);
     connect(m_subCoord, &SubtitleCoordinator::notifyUser, this,
             [this](const QString &msg, int timeoutMs) { statusBar()->showMessage(msg, timeoutMs); });
+    // 校对每块写回存储 → 当前画面与字幕面板立即用新文本刷新（不重载视频、不打断编辑）
+    connect(m_subCoord, &SubtitleCoordinator::subtitlesChanged, this,
+            [this](const QString &path) {
+                if (path == m_playerWidget->currentFilePath())
+                    m_playerWidget->setSubtitles(SubtitleStore::instance().cues(path));
+                if (path == m_subtitleEditor->videoPath())
+                    m_subtitleEditor->refreshFromStore();
+            });
 
     // 主区域：视频列（左，占满剩余宽度）+ 右侧面板标签区（右，固定自适应宽度）。
     // 右栏宽度恒等于标签贴合宽（panelFittedWidth 自动贴合内容），切换只做显示/隐藏——
@@ -591,6 +604,9 @@ void MainWindow::buildMenus()
     auto *toolMenu = menuBar()->addMenu(QStringLiteral("工具(&T)"));
     // 注：真实逻辑由 wireXxxSignals 统一接线，这里只建动作，避免与工具栏/右键重复并出现假日志
     registerAction(QStringLiteral("tool.subtitle"), toolMenu->addAction(QStringLiteral("生成字幕")));
+    // 字幕校对改为手动入口：识别完成后不再自动跑本地 1.5B 模型
+    registerAction(QStringLiteral("tool.polish"),
+                   toolMenu->addAction(QStringLiteral("AI 优化字幕（重新校对当前视频）")));
     registerAction(QStringLiteral("tool.detect"), toolMenu->addAction(QStringLiteral("检测标签")));
     registerAction(QStringLiteral("tool.silence"), toolMenu->addAction(QStringLiteral("静音分析")));
     // 注：原「知识中心」菜单项已删——知识五视图并入「AI 助手」窗口（2026-10-07 用户定案取代）
@@ -971,6 +987,15 @@ void MainWindow::wireSubtitleSignals()
     });
     connect(m_subtitleEditor, &SubtitleEditorWidget::seekRequested, this,
             [this](qint64 ms) { m_playerWidget->seekToMs(ms); });
+    // 字幕面板上的「AI 校对字幕」：手动触发当前/面板所示视频的整片校对
+    connect(m_subtitleEditor, &SubtitleEditorWidget::polishRequested, this, [this]() {
+        const QString path = m_subtitleEditor->videoPath();
+        if (path.isEmpty()) {
+            statusBar()->showMessage(QStringLiteral("请先打开一个视频再校对字幕"), 4000);
+            return;
+        }
+        optimizeSubtitles({path});
+    });
     // 关键词高亮：填了关键词即自动只给关键词着色（无开关），颜色取「设置→字体」的关键词颜色
 
     // 字幕面板开关：播放器控制栏「字幕面板」按钮（全屏左边）展开/收起字幕编辑器
@@ -981,6 +1006,15 @@ void MainWindow::wireSubtitleSignals()
     // 工具菜单：生成字幕
     connect(action(QStringLiteral("tool.subtitle")), &QAction::triggered, this, [this]() {
         startSubtitleGeneration(m_playerWidget->currentFilePath());
+    });
+    // 工具菜单：AI 优化字幕（手动校对；可对已保存字幕重跑）
+    connect(action(QStringLiteral("tool.polish")), &QAction::triggered, this, [this]() {
+        const QString path = m_playerWidget->currentFilePath();
+        if (path.isEmpty()) {
+            statusBar()->showMessage(QStringLiteral("请先打开一个视频再优化字幕"), 4000);
+            return;
+        }
+        optimizeSubtitles({path});
     });
 
     // 实时字幕：已识别片段写入存储后立即叠加到当前画面（B 站式边看边出），
@@ -1185,7 +1219,7 @@ void MainWindow::wireKnowledgeSignals()
     connect(m_docWidget, &KnowledgeDocWidget::mindMapRequested, this, &MainWindow::showMapDialog);
     connect(m_docWidget, &KnowledgeDocWidget::advancedEditRequested, this,
             &MainWindow::showPointsEditor);
-    // 「导出 .md」= 整合文档（单文件 Markdown）；「Obsidian」= Vault 增量同步
+    // 「导出 .md」= 整合文档（单文件 Markdown）；「笔记库」= Markdown 笔记库增量同步
     connect(m_docWidget, &KnowledgeDocWidget::exportDocRequested, this,
             [this](const QString &path) { exportMergedDocument(path); });
     connect(m_docWidget, &KnowledgeDocWidget::exportObsidianRequested, this,
@@ -1356,10 +1390,8 @@ void MainWindow::onBatchTaskCompleted(int id, const QString &path, TaskOp op, bo
     const bool isCurrent = path == m_playerWidget->currentFilePath();
     if (op == TaskOp::Subtitle && isCurrent)
         syncSubtitlesFor(path);
-    // 后台整片识别完成 = “识别完毕” → 固化成稿；AI 优化由配对的「优化字幕」队列任务接棒，
-    // 不再在此触发 polishSubtitles（当前片的实时识别走 LiveSubtitleController 那条线）
-    // 队列整段识别完成 = 识别完毕（非已保存）：固化进度；若无配对优化任务（自动校对
-    // 关闭/模型缺失），识别完毕即视为已保存
+    // 识别完成 = “识别完毕” → 固化成稿。AI 校对已改为手动入口，这里不再自动触发；
+    // 只有当用户手动排了「优化字幕」任务在队列里时，才把“已保存”留到该任务完成。
     if (ok && op == TaskOp::Subtitle) {
         SubtitleStore::instance().setRecognized(path, true);
         bool polishPending = false;
@@ -1920,6 +1952,8 @@ void MainWindow::showMapDialog()
         m_mapDialog = new QDialog(this, Qt::Window);
         m_mapDialog->setAttribute(Qt::WA_DeleteOnClose);
         m_mapDialog->setWindowTitle(QStringLiteral("知识地图 — 知映"));
+        // 手动缩窗口的尺寸下限（画布太小没法看，统计行+滚动条会挤没）
+        m_mapDialog->setMinimumSize(QSize(880, 560));
         auto *lay = new QVBoxLayout(m_mapDialog);
         lay->setContentsMargins(0, 0, 0, 0);
         m_mapDialogView = new KnowledgeMapWidget(m_mapDialog);
@@ -1933,10 +1967,18 @@ void MainWindow::showMapDialog()
     }
     refreshKnowledgeMap(); // 打开即铺最新数据（含视频下拉）
     m_mapDialogView->setCurrentVideo(m_playerWidget->currentFilePath());
-    if (!m_mapDialog->isVisible())
-        m_mapDialog->showMaximized();
-    else
+    if (!m_mapDialog->isVisible()) {
+        // 固定默认尺寸打开（2026-10-18 用户定案：不默认最大化，还原也不塌到
+        // 布局最小值）；屏幕可用区放不下时夹紧到屏内。弹窗 WA_DeleteOnClose，
+        // 每次打开都回到这个默认值。
+        QSize sz(1200, 760);
+        if (QScreen *sc = m_mapDialog->screen())
+            sz = sz.boundedTo(sc->availableGeometry().size() - QSize(80, 120));
+        m_mapDialog->resize(sz);
+        m_mapDialog->show();
+    } else {
         m_mapDialog->raise();
+    }
 }
 
 // 知识视图常驻 AI 助手窗口右侧（openAssistant：左对话+右知识五视图，无独立知识窗口）。
@@ -1968,24 +2010,24 @@ void MainWindow::exportCardsToObsidian(const QString &path)
     if (path.isEmpty())
         return;
     if (!ObsidianExport::configured()) {
-        showStatusMessage(QStringLiteral("未设置 Obsidian Vault 目录（设置 → 知识卡片）"), 5000);
+        showStatusMessage(QStringLiteral("未设置 Markdown 笔记库目录（设置 → 知识卡片）"), 5000);
         return;
     }
     const ObsidianExport::Result r = ObsidianExport::exportVideo(path);
     if (!r.errors.isEmpty()) {
-        showStatusMessage(QStringLiteral("导出 Obsidian 失败：%1").arg(r.errors.first()), 6000);
-        Logger::instance().warn(QStringLiteral("Obsidian 导出失败：%1 — %2")
+        showStatusMessage(QStringLiteral("导出笔记库失败：%1").arg(r.errors.first()), 6000);
+        Logger::instance().warn(QStringLiteral("笔记库导出失败：%1 — %2")
                                     .arg(QFileInfo(path).fileName(), r.errors.join(QStringLiteral("；"))));
         return;
     }
-    const QString msg = QStringLiteral("已同步到 Obsidian：新增 %1、更新 %2、清理 %3、未变 %4")
+    const QString msg = QStringLiteral("已同步到 Markdown 笔记库：新增 %1、更新 %2、清理 %3、未变 %4")
                             .arg(r.written)
                             .arg(r.updated)
                             .arg(r.removed)
                             .arg(r.skipped);
     showStatusMessage(msg, 6000);
     Logger::instance().info(
-        QStringLiteral("Obsidian 导出（%1）：%2").arg(QFileInfo(path).fileName(), msg));
+        QStringLiteral("笔记库导出（%1）：%2").arg(QFileInfo(path).fileName(), msg));
 }
 
 // 知识文档整合导出：总结+卡片+知识地图+术语索引 → 用户选定位置的单个 Markdown 文件。
@@ -2201,23 +2243,21 @@ void MainWindow::onSubtitleToggleRequested(bool enabled)
             return;
         }
         m_playerWidget->setSubtitleEnabled(true);
-        // 状态标记决定动作：已保存已校对→直接叠加；已保存未校对/已识别未优化→叠加+补优化；
-        // 未识别完整→叠加+续接
+        // 状态标记决定动作：已有识别完整的字幕→直接叠加；未识别完整→续接识别。
+        // AI 校对不再自动补跑（手动入口：工具 → AI 优化字幕）。
         m_subCoord->ensureCachedSubtitles(path);
         const bool hasCues = SubtitleStore::instance().hasCues(path);
         const bool recognized = SubtitleStore::instance().isRecognized(path);
-        const bool complete = SubtitleStore::instance().isComplete(path);
         const bool polished = SubtitleStore::instance().isPolished(path);
         if (hasCues)
             m_playerWidget->setSubtitles(SubtitleStore::instance().cues(path));
         if (!hasCues || !recognized)
             startSubtitleGeneration(path);
-        else if ((!complete || !polished) && polishUsable())
-            polishSubtitles(path); // 补跑优化（识别完毕未保存，或旧成稿从未校对）
-        if (hasCues && complete)
-            statusBar()->showMessage(polished ? QStringLiteral("字幕已保存，直接调用")
-                                              : QStringLiteral("已加载字幕，正在补跑 AI 校对"),
-                                     3000);
+        if (hasCues && recognized)
+            statusBar()->showMessage(
+                polished ? QStringLiteral("字幕已保存，直接调用")
+                         : QStringLiteral("已加载字幕（尚未 AI 校对，可用「工具 → AI 优化字幕」）"),
+                4000);
     } else {
         m_playerWidget->setSubtitleEnabled(false);
         m_liveSub->stop(); // 停止实时识别（已识别的字幕保留）
@@ -2225,16 +2265,101 @@ void MainWindow::onSubtitleToggleRequested(bool enabled)
     }
 }
 
-// 字幕状态机已迁至 SubtitleCoordinator：这里保留薄转发，既有的 UI 侧调用点不动
-bool MainWindow::polishUsable() const
+// 手动「AI 优化字幕」入口（工具菜单 / 课程列表右键）。
+// 识别完成后不再自动校对，用户在这里显式触发：
+//   · 当前播放视频 → 直接交给协调器（画面里可见“AI 优化字幕（n/N 块）”监视行）；
+//   · 其他视频 → 入「优化字幕」任务队列（顺序执行、可取消）。
+// 已完成过的字幕也允许重跑（TaskOp::Polish 可重复），便于改完文本再校对一遍。
+void MainWindow::optimizeSubtitles(const QStringList &paths)
 {
-    return m_subCoord && m_subCoord->polishUsable();
-}
+    if (!m_subCoord || !m_taskMgr) {
+        statusBar()->showMessage(QStringLiteral("AI 优化暂不可用"), 4000);
+        return;
+    }
+    if (paths.isEmpty()) {
+        statusBar()->showMessage(QStringLiteral("请先选择要优化字幕的视频"), 4000);
+        return;
+    }
+    if (!m_subCoord->polishUsable()) {
+        showStatusMessage(
+            QStringLiteral("AI 优化不可用：未找到本地校对模型或推理程序（设置 → 通用 可检查）"),
+            8000);
+        Logger::instance().warn(
+            QStringLiteral("AI 优化：引擎未就绪（缺 1.5B 模型或 llama-server/llama-cli）"));
+        return;
+    }
 
-void MainWindow::polishSubtitles(const QString &path)
-{
-    if (m_subCoord)
-        m_subCoord->polishSubtitles(path);
+    const QString current = m_playerWidget->currentFilePath();
+    QStringList queued;
+    QStringList skipped;
+    int direct = 0;
+    for (const QString &path : paths) {
+        if (path.isEmpty())
+            continue;
+        const QString name = QFileInfo(path).fileName();
+        if (!m_courseList->hasPath(path)) {
+            skipped << QStringLiteral("%1（不在课程列表）").arg(name);
+            continue;
+        }
+        m_subCoord->ensureCachedSubtitles(path);
+        if (!SubtitleStore::instance().hasCues(path)) {
+            skipped << QStringLiteral("%1（还没有字幕）").arg(name);
+            continue;
+        }
+        if (!SubtitleStore::instance().isRecognized(path)) {
+            skipped << QStringLiteral("%1（字幕识别未完成）").arg(name);
+            continue;
+        }
+        // 该视频已有校对在跑：不重复提交（当前片看监视行，队列片看任务行）
+        const int lid = m_taskMgr->liveTaskId(path, TaskOp::Polish);
+        const auto liveState = lid >= 0 ? m_taskMgr->stateOf(lid) : std::nullopt;
+        if (liveState && *liveState == TaskState::Running) {
+            skipped << QStringLiteral("%1（正在优化）").arg(name);
+            continue;
+        }
+        bool pending = false;
+        for (const TaskItem &t : m_taskMgr->tasks()) {
+            if (t.path == path && t.op == TaskOp::Polish
+                && (t.state == TaskState::Queued || t.state == TaskState::Running)) {
+                pending = true;
+                break;
+            }
+        }
+        if (pending) {
+            skipped << QStringLiteral("%1（优化任务已在队列）").arg(name);
+            continue;
+        }
+        if (path == current) {
+            m_subCoord->polishSubtitles(path); // 当前片直接跑，进度挂监视行
+            ++direct;
+        } else {
+            queued << path;
+        }
+    }
+
+    int added = 0;
+    if (!queued.isEmpty()) {
+        // 清掉旧的“优化完成”行，避免用户误以为这次没有执行
+        for (const QString &p : queued)
+            m_taskMgr->removeCompletedTasks(p, TaskOp::Polish);
+        added = enqueueTasks(queued, TaskOp::Polish, QString(), true);
+    }
+
+    QString msg;
+    if (direct > 0)
+        msg = QStringLiteral("已开始 AI 优化当前视频字幕");
+    if (added > 0)
+        msg += QStringLiteral("%1已加入 %2 个视频的 AI 优化任务")
+                   .arg(msg.isEmpty() ? QString() : QStringLiteral("；"))
+                   .arg(added);
+    if (!skipped.isEmpty())
+        msg += QStringLiteral("%1未处理：%2")
+                   .arg(msg.isEmpty() ? QString() : QStringLiteral("；"),
+                        skipped.join(QStringLiteral("、")));
+    if (msg.isEmpty())
+        msg = QStringLiteral("没有可优化的字幕（请先生成字幕）");
+    showStatusMessage(msg, 8000);
+    Logger::instance().info(QStringLiteral("AI 优化字幕（手动）：%1").arg(msg));
 }
 
 void MainWindow::persistSubtitles(const QString &path)
@@ -2301,11 +2426,14 @@ void MainWindow::purgeVideoData(const QString &path)
         rebuildRecentMenu();
     }
 
-    // 正在展示该视频的面板跟着清空
+    // 正在展示该视频的面板跟着清空（只清真的在显示它的：删视频 B 不得清掉
+    // 正在看视频 A 的面板——此前 doc/points 两处无守卫，删 B 面板 A 被清空）
     if (m_summaryWidget->videoPath() == path)
         m_summaryWidget->setVideo(QString(), 0);
-    m_docWidget->setVideo(QString());
-    m_pointsPanel->setVideo(QString(), 0);
+    if (m_docWidget->videoPath() == path)
+        m_docWidget->setVideo(QString());
+    if (m_pointsPanel->videoPath() == path)
+        m_pointsPanel->setVideo(QString(), 0);
     if (m_subtitleEditor->videoPath() == path)
         m_subtitleEditor->setVideo(QString());
 
@@ -2369,6 +2497,11 @@ void MainWindow::handleCourseAction(const QString &path, const QString &op)
             QStringLiteral("已为 %1 个视频加入字幕识别与标签检测任务").arg(subAdded), 6000);
     } else if (op == QStringLiteral("subtitle")) {
         startSubtitleGeneration(path);
+    } else if (op == QStringLiteral("polish")) {
+        optimizeSubtitles({path});
+    } else if (op == QStringLiteral("polishMulti")) {
+        const QStringList sel = m_courseList->selectedPaths();
+        optimizeSubtitles(sel.isEmpty() ? QStringList{path} : sel);
     } else if (op == QStringLiteral("detect")) {
         runClipKeywords(path, QString());
     } else if (op == QStringLiteral("knowledge")) {
@@ -2478,8 +2611,11 @@ void MainWindow::rebuildRecentMenu()
 void MainWindow::openAssistant()
 {
     if (!m_assistant) {
-        // 提问+知识合并单窗：构造后立即把知识五视图挂进右侧（无独立知识窗口形态）
-        m_assistant = new AssistantDialog(this);
+        // 提问+知识合并单窗：构造后立即把知识五视图挂进右侧（无独立知识窗口形态）。
+        // 无 parent：任务栏独立显示、最小化进任务栏（不再缩到屏幕左下角），可与主
+        // 窗口并行使用；生命周期仍随主窗口（destroyed 时一并删除，closeEvent 先关它）
+        m_assistant = new AssistantDialog;
+        connect(this, &QObject::destroyed, m_assistant, &QObject::deleteLater);
         if (m_hub)
             m_assistant->attachKnowledge(m_hub);
         connect(m_assistant, &AssistantDialog::userSubmitted, this,
@@ -2649,7 +2785,7 @@ void MainWindow::assistantTaskNote(const QString &path, TaskOp op, bool ok, cons
                   : QStringLiteral("关键画面挑选失败：") + message;
         break;
     case TaskOp::Quiz:
-        text = ok ? QStringLiteral("自测题已生成，在知识文档「自测题」节（Obsidian 里答案可折叠）。")
+        text = ok ? QStringLiteral("自测题已生成，在知识文档「自测题」节（导出后答案可折叠）。")
                   : QStringLiteral("自测题生成失败：") + message;
         break;
     case TaskOp::AiClip:
@@ -2703,7 +2839,7 @@ QString MainWindow::assistantCapabilityHtml() const
         html += QStringLiteral("<br><br>试试直接说，例如：「帮我生成这节课的复习导图」");
     else
         html += QStringLiteral(
-            "<br><br>生成与答疑类功能需要在线 API Key（设置 → 在线 API，GLM-4-Flash 免费注册即得）；"
+            "<br><br>生成与答疑类功能需要在线 API Key（设置 → 在线 API，GLM-4-Flash-250414 免费注册即得）；"
             "跳转/搜索/打开知识中心等指令离线可用。");
     return html;
 }
@@ -2881,7 +3017,7 @@ void MainWindow::dispatchAssistantCommand(const AgentCommand &cmd)
         const int count = cmd.params.value(QStringLiteral("count")).toInt(&okCount);
         enqueueTasks({path}, TaskOp::Quiz, okCount ? QString::number(count) : QString(), false,
                      QFileInfo(path).fileName());
-        reply(QStringLiteral("正在出题，完成后在知识文档「自测题」节查看（对 Obsidian 导出同样有效）。"));
+        reply(QStringLiteral("正在出题，完成后在知识文档「自测题」节查看（对笔记库导出同样有效）。"));
         return;
     }
     if (action == QLatin1String("keyframes")) {
@@ -2990,7 +3126,7 @@ void MainWindow::dispatchAssistantCommand(const AgentCommand &cmd)
         return;
     }
     if (!aiClipAvailable()) {
-        fail(QStringLiteral("该功能需要在线 API Key（设置 → 在线 API，GLM-4-Flash 免费注册即得）。"));
+        fail(QStringLiteral("该功能需要在线 API Key（设置 → 在线 API，GLM-4-Flash-250414 免费注册即得）。"));
         return;
     }
     // 需要字幕的动作而视频还没有字幕 → 链式：先补字幕，完成后自动续跑本动作

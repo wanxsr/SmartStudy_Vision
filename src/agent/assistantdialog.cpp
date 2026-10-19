@@ -73,6 +73,9 @@ QString AssistantDialog::linkifyTimestamps(const QString &plain)
 AssistantDialog::AssistantDialog(QWidget *parent)
     : QDialog(parent, Qt::Window | Qt::FramelessWindowHint) // 千问式无边框小窗（自绘标题条）
 {
+    // 主窗口以无 parent 方式创建本窗：Windows 不把窗口"拥有"于主窗口 →
+    // 任务栏给独立按钮、最小化正常进任务栏（owned 窗口才会缩到屏幕左下角），
+    // 与主窗口并行使用（像浏览器的两个窗口；主窗口可盖住助手，属预期）。
     setWindowTitle(QStringLiteral("AI 助手 — 知映"));
     // 左右分栏的合并单窗：右=知识五视图（主窗口构造后立即 attachKnowledge 挂入）
     resize(1120, 640);
@@ -146,7 +149,8 @@ QWidget *AssistantDialog::buildTitleBar()
     lay->setContentsMargins(10, 0, 6, 0);
     lay->setSpacing(2);
     auto *title = new QLabel(QStringLiteral("AI 助手 — 知映"), m_titleBar);
-    title->setStyleSheet(QStringLiteral("color:#E6E6E6; font-weight:bold;"));
+    // background:transparent：全局主题给 QWidget 的 #2D2D2D 会盖在 #333333 标题条上形成深色补丁
+    title->setStyleSheet(QStringLiteral("color:#E6E6E6; font-weight:bold; background:transparent;"));
     title->setAttribute(Qt::WA_TransparentForMouseEvents); // 按压落到标题条本体 → 拖动
     lay->addWidget(title);
     lay->addStretch(1);

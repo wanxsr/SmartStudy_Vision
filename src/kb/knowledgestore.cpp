@@ -38,6 +38,21 @@ QString likePattern(const QString &term)
     return QLatin1Char('%') + esc + QLatin1Char('%');
 }
 
+// null QString 绑定 QSqlQuery 会变 SQL NULL，撞 NOT NULL 约束（DEFAULT '' 只对"省略列"
+// 生效，显式绑定 NULL 仍报错）——所有 NOT NULL 文本列统一收敛成空串。
+// 这不是理论问题：知识点多来自"总结行"（无时间戳 → snippetNear 返回 null），
+// 曾导致 knowledge_point 每次写入全部失败、知识文档长期缺「知识点索引」一节。
+QString nz(const QString &s)
+{
+    return s.isNull() ? QString(QStringLiteral("")) : s;
+}
+
+// 去空白 + 保证非 null（路径只过 nz：文件名前后的空格可能是有意义的）
+QString nzt(const QString &s)
+{
+    return nz(s.trimmed());
+}
+
 QString aliasesToJson(const QStringList &aliases)
 {
     return QString::fromUtf8(
@@ -60,13 +75,13 @@ QStringList aliasesFromJson(const QString &json)
 KnowledgePoint normalized(const KnowledgePoint &in, const QString &path)
 {
     KnowledgePoint p;
-    p.path = path;
-    p.term = in.term.trimmed().left(kTermCap);
+    p.path = nz(path);
+    p.term = nzt(in.term).left(kTermCap);
     p.startMs = in.startMs;
-    p.snippet = in.snippet.trimmed().left(kSnippetCap);
-    p.source = in.source.trimmed().left(kTermCap);
+    p.snippet = nzt(in.snippet).left(kSnippetCap);
+    p.source = nzt(in.source).left(kTermCap);
     for (const QString &a : in.aliases) {
-        const QString s = a.trimmed().left(kTermCap);
+        const QString s = nzt(a).left(kTermCap);
         if (!s.isEmpty() && s != p.term && !p.aliases.contains(s))
             p.aliases << s;
         if (p.aliases.size() >= kAliasCap)
@@ -194,6 +209,15 @@ int KnowledgeStore::replaceFor(const QString &path, const QVector<KnowledgePoint
                 QStringLiteral("知识点库：写入「%1」失败：%2").arg(p.term, ins.lastError().text()));
     }
 
+    // 全部写入失败（如 NOT NULL/磁盘/约束错误）：回滚，保留删除前的旧记录——
+    // 否则"抽取成功但 0 条入库"会静默清空该视频知识点，文档随之少一节。
+    if (!unique.isEmpty() && written == 0) {
+        Logger::instance().warn(
+            QStringLiteral("知识点库：%1 条全部写入失败，已回滚保留旧记录").arg(unique.size()));
+        d.rollback();
+        return -1;
+    }
+
     if (!d.commit()) {
         Logger::instance().warn(QStringLiteral("知识点库：提交失败：%1").arg(d.lastError().text()));
         d.rollback();
@@ -219,6 +243,7 @@ int KnowledgeStore::replaceSourceFor(const QString &path, const QString &source,
         seen.insert(p.term);
         unique << p;
     }
+    const QString src = nz(source);
 
     QSqlDatabase d = db();
     if (!d.transaction()) {
@@ -231,7 +256,7 @@ int KnowledgeStore::replaceSourceFor(const QString &path, const QString &source,
     QSqlQuery del(d);
     del.prepare(QStringLiteral("DELETE FROM knowledge_point WHERE path = ? AND source = ?"));
     del.addBindValue(path);
-    del.addBindValue(source);
+    del.addBindValue(src);
     if (!del.exec()) {
         Logger::instance().warn(
             QStringLiteral("知识点库：清理旧记录失败：%1").arg(del.lastError().text()));
@@ -251,10 +276,19 @@ int KnowledgeStore::replaceSourceFor(const QString &path, const QString &source,
         ins.addBindValue(aliasesToJson(p.aliases));
         ins.addBindValue(p.startMs);
         ins.addBindValue(p.snippet);
-        ins.addBindValue(source);
+        ins.addBindValue(src);
         ins.addBindValue(now);
         if (ins.exec())
             ++written;
+    }
+
+    if (!unique.isEmpty() && written == 0) {
+        Logger::instance().warn(
+            QStringLiteral("知识点库：来源「%1」共 %2 条全部写入失败，已回滚")
+                .arg(src)
+                .arg(unique.size()));
+        d.rollback();
+        return -1;
     }
 
     if (!d.commit()) {
@@ -302,7 +336,8 @@ QVector<KnowledgePoint> KnowledgeStore::pointsFor(const QString &path) const
     QSqlQuery q(db());
     q.prepare(QStringLiteral(
         "SELECT path,term,aliases,start_ms,snippet,source,id FROM knowledge_point "
-        "WHERE path = ? ORDER BY start_ms, id"));
+        "WHERE path = ? "
+        "ORDER BY CASE WHEN start_ms > 0 THEN 0 ELSE 1 END, start_ms, id"));
     q.addBindValue(path);
     if (!q.exec()) {
         Logger::instance().warn(

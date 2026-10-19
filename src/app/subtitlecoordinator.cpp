@@ -36,17 +36,35 @@ SubtitleCoordinator::SubtitleCoordinator(Context ctx, TaskManager *taskMgr,
 {
     m_partialPersistClock.start(); // 部分进度落盘节流起点
 
-    // 实时识别完整 → 整片分块校对（用户可边看边改，校对只原位替换文本）
+    // 实时识别完整 → 只做“识别完毕”的状态固化；AI 校对改为用户手动触发
+    //（工具 → AI 优化字幕 / 课程右键），识别完成后不再自动跑本地大模型
     connect(m_liveSub, &LiveSubtitleController::recognitionComplete, this,
             &SubtitleCoordinator::onRecognitionComplete);
-    connect(m_liveSub, &LiveSubtitleController::recognitionComplete, this,
-            &SubtitleCoordinator::polishSubtitles);
     connect(m_liveSub, &LiveSubtitleController::recognitionFailed, this,
             &SubtitleCoordinator::onRecognitionFailed);
+    // 在线校对失败 → 提示用户已回退本地 Qwen（不等于功能失败，仍会完成校对）
+    connect(m_polisher, &TextPolisher::onlineFallback, this, [this](const QString &path) {
+        emit notifyUser(
+            QStringLiteral("在线 AI 校对失败，已回退本地 Qwen（%1）")
+                .arg(QFileInfo(path).fileName()),
+            6000);
+    });
     // 校对修订后即时固化（重启后调用的就是优化稿）
     connect(m_polisher, &TextPolisher::polished, this, &SubtitleCoordinator::onPolished);
     // 按块推进：全部块结束 = 识别+优化都完毕 → 标记“已保存”并固化
     connect(m_polisher, &TextPolisher::chunkFinished, this, &SubtitleCoordinator::onChunkFinished);
+}
+
+// 模拟引擎运行警示：mock 是演示用假引擎（毫秒级固定演示句，非真实转写）。
+// 字幕“一直是演示内容/默认句”的最常见原因就是引擎被切在模拟档——开识别前明确告知。
+void SubtitleCoordinator::warnIfMockEngine()
+{
+    if (resolveAsrEngineId() != QStringLiteral("mock"))
+        return;
+    Logger::instance().warn(QStringLiteral(
+        "当前为模拟引擎：将生成演示字幕而非真实识别结果（设置→引擎 可切回 SenseVoice/自动）"));
+    emit notifyUser(QStringLiteral("当前是模拟引擎，字幕为演示内容；请在 设置→引擎 切回 SenseVoice/自动"),
+                    8000);
 }
 
 // ---- 缓存装载 ----
@@ -63,6 +81,17 @@ void SubtitleCoordinator::ensureCachedSubtitles(const QString &path)
     if (!SubtitleCache::tryLoad(path, &cues, &model, &complete, &recognized, &polished)
         || cues.isEmpty())
         return;
+    // 模拟引擎的演示句不是真实字幕：引擎已切真时，mock 成稿视为污染稿——
+    // 清除缓存记录并按无字幕处理（走正常流程用当前引擎重新识别）。
+    // 现存被 mock 固化的成稿由此自愈（2026-10-19 事故：演示句被固化成“已保存成稿”，
+    // AI 校对在其上“修正 0 行”进一步固化，字幕面板一直显示默认演示句）
+    if (model == QStringLiteral("mock") && resolveAsrEngineId() != QStringLiteral("mock")) {
+        SubtitleCache::remove(path);
+        Logger::instance().info(QStringLiteral(
+            "已清除模拟引擎生成的演示字幕（引擎已切真，将重新识别）：%1")
+                                    .arg(QFileInfo(path).fileName()));
+        return;
+    }
     SubtitleStore::instance().setSubtitleModel(path, model);
     SubtitleStore::instance().setRecognized(path, recognized);
     SubtitleStore::instance().setComplete(path, complete);
@@ -89,6 +118,10 @@ void SubtitleCoordinator::persistSubtitles(const QString &path)
         return;
     if (!SubtitleStore::instance().hasCues(path))
         return;
+    // 模拟引擎的演示句不落库：mock 是演示用假引擎，它的输出一旦被固化成“已保存
+    // 成稿”，之后每次打开都会装载这些假字幕，把真字幕挡在外面（演示稿留在内存即可）
+    if (SubtitleStore::instance().subtitleModel(path) == QStringLiteral("mock"))
+        return;
     if (!SubtitleCache::write(path, SubtitleStore::instance().cues(path),
                               SubtitleStore::instance().subtitleModel(path),
                               SubtitleStore::instance().isComplete(path),
@@ -113,11 +146,13 @@ void SubtitleCoordinator::persistActiveProgress(const QString &path)
         persistSubtitles(path);
 }
 
-// ---- 校对（AI 优化字幕） ----
+// ---- 校对（AI 优化字幕，仅手动触发） ----
 
+// 手动入口的可用条件：只要求本机校对引擎（1.5B 模型 + llama-server/cli）就绪。
+// 不再读取“自动校对”设置——识别完成后不会自动跑，用户点「AI 优化字幕」即可重跑。
 bool SubtitleCoordinator::polishUsable() const
 {
-    return AppSettings::autoPolishSubtitles() && m_polisher && m_polisher->available();
+    return m_polisher && m_polisher->available();
 }
 
 void SubtitleCoordinator::polishSubtitles(const QString &path)
@@ -157,11 +192,13 @@ void SubtitleCoordinator::onPolished(const QString &path)
 {
     Logger::instance().info(QStringLiteral("AI 校对完成：%1")
                                 .arg(QFileInfo(path).fileName()));
-    persistSubtitles(path); // 校对修订后的字幕即时固化（重启后调用的是优化版）
+    emit subtitlesChanged(path); // 先让画面/编辑器用新文本重绘
+    persistSubtitles(path);      // 校对修订后的字幕即时固化（重启后调用的是优化版）
 }
 
-void SubtitleCoordinator::onChunkFinished(const QString &path)
+void SubtitleCoordinator::onChunkFinished(const QString &path, int changed)
 {
+    m_polishChangedSum[path] += changed; // 修正总量（完成文案如实汇报用）
     const int remaining = m_polishPendingCount.value(path, 0) - 1;
     if (remaining > 0) {
         m_polishPendingCount[path] = remaining;
@@ -183,9 +220,14 @@ void SubtitleCoordinator::onChunkFinished(const QString &path)
     // 全部块结束：监视行置完成（「清空已完成」可清）；下轮再校对会复用该行重新起跑
     if (m_taskMgr) {
         const int lid = m_taskMgr->liveTaskId(path, TaskOp::Polish);
-        if (lid >= 0)
-            m_taskMgr->updateTask(lid, TaskState::Ok, QStringLiteral("优化完成"));
+        if (lid >= 0) {
+            const int sum = m_polishChangedSum.value(path);
+            m_taskMgr->updateTask(lid, TaskState::Ok,
+                                  sum > 0 ? QStringLiteral("优化完成（修正 %1 条）").arg(sum)
+                                          : QStringLiteral("已校对，未发现需要修正的内容"));
+        }
     }
+    m_polishChangedSum.remove(path);
     if (!SubtitleStore::instance().hasCues(path))
         return;
     // 本轮校对已完整跑过（即使一块都没改，也标记已校对，避免每次打开都重跑）
@@ -195,7 +237,7 @@ void SubtitleCoordinator::onChunkFinished(const QString &path)
         Logger::instance().info(QStringLiteral("字幕已保存（识别+优化完毕）：%1")
                                     .arg(QFileInfo(path).fileName()));
     } else {
-        Logger::instance().info(QStringLiteral("未校对的旧成稿补跑优化完成：%1")
+        Logger::instance().info(QStringLiteral("AI 优化完成，字幕已更新：%1")
                                     .arg(QFileInfo(path).fileName()));
     }
     persistSubtitles(path);
@@ -209,6 +251,7 @@ void SubtitleCoordinator::cancelPolishFor(const QString &path)
     // 被“已有块在跑”守卫永久挡住（移除课程后重新加入的场景）。一并清掉。
     m_polishPendingCount.remove(path);
     m_polishChunkTotal.remove(path);
+    m_polishChangedSum.remove(path);
 }
 
 void SubtitleCoordinator::shutdownPolish() const
@@ -250,12 +293,17 @@ void SubtitleCoordinator::onRecognitionComplete(const QString &path)
             m_taskMgr->updateTask(lid, TaskState::Ok, QStringLiteral("已识别完整"));
     }
     SubtitleStore::instance().setRecognized(path, true); // 识别完毕
-    if (!polishUsable())
-        SubtitleStore::instance().setComplete(path, true); // 无优化可跑：识别完即已保存
-    persistSubtitles(path); // 固化（complete 标记待优化完成后由块计数翻转）
+    // 识别完成即视为成稿：AI 校对已改为手动入口，不再等优化完成才置“已保存”。
+    // polished 保持原值（false=尚未校对），手动优化完成后由 onChunkFinished 翻转。
+    SubtitleStore::instance().setComplete(path, true);
+    persistSubtitles(path);
     if (m_taskMgr)
         m_taskMgr->start(); // 重新调度：被字幕卡住的总结任务此时可运行
     m_failedAsrPaths.remove(path); // 之前失败过的话，这次成功即解除本会话封锁
+    // 识别已完整 → 停掉控制器（500ms 播放头轮询 + 400ms 落盘定时器不再空转）。
+    // stop() 发的 stateChanged("") 不会移除监视行：该行已置 Ok，按“已完成行保留”
+    if (m_liveSub)
+        m_liveSub->stop();
 }
 
 void SubtitleCoordinator::onRecognitionFailed(const QString &path, const QString &reason)
@@ -280,7 +328,7 @@ void SubtitleCoordinator::onRecognitionFailed(const QString &path, const QString
 // ---- 媒体加载决策与生成入口 ----
 
 // 切换视频的字幕总决策：自动识别开着且字幕显示、新视频无字幕/识别未完整 → 实时识别
-// （部分进度由控制器按覆盖区间续接）；已识别未优化 → 只补跑优化；已保存 → 什么都不做。
+// （部分进度由控制器按覆盖区间续接）；识别已完成 → 直接叠加，不做任何自动优化。
 // 字幕关着则停掉实时识别。“自动识别字幕”关闭时不再自动起识别（手动入口不受影响）。
 void SubtitleCoordinator::handleMediaLoaded(const QString &path, qint64 dur, qint64 resumePos)
 {
@@ -288,7 +336,6 @@ void SubtitleCoordinator::handleMediaLoaded(const QString &path, qint64 dur, qin
     const bool hasCues = SubtitleStore::instance().hasCues(path);
     const bool recognized = SubtitleStore::instance().isRecognized(path);
     const bool complete = SubtitleStore::instance().isComplete(path);
-    const bool polished = SubtitleStore::instance().isPolished(path);
     const bool autoRecognize = AppSettings::autoRecognizeSubtitles();
     const bool subEnabled = m_ctx.subtitlesEnabled && m_ctx.subtitlesEnabled();
     if (autoRecognize && subEnabled && !m_failedAsrPaths.contains(path)
@@ -297,18 +344,10 @@ void SubtitleCoordinator::handleMediaLoaded(const QString &path, qint64 dur, qin
         return; // 识别分支已接管（无音频轨/引擎未就绪预检在后台线程，回调后继续）
     }
     if (hasCues && recognized && !complete) {
-        // 已识别未优化（上次优化被取消/中断/尚未跑完）：只补优化，不重复识别
-        if (polishUsable()) {
-            polishSubtitles(path);
-        } else {
-            SubtitleStore::instance().setComplete(path, true); // 无优化可跑即视为已保存
-            persistSubtitles(path);
-        }
-    } else if (hasCues && recognized && complete && !polished && polishUsable()) {
-        // 旧版“无优化可跑即已保存”固化的未校对成稿：优化器就绪后补跑一轮校对。
-        // 不再走识别（文本与时间轴已定），跑完 polished 落库，之后重开零动作
-        emit notifyUser(QStringLiteral("该视频字幕尚未 AI 校对，正在补跑优化"), 4000);
-        polishSubtitles(path);
+        // 旧状态（识别完但没跑过优化）统一补成“已保存”：识别完成即算成稿，
+        // AI 校对不再自动执行；想重新校对请用「工具 → AI 优化字幕」。
+        SubtitleStore::instance().setComplete(path, true);
+        persistSubtitles(path);
     } else if (autoRecognize && !hasCues && !subEnabled) {
         // 没字幕又没启动识别：唯一原因是字幕开关没开（自动识别总闸），提示一句
         emit notifyUser(QStringLiteral("播放器字幕开关未开启，不会自动识别字幕"), 5000);
@@ -339,6 +378,7 @@ void SubtitleCoordinator::startRecognitionForMedia(const QString &path, qint64 d
                 8000);
             return;
         }
+        warnIfMockEngine();
         // 识别未完整：标记后从续播位置起续接识别（已覆盖区间由控制器自动跳过）
         SubtitleStore::instance().setRecognized(path, false);
         SubtitleStore::instance().setComplete(path, false);
@@ -400,43 +440,21 @@ void SubtitleCoordinator::startSubtitleGeneration(const QString &path, bool quie
                 return;
             }
             if (!complete) {
-                // 已识别未优化（未保存）：只补跑优化，不重复识别。
-                // 当前片直接走校对器；非当前片入队「优化字幕」任务（统一在队列可见）
-                if (polishUsable()) {
-                    if (path == m_ctx.currentVideoPath()) {
-                        if (!quiet)
-                            emit notifyUser(QStringLiteral("字幕已识别未优化，正在补跑优化"),
-                                            4000);
-                        polishSubtitles(path);
-                    } else {
-                        queueSubtitleGeneration(path, quiet);
-                    }
-                } else {
-                    SubtitleStore::instance().setComplete(path, true); // 无优化可跑即已保存
-                    persistSubtitles(path);
-                    if (!quiet)
-                        emit notifyUser(QStringLiteral("该视频已有字幕（可直接叠加/编辑）"),
-                                        4000);
-                }
-                return;
-            }
-            if (!polished && polishUsable()) {
-                // 已保存但从未被校对（旧版“无优化可跑即已保存”固化）：补跑一轮校对
-                if (path == m_ctx.currentVideoPath()) {
-                    if (!quiet)
-                        emit notifyUser(QStringLiteral("该视频字幕尚未 AI 校对，正在补跑优化"),
-                                        4000);
-                    polishSubtitles(path);
-                } else {
-                    queueSubtitleGeneration(path, quiet); // 非当前片入队「优化字幕」任务
-                }
+                // 旧状态（识别完成但没跑过优化）：直接补成“已保存”。AI 校对已改为
+                // 手动入口，这里不再自动起本地大模型任务。
+                SubtitleStore::instance().setComplete(path, true);
+                persistSubtitles(path);
+                if (!quiet)
+                    emit notifyUser(
+                        QStringLiteral("该视频已有字幕；AI 校对未运行，需要时用「工具 → AI 优化字幕」"),
+                        5000);
                 return;
             }
             if (!quiet)
                 emit notifyUser(
-                    polished ? QStringLiteral("字幕已保存（识别+优化完毕），无需重新生成")
-                             : QStringLiteral("该视频已有字幕（可直接叠加/编辑）"),
-                    4000);
+                    polished ? QStringLiteral("字幕已保存（识别+校对完毕），无需重新生成")
+                             : QStringLiteral("该视频已有字幕（尚未 AI 校对，可用「工具 → AI 优化字幕」）"),
+                    5000);
             return;
         }
         // 模型不一致：确认后用新模型覆盖重生成（仅用于不同 ASR 模型之间切换）
@@ -488,6 +506,7 @@ void SubtitleCoordinator::queueSubtitleGeneration(const QString &path, bool quie
 void SubtitleCoordinator::queueSubtitleGenerationChecked(const QString &path, bool quiet)
 {
     m_failedAsrPaths.remove(path); // 显式发起生成 = 用户要求重试，解除会话级自动重试封锁
+    warnIfMockEngine();
     // 当前正在播放的视频：走实时字幕控制器（B 站式边看边出）；
     // 同时在任务队列里挂一行「实时字幕」监视进度（识别完整后自动置为“完成”）
     if (path == m_ctx.currentVideoPath()) {
@@ -510,17 +529,17 @@ void SubtitleCoordinator::queueSubtitleGenerationChecked(const QString &path, bo
         }
         return;
     }
-    // 非当前视频：后台整段生成（已有一条同视频的字幕任务排队/执行中，则不重复加入）
-    // 已识别未优化或已保存但从未校对：只补一条「优化字幕」任务，不重复识别
-    if (m_taskMgr && SubtitleStore::instance().hasCues(path)
-        && SubtitleStore::instance().isRecognized(path)
-        && (!SubtitleStore::instance().isComplete(path)
-            || !SubtitleStore::instance().isPolished(path))) {
-        // 清掉历史的“已完成优化”行：优化器此前不可用/未校对的成稿允许重新入队
-        m_taskMgr->removeCompletedTasks(path, TaskOp::Polish);
-        m_ctx.enqueue({path}, TaskOp::Polish, QString(), quiet);
-        Logger::instance().info(QStringLiteral("已加入队列优化字幕（识别已完成，跳过识别）：%1")
-                                    .arg(QFileInfo(path).fileName()));
+    // 非当前视频：已有识别完成的字幕 → 直接视为成稿，不再重新识别、也不自动优化。
+    // AI 校对应由用户从课程右键「AI 优化字幕」显式触发。
+    if (SubtitleStore::instance().hasCues(path) && SubtitleStore::instance().isRecognized(path)) {
+        if (!SubtitleStore::instance().isComplete(path)) {
+            SubtitleStore::instance().setComplete(path, true);
+            persistSubtitles(path);
+        }
+        if (!quiet)
+            emit notifyUser(
+                QStringLiteral("该视频已有字幕，未重复识别；需要校对可用右键「AI 优化字幕」"),
+                5000);
         return;
     }
     bool pending = false;

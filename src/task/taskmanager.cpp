@@ -142,16 +142,8 @@ TaskAddResult TaskManager::addTasks(const QStringList &paths, TaskOp op, const Q
         }
         m_tasks.append(item);
         ++result.added;
-        // 成对任务：加入「识别字幕」时同时排一条「优化字幕」(AI 校对)，识别完成才执行。
-        // 优化不可用(未开自动校对/缺 1.5B 模型)或已有配对任务时不重复排。
-        if (op == TaskOp::Subtitle && polishAvailable() && !hasQueuedPolishFor(p)) {
-            TaskItem polish;
-            polish.id = m_nextId++;
-            polish.path = p;
-            polish.op = TaskOp::Polish;
-            polish.info = QStringLiteral("等待识别完成…");
-            m_tasks.append(polish);
-        }
+        // 注意：识别完成后不再自动追加「优化字幕」任务——字幕校对改为用户手动触发
+        //（工具 → AI 优化字幕 / 课程列表右键），避免每部新片都白跑数分钟本地 LLM。
     }
     if (result.added == 0) {
         if (result.completed > 0)
@@ -465,13 +457,22 @@ void TaskManager::beginSubtitle(const TaskItem &item)
                    QStringLiteral("识别引擎未就绪：%1（设置→引擎 可检查模型路径）").arg(engineWhy));
         return;
     }
+    // 任务前的字幕快照（须在清标志之前抓）：取消时恢复原状。取消路径原来是
+    // removeCues——把任务开始前就存在的字幕（磁盘缓存装载的部分进度 / 用户编辑过的
+    // 成稿）一并从内存清掉
+    const QVector<Subtitle::Cue> snapshot = SubtitleStore::instance().cues(path);
+    const bool snapRecognized = SubtitleStore::instance().isRecognized(path);
+    const bool snapComplete = SubtitleStore::instance().isComplete(path);
+    const bool snapPolished = SubtitleStore::instance().isPolished(path);
     SubtitleStore::instance().setRecognized(path, false); // 识别中：未识别完整
     SubtitleStore::instance().setComplete(path, false);   // 识别中：更未“已保存”
     // 引擎实例先建好并挂到成员：cancelTask 需要能对在跑的识别发取消请求（杀进度）
     m_subEngine = createAsrEngine();
     m_subCancelRequested.store(false); // 引擎 runRange 入口会重置自身标志，取消与否须在此另记一份
     // 重活放入后台线程：ffmpeg 探测时长 + 引擎生成，结束后把结果传回 GUI 线程
-    const auto future = QtConcurrent::run([this, id, path, engine = m_subEngine]() {
+    const auto future = QtConcurrent::run(
+        [this, id, path, engine = m_subEngine, snapshot, snapRecognized, snapComplete,
+         snapPolished]() {
         const qint64 dur = fetchDurationMs(path);
         if (dur <= 0) {
             QMetaObject::invokeMethod(
@@ -521,20 +522,27 @@ void TaskManager::beginSubtitle(const TaskItem &item)
                 lastPush = now;
                 emitSubtitlePartial(path, partial);
             });
-        // 取消：run 中途被 requestCancel 打断 → 丢弃全部进度（含已流式写入的部分条目），
-        // 并移除配对的「优化字幕」任务（它不该去优化半截字幕）
+        // 取消：run 中途被 requestCancel 打断 → 丢弃全部进度（含已流式写入的部分条目）。
+        // 「优化字幕」已改为手动任务，不属于本次识别、不能被连带移除。
         const bool cancelled = m_subCancelRequested || engine->cancelRequested();
         if (cancelled)
             partial.clear();
         QMetaObject::invokeMethod(
             this,
-            [this, id, path, engine, cues, cancelled]() {
+            [this, id, path, engine, cues, cancelled, snapshot, snapRecognized, snapComplete,
+             snapPolished]() {
                 if (m_subEngine == engine)
                     m_subEngine = nullptr;
                 delete engine;
                 if (cancelled) {
-                    SubtitleStore::instance().removeCues(path);
-                    removePolishSiblings(path);
+                    // 恢复任务前的字幕与状态（无字幕则清干净），识别进度全部丢弃
+                    if (snapshot.isEmpty())
+                        SubtitleStore::instance().removeCues(path);
+                    else
+                        SubtitleStore::instance().setCues(path, snapshot);
+                    SubtitleStore::instance().setRecognized(path, snapRecognized);
+                    SubtitleStore::instance().setComplete(path, snapComplete);
+                    SubtitleStore::instance().setPolished(path, snapPolished);
                     finishCancelled(id, QStringLiteral("用户取消，已丢弃识别进度"));
                     return;
                 }
@@ -1392,25 +1400,8 @@ void TaskManager::beginQuiz(const TaskItem &item)
     m_quizGen->generateAsync(path, cues, titles, okCount ? count : 8);
 }
 
-// ---- 优化字幕（AI 校对）成对任务 ----
-
-bool TaskManager::polishAvailable() const
-{
-    return AppSettings::autoPolishSubtitles() && LlmUtils::locateLlamaCli().isEmpty() == false
-           && QFileInfo::exists(LlmUtils::locateLlamaCli())
-           && LlmUtils::locateGguf(AppSettings::polishModelPath(),
-                                   QStringList{QStringLiteral("1.5b")})
-                  .isEmpty() == false;
-}
-
-bool TaskManager::hasQueuedPolishFor(const QString &path) const
-{
-    for (const TaskItem &t : m_tasks)
-        if (t.path == path && t.op == TaskOp::Polish
-            && (t.state == TaskState::Queued || t.state == TaskState::Running))
-            return true;
-    return false;
-}
+// ---- 优化字幕（AI 校对）任务 ----
+// 只由用户手动入队（工具菜单 / 课程右键）；识别任务完成时不再自动追加配对任务。
 
 void TaskManager::beginPolish(const TaskItem &item)
 {
@@ -1424,10 +1415,17 @@ void TaskManager::beginPolish(const TaskItem &item)
     if (!m_polisher) {
         m_polisher = new TextPolisher(this);
         // 每块流程结束推进一次；被 stop/cancelFor 作废的块不发信号，由取消路径直接收尾
-        connect(m_polisher, &TextPolisher::chunkFinished, this, [this](const QString &p) {
-            if (m_polishTaskId < 0 || m_polishTaskId != m_runningId)
-                return; // 已取消/已收尾/已切到别的任务：迟到信号忽略
-            runPolishNext();
+        connect(m_polisher, &TextPolisher::chunkFinished, this,
+                [this](const QString &p, int changed) {
+                    if (m_polishTaskId < 0 || m_polishTaskId != m_runningId)
+                        return; // 已取消/已收尾/已切到别的任务：迟到信号忽略
+                    m_polishChangedCount += changed;
+                    runPolishNext();
+                });
+        connect(m_polisher, &TextPolisher::onlineFallback, this, [this](const QString &) {
+            if (m_polishTaskId >= 0 && m_polishTaskId == m_runningId)
+                setStatus(m_runningId, TaskState::Running,
+                          QStringLiteral("在线校对失败，已回退本地 Qwen…"));
         });
     }
     if (!m_polisher->available()) {
@@ -1443,6 +1441,7 @@ void TaskManager::beginPolish(const TaskItem &item)
     m_polishCueCount = cues.size();
     m_polishBlockDone = 0;
     m_polishBlockTotal = m_polishQueue.size();
+    m_polishChangedCount = 0;
     runPolishNext(); // 状态文案由 runPolishNext 按块刷新
 }
 
@@ -1451,7 +1450,14 @@ void TaskManager::runPolishNext()
     if (m_polishQueue.isEmpty()) {
         const int id = m_polishTaskId;
         m_polishTaskId = -1;
-        finishTask(id, true, QStringLiteral("已优化 %1 条字幕").arg(m_polishCueCount));
+        // 如实汇报：修正 0 条 = 全片本就干净，不再假装“已优化”
+        finishTask(id, true,
+                   m_polishChangedCount > 0
+                       ? QStringLiteral("已优化 %1 条字幕（修正 %2 条）")
+                             .arg(m_polishCueCount)
+                             .arg(m_polishChangedCount)
+                       : QStringLiteral("已校对 %1 条字幕，未发现需要修正的内容")
+                             .arg(m_polishCueCount));
         return;
     }
     const QVector<Subtitle::Cue> chunk = m_polishQueue.takeFirst();
@@ -1575,20 +1581,6 @@ void TaskManager::cancelTask(int id)
             m_remasterPipe->cancel();
         return;
     }
-}
-
-void TaskManager::removePolishSiblings(const QString &path)
-{
-    bool changed = false;
-    for (int i = m_tasks.size() - 1; i >= 0; --i) {
-        const TaskItem &t = m_tasks.at(i);
-        if (t.path == path && t.op == TaskOp::Polish && t.state == TaskState::Queued) {
-            m_tasks.removeAt(i);
-            changed = true;
-        }
-    }
-    if (changed)
-        emit tasksChanged();
 }
 
 int TaskManager::runningIdIfOp(TaskOp op) const

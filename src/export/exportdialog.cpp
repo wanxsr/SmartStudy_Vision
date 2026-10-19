@@ -303,14 +303,10 @@ ExportDialog::ExportDialog(const QString &srcPath, qint64 durationMs, QWidget *p
     m_denoise = new QCheckBox(QStringLiteral("降噪（音频降噪，抑制背景噪声）"), optBox);
     m_skipSilence = new QCheckBox(QStringLiteral("跳过静音段（按静音分析结果裁剪）"), optBox);
     m_burnSub = new QCheckBox(QStringLiteral("烧录字幕（把已有字幕写进画面）"), optBox);
-    m_srCheck = new QCheckBox(QStringLiteral("AI 超分（Real-ESRGAN 放大重细节，较慢）"), optBox);
-    m_interpCheck = new QCheckBox(QStringLiteral("AI 插帧（RIFE 补帧顺滑化，较慢）"), optBox);
     m_enhance->setToolTip(QStringLiteral("OpenCV 全分辨率逐帧重制（真链：软肩/CLAHE/运动自适应全保留），"
                                          "叠加时域降噪；效果与播放器所见一致且强于旧版滤镜串导出"));
     m_denoise->setToolTip(QStringLiteral("对音轨做降噪处理（算法与强度在 设置→通用→音频降噪），"
                                          "勾「画质增强」时降噪音轨直接进重制副本"));
-    m_srCheck->setToolTip(QStringLiteral("用 tools/realesrgan 的本地 Vulkan 模型放大画面（模型/倍率在 设置→画质）"));
-    m_interpCheck->setToolTip(QStringLiteral("用 tools/rife 的本地 Vulkan 模型补帧到目标帧率（设置→画质）"));
     if (!m_hasRanges) {
         m_skipSilence->setEnabled(false);
         m_skipSilence->setToolTip(QStringLiteral("当前视频还没有静音分析结果，请先在「静音分析」中分析"));
@@ -319,20 +315,10 @@ ExportDialog::ExportDialog(const QString &srcPath, qint64 durationMs, QWidget *p
         m_burnSub->setEnabled(false);
         m_burnSub->setToolTip(QStringLiteral("当前视频还没有字幕，请先生成或导入字幕"));
     }
-    if (Remaster::locateRealesrgan().isEmpty()) {
-        m_srCheck->setEnabled(false);
-        m_srCheck->setToolTip(QStringLiteral("未找到 tools/realesrgan（realesrgan-ncnn-vulkan），超分不可用"));
-    }
-    if (Remaster::locateRife().isEmpty()) {
-        m_interpCheck->setEnabled(false);
-        m_interpCheck->setToolTip(QStringLiteral("未找到 tools/rife（rife-ncnn-vulkan），插帧不可用"));
-    }
     olay->addWidget(m_enhance);
     olay->addWidget(m_denoise);
     olay->addWidget(m_skipSilence);
     olay->addWidget(m_burnSub);
-    olay->addWidget(m_srCheck);
-    olay->addWidget(m_interpCheck);
     lay->addWidget(optBox);
 
     m_hint = new QLabel(
@@ -761,13 +747,11 @@ void ExportDialog::buildPlans()
     }
 
     // ---- 阶段二：最终写出 ----
-    // 三条路：① 勾了画质增强/AI超分/AI插帧 → Remaster 管线（OpenCV 真链逐帧 + 可选 AI 段，
-    //   NVENC 编码，所见即所得）；② 普通 ffmpeg 重编码/复制（旧路径不变）。
+    // 两条路：① 勾了画质增强 → Remaster 管线（OpenCV 真链逐帧，NVENC 编码，所见即所得）；
+    //   ② 普通 ffmpeg 重编码/复制（旧路径不变）。
     // 视频滤镜非空才重编码视频；只有音频滤镜时视频流直接复制（快且无损）。
     // 注意 -vf 绝不能带空串：ffmpeg 会报 "No filters specified"（自定义时间段必失败的老 bug）。
-    const bool usePipe = m_enhance->isChecked()
-                         || (m_srCheck && m_srCheck->isChecked())
-                         || (m_interpCheck && m_interpCheck->isChecked());
+    const bool usePipe = m_enhance->isChecked();
     const bool needsRangeCut = custom && !remove;
     const bool plainCopy = !usePipe && vf.isEmpty() && af.isEmpty() && !needsRangeCut;
 
@@ -828,30 +812,13 @@ void ExportDialog::buildPlans()
             m_pipeReq.temporalDenoise = AppSettings::remasterTemporalOn();
             m_pipeReq.temporalStrength = AppSettings::remasterTemporalStrength() / 100.0;
         }
-        if (m_srCheck && m_srCheck->isChecked()) {
-            m_pipeReq.superres = true;
-            m_pipeReq.srModel = AppSettings::remasterSrModel();
-            m_pipeReq.srScale = Remaster::scaleOfModel(m_pipeReq.srModel);
-            m_pipeReq.srTile = AppSettings::remasterSrTile();
-        }
-        if (m_interpCheck && m_interpCheck->isChecked()) {
-            m_pipeReq.interp = true;
-            m_pipeReq.interpFps = AppSettings::remasterInterpFps();
-        }
         m_pipeReq.encodeVf = vf.join(QLatin1Char(',')); // 烧录字幕等画面滤镜落在编码侧
         m_pipeReq.encodeAf = af.join(QLatin1Char(',')); // 音频降噪链
         m_pipeReq.nvenc = true;
-        fin.label = QStringLiteral("真链重制输出%1%2")
-                        .arg(m_pipeReq.superres ? QStringLiteral("+AI超分") : QString(),
-                             m_pipeReq.interp ? QStringLiteral("+AI插帧") : QString());
+        fin.label = QStringLiteral("真链重制输出");
         m_log->appendPlainText(
-            QStringLiteral("重制方式：OpenCV 真链逐帧%1%2%3（编码：%4）")
+            QStringLiteral("重制方式：OpenCV 真链逐帧%1（编码：%2）")
                 .arg(m_pipeReq.enhance ? QStringLiteral(" + 增强/时域") : QString())
-                .arg(m_pipeReq.superres ? QStringLiteral(" + 超分x%1").arg(m_pipeReq.srScale)
-                                        : QString())
-                .arg(m_pipeReq.interp
-                         ? QStringLiteral(" + 插帧@%1").arg(m_pipeReq.interpFps, 0, 'f', 0)
-                         : QString())
                 .arg(Remaster::nvencAvailable() ? QStringLiteral("NVENC")
                                                 : QStringLiteral("libx264（NVENC 不可用）")));
     } else if (plainCopy) {
@@ -930,7 +897,7 @@ void ExportDialog::startNext()
     //（此前任意一步失败就无条件删 m_out，会误删上一次成功导出的成片——红队复审 2026-10-14）
     m_outTouched = (m_step == m_plans.size() - 1);
 
-    // 管线步骤（真链增强/AI超分/插帧）：不走 ffmpeg QProcess，交给重制管线
+    // 管线步骤（真链增强）：不走 ffmpeg QProcess，交给重制管线
     if (p.pipeline) {
         startPipelineStep();
         return;
@@ -997,7 +964,7 @@ void ExportDialog::startNext()
     ProcessRegistry::add(m_proc);
 }
 
-// 管线步骤：真链增强/AI超分/插帧的离线重制。进度并入步骤状态机；
+// 管线步骤：真链增强的离线重制。进度并入步骤状态机；
 // 失败经 onFinished(-22) 走统一的兼容回退分支（近似滤镜链重编码兜底）。
 void ExportDialog::startPipelineStep()
 {

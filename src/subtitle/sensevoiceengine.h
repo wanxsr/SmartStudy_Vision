@@ -31,4 +31,7 @@ private:
 // cli/模型/词表是否齐备（识别入口的一次性就绪预检）；whyNot 返回缺什么的说明。
 bool senseVoiceEngineReady(QString *whyNot = nullptr);
 
+// 清扫模型目录里崩溃遗留的窗口切片（切片优先落点=模型目录）。启动时调用一次。
+void senseVoiceSweepStaleSlices();
+
 #endif // SENSEVOICEENGINE_H

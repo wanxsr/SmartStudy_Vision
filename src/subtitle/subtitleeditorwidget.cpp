@@ -65,6 +65,7 @@ SubtitleEditorWidget::SubtitleEditorWidget(QWidget *parent)
                 emit seekRequested(cues.at(row).start);
         }
     });
+    connect(m_polishBtn, &QPushButton::clicked, this, &SubtitleEditorWidget::polishRequested);
     connect(m_importBtn, &QPushButton::clicked, this, &SubtitleEditorWidget::importSrt);
     connect(m_exportBtn, &QPushButton::clicked, this, &SubtitleEditorWidget::exportSrt);
 
@@ -100,6 +101,10 @@ void SubtitleEditorWidget::buildUi()
 
     auto *top = new QHBoxLayout;
     top->setSpacing(10);
+    // 字幕校对入口放在最显眼的位置：识别完成后不会自动跑，用户在这里主动触发
+    m_polishBtn = new QPushButton(QStringLiteral("AI 校对字幕"), this);
+    m_polishBtn->setToolTip(
+        QStringLiteral("手动 AI 校对：修错别字、补标点（识别完成后不会自动执行，可反复重跑）"));
     m_importBtn = new QPushButton(QStringLiteral("导入 SRT"), this);
     m_exportBtn = new QPushButton(QStringLiteral("导出 SRT"), this);
 
@@ -111,6 +116,7 @@ void SubtitleEditorWidget::buildUi()
     top->addStretch();
     top->addWidget(m_hintLabel);
     top->addStretch();
+    top->addWidget(m_polishBtn);
     top->addWidget(m_importBtn);
     top->addWidget(m_exportBtn);
     lay->addLayout(top);

@@ -1,6 +1,6 @@
 // ===== 知识点抽取真实 API 往返校验 =====
 // 两段式：body 模式用真实 buildPrompt 生成请求体（与 App 发出的完全一致）交给 curl；
-// parse 模式把 API 原始响应喂给真实 parsePoints，验证 glm-4-flash 是否按约定格式返回。
+// parse 模式把 API 原始响应喂给真实 parsePoints，验证 glm-4-flash-250414 是否按约定格式返回。
 //   knowledge_livecheck.exe body            > request.json
 //   knowledge_livecheck.exe parse resp.json
 #include "knowledge_parsers_inline.h"
@@ -73,10 +73,12 @@ int main(int argc, char **argv)
     if (mode == QStringLiteral("body")) {
         // 与 App 完全相同的请求体（模型/温度/上限见 knowledgeextractor.cpp 的 ChatParams）
         QJsonObject body;
-        body.insert(QStringLiteral("model"), QStringLiteral("glm-4-flash"));
+        body.insert(QStringLiteral("model"), QStringLiteral("glm-4-flash-250414"));
         body.insert(QStringLiteral("temperature"), 0.2);
-        body.insert(QStringLiteral("max_tokens"), 2048);
+        body.insert(QStringLiteral("max_tokens"), 4096);
         body.insert(QStringLiteral("stream"), false);
+        body.insert(QStringLiteral("thinking"),
+                    QJsonObject{{QStringLiteral("type"), QStringLiteral("disabled")}});
         body.insert(QStringLiteral("messages"),
                     QJsonArray{QJsonObject{
                         {QStringLiteral("role"), QStringLiteral("user")},

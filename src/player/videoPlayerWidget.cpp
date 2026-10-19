@@ -1494,6 +1494,13 @@ void VideoPlayerWidget::onMediaStatusChanged(QMediaPlayer::MediaStatus status)
         m_seek->setValue(kSliderMax);
         updatePlayButton();
     } else if (status == QMediaPlayer::LoadedMedia || status == QMediaPlayer::BufferedMedia) {
+        // 媒体真正就绪时对外发一次 mediaLoaded。此前该信号只在 onDurationChanged 里发，
+        // 重开同一视频时后端时长值不变、不重发 durationChanged → 订阅链（知识面板绑定/
+        // 字幕缓存装载/断点静音同步）整条跳过，面板停在「未选择视频」占位态。
+        // 只在 LoadedMedia 发（BufferedMedia 播放中会反复触发）；订阅方均已幂等，
+        // 与 durationChanged 的那次重复触发无害（startFor 同视频重入早退）。
+        if (status == QMediaPlayer::LoadedMedia)
+            emit mediaLoaded(m_logicalPath, durationMs());
         // 降噪换源后恢复播放位置/状态（openMedia 正常打开时 pending 为 -1 跳过；
         // openMedia 设置的 pending 即“续播位置”，在这里恢复最可靠）。
         // 先进播放/暂停态再 setPosition；若这次 seek 仍被吞，由 onPositionChanged 的
@@ -1534,7 +1541,9 @@ void VideoPlayerWidget::onDurationChanged(qint64 ms)
         fs->setDuration(ms);
         fs->setPosition(m_player->position());
     }
-    // 对外一律发逻辑路径：降噪换源后字幕/断点/静音等订阅方不受影响
+    // 对外一律发逻辑路径：降噪换源后字幕/断点/静音等订阅方不受影响。
+    // 注意 onMediaStatusChanged(LoadedMedia) 也会发同一信号（重开同视频时本信号
+    // 因时长未变不再触发，LoadedMedia 那次是唯一通知）——订阅方须容忍重复触发。
     emit mediaLoaded(m_logicalPath, ms);
 }
 

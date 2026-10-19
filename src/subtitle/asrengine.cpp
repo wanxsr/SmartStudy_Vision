@@ -6,6 +6,7 @@
 
 #include <atomic>
 
+#include "asrhelpers.h"
 #include "logger.h"
 #include "sensevoiceengine.h"
 
@@ -147,4 +148,10 @@ bool asrEngineReady(QString *whyNot)
     if (resolveAsrEngineId() == QStringLiteral("mock"))
         return true;
     return senseVoiceEngineReady(whyNot);
+}
+
+void asrStartupCleanup()
+{
+    AsrHelpers::cleanupStaleTempArtifacts(); // 临时目录：切片/半截缓存 .part
+    senseVoiceSweepStaleSlices();            // 模型目录：切片优先落点
 }

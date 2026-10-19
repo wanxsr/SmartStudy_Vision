@@ -1,4 +1,5 @@
 #include "fontlibrary.h"
+#include "asrengine.h"
 #include "logger.h"
 #include "mainwindow.h"
 #include "protocollink.h"
@@ -65,6 +66,9 @@ int main(int argc, char *argv[])
     Logger::initFileLogging();
     cleanupLegacySettings();
     migrateLegacyHistoryDb();
+    // ASR 孤儿文件清扫（临时目录切片/半截缓存 + SenseVoice 模型目录遗留切片）：
+    // 崩溃/断电留下的这些文件没人再删，幂等地在启动时清一次
+    asrStartupCleanup();
 
     // zhiying:// 协议（Obsidian 卡片的时间戳跳转回本程序）：注册进 HKCU（幂等）；
     // 若本进程是被协议唤起的第二实例（命令行带链接且已有实例在跑），转发后直接退出。

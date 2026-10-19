@@ -84,10 +84,12 @@ QString apiBody(const QString &prompt)
     msg.insert(QStringLiteral("role"), QStringLiteral("user"));
     msg.insert(QStringLiteral("content"), prompt);
     QJsonObject body;
-    body.insert(QStringLiteral("model"), QStringLiteral("glm-4-flash"));
+    body.insert(QStringLiteral("model"), QStringLiteral("glm-4-flash-250414"));
     body.insert(QStringLiteral("temperature"), 0.2);
     body.insert(QStringLiteral("max_tokens"), 2048);
     body.insert(QStringLiteral("stream"), false);
+    body.insert(QStringLiteral("thinking"),
+                QJsonObject{{QStringLiteral("type"), QStringLiteral("disabled")}});
     body.insert(QStringLiteral("messages"), QJsonArray{msg});
     return QString::fromUtf8(QJsonDocument(body).toJson(QJsonDocument::Compact));
 }

@@ -11,7 +11,7 @@
 
 #include <functional>
 
-#include "remaster.h" // Remaster::Request/Pipeline（真链增强/AI超分/插帧导出走管线）
+#include "remaster.h" // Remaster::Request/Pipeline（真链增强导出走管线）
 
 class QCheckBox;
 class QLabel;
@@ -62,7 +62,7 @@ private:
     void cleanupTmp();
     void buildPlans();
     void startNext();
-    void startPipelineStep(); // 管线步骤（真链增强/AI超分/插帧）：进度/成败并入步骤状态机
+    void startPipelineStep(); // 管线步骤（真链增强）：进度/成败并入步骤状态机
     void onFinished(int code);
     // 半截输出清理的守卫：m_outTouched 且目标文件确实在本次运行中被写过（新建或
     // mtime 晚于起跑时刻）才删——ffmpeg 打开输入即死（损坏/不可读源）时根本没碰
@@ -89,8 +89,6 @@ private:
     QCheckBox *m_denoise = nullptr;
     QCheckBox *m_skipSilence = nullptr;
     QCheckBox *m_burnSub = nullptr;
-    QCheckBox *m_srCheck = nullptr;    // AI 超分（工具存在才启用）
-    QCheckBox *m_interpCheck = nullptr; // AI 插帧（工具存在才启用）
     QLabel *m_hint = nullptr;
     QLabel *m_estimate = nullptr; // 预计裁剪统计（勾选去静音且范围变化时刷新）
     QPlainTextEdit *m_log = nullptr;

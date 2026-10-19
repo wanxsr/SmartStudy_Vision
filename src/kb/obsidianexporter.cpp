@@ -228,7 +228,7 @@ Result exportVideo(const QString &videoPath)
     Result res;
     const QString vault = AppSettings::obsidianVault();
     if (vault.isEmpty() || videoPath.isEmpty()) {
-        res.errors << QStringLiteral("未设置 Obsidian Vault 目录（设置 → 知识卡片）");
+        res.errors << QStringLiteral("未设置 Markdown 笔记库目录（设置 → 知识卡片）");
         return res;
     }
     const QVector<KnowledgeCard> cards = CardStore::instance().cardsFor(videoPath);

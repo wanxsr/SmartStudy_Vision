@@ -22,10 +22,10 @@ public:
 
     // 三级状态：
     //   recognized = 识别完毕（整片覆盖完成，时间轴/文本已定）
-    //   complete   = 已保存 = 识别完毕 **且** 优化（AI 校对）完毕。
-    //   polished   = AI 校对已在该稿上完整跑过一轮（即使一字未改）。
-    // complete 且 !polished 的旧稿 = “无优化可跑时被固化为已保存”的未校对文本，
-    // 优化器就绪后打开视频会自动补跑一轮校对；只有 complete 的字幕重开不做识别。
+    //   complete   = 已保存/可直接调用（识别完毕即可，不再要求先做 AI 校对）
+    //   polished   = AI 校对已在该稿上完整跑过一轮（即使一字未改）
+    // AI 校对已改为手动入口（工具 → AI 优化字幕），因此 complete 但 !polished
+    // 是正常状态：字幕可以直接看，用户想校对时再手动触发。
     void setRecognized(const QString &videoPath, bool recognized);
     bool isRecognized(const QString &videoPath) const;
     void setComplete(const QString &videoPath, bool complete);

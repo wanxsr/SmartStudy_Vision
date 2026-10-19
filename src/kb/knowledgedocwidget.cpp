@@ -46,7 +46,7 @@ void KnowledgeDocWidget::buildUi()
     lay->setContentsMargins(4, 4, 4, 4);
     lay->setSpacing(4);
 
-    // ---- 工具行：生成/更新 · 导图 · 高级编辑 · 导出（文档 .md / Obsidian）----
+    // ---- 工具行：生成/更新 · 导图 · 高级编辑 · 导出（文档 .md / 笔记库）----
     auto *tools = new QHBoxLayout;
     tools->setSpacing(4);
     m_generateBtn = new QPushButton(QStringLiteral("生成/更新文档"), this);
@@ -65,8 +65,9 @@ void KnowledgeDocWidget::buildUi()
     m_exportDocBtn->setToolTip(QStringLiteral("把本文档导出为单个 Markdown 文件"));
     connect(m_exportDocBtn, &QPushButton::clicked, this,
             [this] { emit exportDocRequested(m_path); });
-    m_exportObsidianBtn = new QPushButton(QStringLiteral("Obsidian"), this);
-    m_exportObsidianBtn->setToolTip(QStringLiteral("知识卡片增量同步到 Obsidian Vault"));
+    m_exportObsidianBtn = new QPushButton(QStringLiteral("笔记库"), this);
+    m_exportObsidianBtn->setToolTip(QStringLiteral(
+        "知识卡片增量同步到 Markdown 笔记库（兼容 Obsidian 等笔记软件）"));
     connect(m_exportObsidianBtn, &QPushButton::clicked, this,
             [this] { emit exportObsidianRequested(m_path); });
     tools->addWidget(m_generateBtn);

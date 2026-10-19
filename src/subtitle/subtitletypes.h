@@ -9,6 +9,8 @@
 #include <QStringList>
 #include <QVector>
 
+#include <optional>
+
 namespace Subtitle {
 
 // 一条字幕：时间轴毫秒 + 文本 + 关键词
@@ -21,6 +23,53 @@ struct Cue
 
     bool isValid() const { return start >= 0 && end > start && !text.trimmed().isEmpty(); }
 };
+
+// 句尾“开放字”：这些字几乎不会是句子/短语的收尾（多为连词、介词、副词的前半），
+// 切条若停在这里基本是把词劈开了（“等于”切成“等|于”）。供识别切条与校对合并
+// 做“回接”判定——前条以此类字收尾时并回下一条（防劈词断句，2026-10-19 用户反馈）
+inline bool endsWithOpenClassChar(const QString &text)
+{
+    static const QString chars =
+        QStringLiteral("等在和与把被将使从到对向让给或及而则所以因由至之其该各每另就可最更很");
+    return !text.isEmpty() && chars.contains(text.right(1));
+}
+
+// ---- 窗口边界劈句修复 ----
+// 识别切片多带 2s 尾部语境：跨界句已在前窗完整转写；本窗从句中起切，会把重叠段
+// 再转写一遍 → 本窗首条 cue 成了同一句话的重复碎片（3~8 字，约八成窗口边界出现）。
+// 判定 prev（本窗前最后一条）与 first（本窗首条）是否同一句话：
+//   · 时间上 prev 跨过 first 的起点（连续语音，prev.end 明显晚于 first.start）；
+//   · 文本存在 ≥2 字的“prev 后缀 == first 前缀”重叠（同段音频两次转写的同文段）。
+// 命中 → 返回去掉重叠后的合并 cue（时间取并集、关键词并集）；否则 nullopt（保持原样）。
+// 文本必须精确匹配才合并：任何一边被用户编辑过导致对不上，就退回现状（宁可重复不误并）。
+inline std::optional<Cue> mergeBoundaryCues(const Cue &prev, const Cue &first)
+{
+    if (prev.start >= first.start)
+        return std::nullopt; // prev 须确在本窗之前
+    if (prev.end <= first.start + 200)
+        return std::nullopt; // prev 未跨过本窗起点：只是相邻两句（句尾+0.8s 垫尾不算）
+    const QString &a = prev.text;
+    const QString &b = first.text;
+    if (a.isEmpty() || b.isEmpty())
+        return std::nullopt;
+    int overlap = -1;
+    const int kMax = qMin(a.size(), b.size());
+    for (int k = kMax; k >= 2; --k) {
+        if (a.right(k) == b.left(k)) {
+            overlap = k;
+            break;
+        }
+    }
+    if (overlap < 0)
+        return std::nullopt;
+    Cue merged = prev;
+    merged.text = a + b.mid(overlap);
+    merged.end = qMax(prev.end, first.end);
+    for (const QString &kw : first.keywords)
+        if (!merged.keywords.contains(kw))
+            merged.keywords << kw;
+    return merged;
+}
 
 // 毫秒 <-> SRT 时间（HH:MM:SS,mmm）
 inline QString msToSrtTime(qint64 ms)

@@ -44,6 +44,12 @@ int main()
         check(ms == 754000, "takeTime MM:SS → ms", QString::number(ms));
     }
     {
+        QString l = QStringLiteral("[12:34-13:00] 第一题");
+        const qint64 ms = takeTime(&l);
+        check(ms == 754000, "takeTime 时间段取起点", QString::number(ms));
+        check(l.trimmed() == QStringLiteral("第一题"), "takeTime 时间段整体剥离", l.trimmed());
+    }
+    {
         QString l = QStringLiteral("这一行没有时间");
         check(takeTime(&l) == -1, "takeTime 无时间戳 → -1");
         check(l == QStringLiteral("这一行没有时间"), "takeTime 无时间戳不改动原文", l);
@@ -73,6 +79,23 @@ int main()
     check(lines.size() > 3 && lines.at(3).fromClip, "buildSourceLines 末行为断点材料");
     check(lines.size() > 3 && lines.at(3).text.contains(QStringLiteral("【断点】第一题")),
           "buildSourceLines 断点带前缀");
+
+    // 小节标题里的时间段要继承给本节要点行（此前标题被整行丢弃 → 时间恒为 0）
+    {
+        const QVector<SourceLine> sec = buildSourceLines(
+            QStringLiteral("### [00:05:00-00:07:00] 二叉树\n"
+                           "二叉搜索树的性质\n"
+                           "### [00:07:00-00:09:00] 图\n"
+                           "- 邻接矩阵\n"),
+            QVector<KnowledgeCard>(), {});
+        check(sec.size() == 2, "小节标题不进材料，只保留两条要点",
+              QString::number(sec.size()));
+        check(sec.size() > 0 && sec.at(0).ms == 300000 && sec.at(0).msApprox,
+              "第一条继承本节起点");
+        check(sec.size() > 0 && sec.at(0).endMs == 420000, "第一条继承本节终点");
+        check(sec.size() > 1 && sec.at(1).ms == 420000 && sec.at(1).msApprox,
+              "第二条继承下一节起点");
+    }
 
     // 卡片材料：概括 + 详解各一行，时间取卡片起点；纯小节标题行与分隔线被剔除
     {
@@ -165,13 +188,83 @@ int main()
     // 时间离任何字幕都太远 → 不硬凑出处
     {
         QVector<SourceLine> far;
-        far << SourceLine{900000, QStringLiteral("很久以后的一行"), false};
+        far << SourceLine{900000, 0, QStringLiteral("很久以后的一行"), false, false, false};
         const QVector<KnowledgePoint> p2 =
             parsePoints(QStringLiteral("1. 孤立知识点"), far, cues, QStringLiteral("/v.mp4"));
         check(p2.size() == 1 && p2.at(0).snippet.isEmpty(),
               "parsePoints 时间超出容差 → 出处留空",
               p2.isEmpty() ? QString() : p2.at(0).snippet);
         check(p2.size() == 1 && p2.at(0).startMs == 900000, "parsePoints 出处时间仍保留");
+    }
+
+    // 继承小节时间的条目：用术语在字幕里的真实出现把时间钉到秒（时间戳修复的核心）
+    {
+        QVector<SourceLine> sec;
+        sec << SourceLine{300000, 420000, QStringLiteral("二叉搜索树的性质"), false, false, true};
+        QVector<Subtitle::Cue> c2;
+        c2 << Subtitle::Cue{295000, 298000, QStringLiteral("先复习二叉树"), {}};
+        c2 << Subtitle::Cue{318000, 322000, QStringLiteral("二叉搜索树满足左小右大"), {}};
+        const QVector<KnowledgePoint> p3 =
+            parsePoints(QStringLiteral("1. 二叉搜索树 | BST"), sec, c2, QStringLiteral("/v.mp4"));
+        check(p3.size() == 1 && p3.at(0).startMs == 318000,
+              "继承小节时间 → 术语钉到真实字幕起点",
+              p3.isEmpty() ? QString() : QString::number(p3.at(0).startMs));
+        check(p3.size() == 1 && p3.at(0).snippet.contains(QStringLiteral("左小右大")),
+              "钉时间同时取到真实出处片段");
+    }
+
+    // 完全未知时间的条目：全片找术语首次出现，而不是留在 0（00:00）
+    {
+        QVector<SourceLine> unk;
+        unk << SourceLine{0, 0, QStringLiteral("局部性原理"), false, false, false};
+        QVector<Subtitle::Cue> c3;
+        c3 << Subtitle::Cue{123000, 126000, QStringLiteral("局部性原理分时间局部性和空间局部性"),
+                            {}};
+        const QVector<KnowledgePoint> p4 =
+            parsePoints(QStringLiteral("1. 局部性原理"), unk, c3, QStringLiteral("/v.mp4"));
+        check(p4.size() == 1 && p4.at(0).startMs == 123000,
+              "未知时间 → 术语首次出现时间",
+              p4.isEmpty() ? QString() : QString::number(p4.at(0).startMs));
+    }
+
+    // 总结自带时间偏差较大（实测 12:10 vs 字幕 15:00）：放宽到 ±5 分钟取最近一次
+    {
+        QVector<SourceLine> off;
+        off << SourceLine{730000, 0, QStringLiteral("梯度消失是深层网络难训练的原因"),
+                          false, false, false};
+        QVector<Subtitle::Cue> c4;
+        c4 << Subtitle::Cue{900000, 904000, QStringLiteral("梯度消失会让浅层收不到梯度"), {}};
+        const QVector<KnowledgePoint> p6 =
+            parsePoints(QStringLiteral("1. 梯度消失"), off, c4, QStringLiteral("/v.mp4"));
+        check(p6.size() == 1 && p6.at(0).startMs == 900000,
+              "总结时间偏差大 → 用最近一次字幕出现校正",
+              p6.isEmpty() ? QString() : QString::number(p6.at(0).startMs));
+        check(p6.size() == 1 && p6.at(0).snippet.contains(QStringLiteral("浅层")),
+              "校正后出处片段同步更新");
+    }
+
+    // 模型把行号指到相邻断点：材料行里没这个术语 → 改取真正包含它的那一行
+    {
+        QVector<SourceLine> wrong;
+        wrong << SourceLine{400000, 0, QStringLiteral("【断点】注意力机制推导"), true, false, false};
+        wrong << SourceLine{100000, 0, QStringLiteral("【断点】第一题：多模态融合方式"), true,
+                            false, false};
+        const QVector<KnowledgePoint> p7 = parsePoints(
+            QStringLiteral("1. 多模态融合方式"), wrong, {}, QStringLiteral("/v.mp4"));
+        check(p7.size() == 1 && p7.at(0).startMs == 100000,
+              "模型指错行号 → 按术语纠正出处行",
+              p7.isEmpty() ? QString() : QString::number(p7.at(0).startMs));
+    }
+
+    // 基础常识/课程口语即使模型硬输出也要被过滤掉
+    {
+        QVector<SourceLine> mat;
+        mat << SourceLine{300000, 420000, QStringLiteral("二叉搜索树的性质"), false, false, true};
+        const QVector<KnowledgePoint> p5 = parsePoints(
+            QStringLiteral("1. 学习方法\n1. 二叉搜索树"), mat, cues, QStringLiteral("/v.mp4"));
+        check(p5.size() == 1 && p5.at(0).term == QStringLiteral("二叉搜索树"),
+              "基础常识词被过滤，只保留知识点",
+              p5.isEmpty() ? QString() : p5.at(0).term);
     }
 
     std::printf("\nPASS=%d  FAIL=%d\n", g_pass, g_fail);

@@ -96,6 +96,87 @@ int leafCount(const QVector<FlatNode> &flat, int idx, const QHash<int, QVector<i
     return n;
 }
 
+// 多余关闭符净化（2026-10-19）：glm-4-flash 实测会在每个一级分支闭合后多打一个 '}'、
+// 末尾多打一个 ']'（109'}' 对 102'{' 的非法 JSON，finish_reason=stop——不是截断，
+// 截断抢救救不了）。字符串感知地扫一遍：关闭符与栈顶配对则弹栈保留，不配对或栈空
+// 则丢弃（多余的关闭符只会破坏结构，丢掉后由 QJsonDocument 验证兜底）。
+QString sanitizeClosers(const QString &s)
+{
+    QChar stack[128];
+    int sp = 0;
+    bool inStr = false;
+    bool esc = false;
+    QString out;
+    out.reserve(s.size());
+    for (QChar c : s) {
+        if (inStr) {
+            out += c;
+            if (esc)
+                esc = false;
+            else if (c == '\\')
+                esc = true;
+            else if (c == '"')
+                inStr = false;
+            continue;
+        }
+        if (c == '"') {
+            inStr = true;
+        } else if (c == '{' || c == '[') {
+            if (sp < 128)
+                stack[sp++] = c;
+        } else if (c == '}' || c == ']') {
+            const QChar want = (c == '}') ? QLatin1Char('{') : QLatin1Char('[');
+            if (sp > 0 && stack[sp - 1] == want) {
+                --sp;
+            } else {
+                continue; // 多余/错位的关闭符：丢弃
+            }
+        }
+        out += c;
+    }
+    return out;
+}
+
+// 缺逗号拼接修复（2026-10-19）：finish_reason=stop 的非法 JSON 里，除多余关闭符外
+// 还有"直接拼接缺分隔逗号"形态——`}{"title"`（对象拼对象）、`"a""children"`（值后
+// 直接跟下一键）。字符串感知地扫一遍：串外刚结束一个值（字符串/对象/数组闭合）后，
+// 紧跟（跳过空白）开符（{/[）或引号（"）处补一个逗号——这一位置在合法 JSON 里
+// 不可能出现，补逗号是唯一有意义的解释。
+QString insertMissingCommas(const QString &s)
+{
+    QString out;
+    out.reserve(s.size() + 8);
+    bool inStr = false;
+    bool esc = false;
+    for (int i = 0; i < s.size(); ++i) {
+        const QChar c = s.at(i);
+        out += c;
+        bool closedValue = false; // 串外刚结束一个值（字符串/对象/数组闭合）
+        if (inStr) {
+            if (esc)
+                esc = false;
+            else if (c == '\\')
+                esc = true;
+            else if (c == '"')
+                closedValue = true; // 字符串值闭合（inStr 在下一轮重置前先记事件）
+            if (closedValue)
+                inStr = false;
+        } else if (c == '"') {
+            inStr = true;
+        } else if (c == '}' || c == ']') {
+            closedValue = true;
+        }
+        if (!closedValue)
+            continue;
+        int j = i + 1;
+        while (j < s.size() && s.at(j).isSpace())
+            ++j;
+        if (j < s.size() && (s.at(j) == '{' || s.at(j) == '[' || s.at(j) == '"'))
+            out += ',';
+    }
+    return out;
+}
+
 // 截断抢救（2026-10-17）：max_tokens 截断的 JSON 补齐关闭符后救活。
 // 感知字符串/转义地扫一遍记下未闭合括号栈；再剥掉末尾悬挂的半个键值对
 // （截断点常落在键名/冒号/逗号中间），最后按栈逆序补齐 } ] 。
@@ -216,6 +297,15 @@ bool parseLlmJson(const QString &text, const RefResolver &resolve, Node *root)
     if (!doc.isObject()) {
         // 截断抢救：max_tokens 截断的输出补齐 } ] 后再试一次（救不活才算真无效）
         doc = QJsonDocument::fromJson(repairTruncatedJson(body).toUtf8());
+        // 多余关闭符抢救：模型分支闭合后多打 }/]（finish_reason=stop 的非法 JSON，
+        // 与截断相反方向）——先丢多余关闭符，再补可能缺的尾部关闭符
+        if (!doc.isObject())
+            doc = QJsonDocument::fromJson(repairTruncatedJson(sanitizeClosers(body)).toUtf8());
+        // 缺逗号拼接抢救：}{ 直接相邻（对象拼接缺分隔逗号）——补逗号后再走
+        // 净化/补齐链（同一份坏输出可能同时带多余关闭符与缺逗号）
+        if (!doc.isObject())
+            doc = QJsonDocument::fromJson(
+                repairTruncatedJson(sanitizeClosers(insertMissingCommas(body))).toUtf8());
         if (!doc.isObject())
             return false;
     }

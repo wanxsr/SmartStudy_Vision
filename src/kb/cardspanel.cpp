@@ -88,23 +88,23 @@ void CardsPanel::buildUi()
     m_addBtn = new QPushButton(QStringLiteral("新增卡片"), this);
     m_addBtn->setToolTip(QStringLiteral("手动添加一张知识卡片（标题/摘要/详解/关键词/时间）"));
     // 导出按钮 = 下拉菜单：整合文档（单文件 Markdown，含总结+卡片+知识地图）为首选，
-    // Obsidian Vault 增量同步为第二入口（两种导出互补，见 docexporter.h / obsidianexporter.h）
+    // Markdown 笔记库增量同步为第二入口（两种导出互补，见 docexporter.h / obsidianexporter.h）
     m_exportBtn = new QPushButton(QStringLiteral("导出"), this);
     m_exportBtn->setToolTip(
         QStringLiteral("导出整合文档（内容总结+知识卡片+知识地图，单个 Markdown 文件）；"
-                       "或增量同步到 Obsidian Vault"));
+                       "或增量同步到 Markdown 笔记库（兼容 Obsidian 等笔记软件）"));
     auto *exportMenu = new QMenu(m_exportBtn);
     exportMenu->addAction(QStringLiteral("整合文档（Markdown 单文件）"), this, [this]() {
         if (!m_path.isEmpty())
             emit exportDocRequested(m_path);
     });
-    exportMenu->addAction(QStringLiteral("Obsidian Vault（多文件笔记）"), this, [this]() {
+    exportMenu->addAction(QStringLiteral("Markdown 笔记库（多文件，兼容 Obsidian）"), this, [this]() {
         if (!m_path.isEmpty())
             emit exportRequested(m_path);
     });
     m_exportBtn->setMenu(exportMenu);
     m_cfgBtn = new QPushButton(QStringLiteral("设置"), this);
-    m_cfgBtn->setToolTip(QStringLiteral("Vault 目录与自动导出设置"));
+    m_cfgBtn->setToolTip(QStringLiteral("笔记库目录与自动导出设置"));
     // 未打开视频前不可用（setVideo 里恢复）
     m_genBtn->setEnabled(false);
     m_addBtn->setEnabled(false);

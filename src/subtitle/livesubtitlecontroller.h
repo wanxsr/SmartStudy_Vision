@@ -45,14 +45,18 @@ signals:
     void recognitionFailed(const QString &path, const QString &reason);
 
 private:
-    void recognizeFrom(qint64 anchorMs);
+    // endLimitMs > 0 时窗口右端夹到该值（空洞右端）：绝不越界重识别已覆盖区间
+    void recognizeFrom(qint64 anchorMs, qint64 endLimitMs = -1);
     void seedCoveredFromStore(); // 由已有字幕条推导已识别区间（断点续识别）
     void onWindowFinished(int gen, const QString &path, qint64 winStart, qint64 winEnd,
                           const QVector<Subtitle::Cue> &cues);
     void chainNext();
     void flushPending(bool force);
+    // replaceWindow=true（窗口定稿）：先删窗口内旧条目再并入（重识别去重）；
+    // false（识别中流式 flush）：只增量合并不删——音乐视频的 <1s 碎条 cue 会被
+    // 下一批 flush 的删除范围吃掉且无人重写，画面上已出的字幕凭空消失到窗口结束
     void mergeIntoStore(const QVector<Subtitle::Cue> &incoming, qint64 winStart,
-                        qint64 winEnd);
+                        qint64 winEnd, bool replaceWindow = true);
     bool isCovered(qint64 ms) const;
     // 已覆盖区间维护（区间集合而非单游标：锚点从播放头开始后，回跳开头也要能补识别）
     void markCovered(qint64 startMs, qint64 endMs);

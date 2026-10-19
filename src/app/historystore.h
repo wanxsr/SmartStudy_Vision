@@ -27,9 +27,9 @@ struct SubtitleTextRecord
     qint64 videoMtimeMs = 0; // 落库时的视频修改时间（新鲜度校验）
     QString model;           // 生成引擎标识（sensevoice/mock）
     QString cuesJson;        // Cue 数组 JSON（s/e/t/k）
-    bool complete = false;   // 已保存 = 识别+优化都完毕
+    bool complete = false;   // 已保存/可直接调用（识别完毕即可；不要求已做 AI 校对）
     bool recognized = false; // 识别完毕（整片覆盖完成）
-    bool polished = false;   // AI 校对已在该稿上完整跑过一轮（即使一字未改）
+    bool polished = false;   // AI 校对已在该稿上完整跑过一轮（手动触发，即使一字未改）
 };
 
 // 观看历史存储单例（QSqlDatabase 非线程安全，全程在 GUI 线程使用）

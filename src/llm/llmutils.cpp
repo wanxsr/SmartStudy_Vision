@@ -68,9 +68,10 @@ QList<QDir> sherpaDirs()
     return dirs;
 }
 
-// 默认在线服务：智谱开放平台 GLM-4-Flash 的 250414 快照（免费），OpenAI 兼容 chat/completions 端点。
-// 不用裸 "glm-4-flash" 别名：实测同一份输入（猴博士.mp4 6395 字转录）两者输出质量相当，
-// 但裸别名 37~81s 抖动，快照稳定在 ~17s 且输出更紧凑——别名背后是会变的路由池。
+// 默认在线服务：智谱开放平台 GLM-4-Flash-250414（免费），OpenAI 兼容 chat/completions 端点。
+// 2026-10-19 起从 GLM-4.7-Flash 改回：4.7-flash 是"混合思考"模型，逐行/结构化输出
+// 易被 reasoning token 挤占预算（实测 content 为空）且高峰 429 频繁；
+// 250414 是稳定的非推理快照。用户可在设置里改成任何 OpenAI 兼容模型名。
 constexpr const char *kDefaultApiBase =
     "https://open.bigmodel.cn/api/paas/v4/chat/completions";
 constexpr const char *kDefaultApiModel = "glm-4-flash-250414";
@@ -85,11 +86,12 @@ QNetworkAccessManager *sharedNam()
 }
 
 // ---- 云端并发闸（2026-10-16）----
-// 免费档并发红线=3：总结 map(3 并发)/提炼/卡片/断点各组件并跑时合计超线，触发
-// 连环 429。queueIfBusy=true 的云端请求共用这道闸：在途 <3 直发，超出排队等槽位。
+// 免费档并发红线实测只有 1~2（2026-10-19，glm-4-flash-250414：2 路勉强、3 路必 1302
+// "账户已达到速率限制"；此前 glm-4.7-flash 时代按 3 设的闸已超线）。queueIfBusy=true
+// 的云端请求共用这道闸：在途 <2 直发，超出排队等槽位。
 // 本地 llama-server（localhost）不受限——不占云端配额、自有队列。仅 GUI 线程
 //（postChat 契约），无需加锁。
-constexpr int kCloudMaxInFlight = 3;
+constexpr int kCloudMaxInFlight = 2;
 int s_cloudInFlight = 0;
 QVector<std::function<QNetworkReply *()>> s_cloudQueue;
 
@@ -534,12 +536,24 @@ namespace {
 // 请求体公共字段（文本/多模态共用）
 QJsonObject baseBody(const ChatParams &params)
 {
+    const QString model = params.model.isEmpty() ? onlineChatModel() : params.model;
     QJsonObject body;
-    body.insert(QStringLiteral("model"),
-                params.model.isEmpty() ? onlineChatModel() : params.model);
+    body.insert(QStringLiteral("model"), model);
     body.insert(QStringLiteral("temperature"), params.temperature);
+    if (params.presencePenalty > 0.0)
+        body.insert(QStringLiteral("presence_penalty"), params.presencePenalty);
     body.insert(QStringLiteral("max_tokens"), params.maxNewTokens);
     body.insert(QStringLiteral("stream"), params.stream);
+    // GLM-4.7/5 系列默认开启思考；本产品的提示词/预算按非思考模型设计，统一关闭。
+    // 只对智谱模型加该字段，避免把非标准参数发给其它 OpenAI 兼容服务。
+    if (params.disableThinking) {
+        const QString lower = model.toLower();
+        if (lower.startsWith(QStringLiteral("glm-4.7"))
+            || lower.startsWith(QStringLiteral("glm-5"))) {
+            body.insert(QStringLiteral("thinking"),
+                        QJsonObject{{QStringLiteral("type"), QStringLiteral("disabled")}});
+        }
+    }
     return body;
 }
 } // namespace

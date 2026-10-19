@@ -1,5 +1,5 @@
 // ===== 知识助手意图引擎：把用户的一句自然语言解析成一个可执行指令 =====
-//        云端（glm-4-flash，非流式低温）输出严格 JSON {"action","params","reply"}；
+//        云端（glm-4-flash-250414，非流式低温）输出严格 JSON {"action","params","reply"}；
 //        断网 / 未配 Key / 输出不可解析时自动回退 AgentRules::matchRule 本地规则，
 //        保证比赛离线演示不掉线。本类只做"听懂"不做执行——执行由主窗口按 action
 //        分发到任务队列 / QaAgent / 播放器（与既有知识功能同一套入口）。

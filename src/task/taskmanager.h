@@ -127,9 +127,6 @@ private:
     // 回调守卫：仅当“当前运行任务”确为该类型时返回其 id，否则 -1
     // （单任务取消后的迟到信号不得误伤下一个任务）
     int runningIdIfOp(TaskOp op) const;
-    bool polishAvailable() const;             // 自动优化条件：设置开关 + 1.5B 模型就绪
-    bool hasQueuedPolishFor(const QString &path) const;
-    void removePolishSiblings(const QString &path); // 识别被取消 → 配对的优化任务一并移除
     void setRunningItem(int id);
     void abortRest();
     // 把流式片段写回字幕存储并发信号（在 GUI 线程执行）
@@ -180,6 +177,7 @@ private:
     int m_polishCueCount = 0;
     int m_polishBlockDone = 0;
     int m_polishBlockTotal = 0;
+    int m_polishChangedCount = 0; // 累计实际采纳的修正行数（完成文案如实汇报用）
     Q_DISABLE_COPY(TaskManager)
 };
 

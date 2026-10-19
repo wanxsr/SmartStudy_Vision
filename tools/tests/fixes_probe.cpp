@@ -266,6 +266,163 @@ int runSeed()
     return g_fail == 0 ? 0 : 1;
 }
 
+// ---------------------------------------------------------------- subcancel
+// 取消识别恢复快照：任务前存储已有字幕（磁盘缓存部分进度/用户编辑稿的语义）→
+// mock 识别入队 → 运行中取消 → 原字幕与三级状态应被恢复。
+// 原实现取消路径 removeCues 一刀切，把任务前就存在的字幕也从内存清掉了。
+int runSubCancel()
+{
+    const QString work = qEnvironmentVariable("FIXPROBE_WORK");
+    if (work.isEmpty()) {
+        check("FIXPROBE_WORK 已设置", false);
+        return 2;
+    }
+    const QString vid = work + QStringLiteral("/seed_video.mp4"); // 90s 真文件（时长探测/音轨预检用）
+    QSettings s;
+    s.setValue(QStringLiteral("asr/engine"), QStringLiteral("mock"));
+
+    QVector<Subtitle::Cue> pre;
+    Subtitle::Cue c0;
+    c0.start = 10000;
+    c0.end = 12500;
+    c0.text = QStringLiteral("任务前的原有字幕");
+    pre.append(c0);
+    SubtitleStore::instance().setCues(vid, pre);
+    SubtitleStore::instance().setRecognized(vid, true);
+    SubtitleStore::instance().setComplete(vid, true);
+    SubtitleStore::instance().setPolished(vid, false);
+
+    TaskManager mgr;
+    QEventLoop loop;
+    QObject::connect(&mgr, &TaskManager::taskCompleted, &loop,
+                     [&](int, const QString &, TaskOp op, bool, const QString &,
+                         const QString &) {
+                         if (op == TaskOp::Subtitle)
+                             loop.quit();
+                     });
+    const auto res = mgr.addTasks({vid}, TaskOp::Subtitle);
+    check("识别任务已入队并自动开跑", res.added == 1);
+    if (res.added != 1)
+        return 1;
+    const int tid = mgr.tasks().constFirst().id;
+
+    // 等进入 Running（mock 引擎整片 ~0.9s，窗口足够）
+    qint64 waited = 0;
+    while (waited < 10000) {
+        QEventLoop spin;
+        QTimer::singleShot(20, &spin, &QEventLoop::quit);
+        spin.exec();
+        waited += 20;
+        const auto st = mgr.stateOf(tid);
+        if (st && *st == TaskState::Running)
+            break;
+    }
+    check("任务进入 Running", mgr.stateOf(tid) == TaskState::Running);
+    // 让流式部分字幕落地（partial setCues 会覆盖掉原有字幕）
+    QEventLoop spin;
+    QTimer::singleShot(200, &spin, &QEventLoop::quit);
+    spin.exec();
+
+    mgr.cancelTask(tid);
+    QTimer::singleShot(30000, &loop, &QEventLoop::quit);
+    loop.exec(); // 等 taskCompleted（Cancelled 也发）
+
+    const auto st = mgr.stateOf(tid);
+    check("任务记为已取消", st && (*st == TaskState::Cancelled || *st == TaskState::Failed));
+
+    const QVector<Subtitle::Cue> after = SubtitleStore::instance().cues(vid);
+    bool restored = after.size() == 1 && after.constFirst().text == QStringLiteral("任务前的原有字幕")
+                    && after.constFirst().start == 10000;
+    check("取消后恢复任务前的原有字幕", restored,
+          QStringLiteral("现在 %1 条").arg(after.size()));
+    check("取消后 recognized 状态恢复", SubtitleStore::instance().isRecognized(vid));
+    check("取消后 complete 状态恢复", SubtitleStore::instance().isComplete(vid));
+    check("取消后 polished 状态恢复", !SubtitleStore::instance().isPolished(vid));
+    return g_fail == 0 ? 0 : 1;
+}
+
+// ---------------------------------------------------------------- mockload
+// 模拟引擎污染自愈：①引擎切真后 mock 成稿不得再装载（清除缓存+按无字幕处理）；
+// ②mock 引擎的识别结果不得持久化成稿；③引擎仍是 mock 时演示语义保持（可装载）。
+// 背景：2026-10-19 猴博士.mp4 被 mock 演示句固化成“已保存成稿”，字幕面板一直显示默认句。
+int runMockLoad()
+{
+    QSettings s;
+    // 须用真实存在的文件：SubtitleCache 的 tryLoad 有 size/mtime 新鲜度校验，
+    // 不存在的路径（X:/...）写入后必被“视频已变化”分支删除
+    const QString work = qEnvironmentVariable("FIXPROBE_WORK");
+    if (work.isEmpty()) {
+        check("FIXPROBE_WORK 已设置", false);
+        return 2;
+    }
+    const QString P = work + QStringLiteral("/seed_video.mp4");
+    SubtitleStore::instance().removeCues(P);
+    SubtitleCache::remove(P);
+
+    QVector<Subtitle::Cue> cues;
+    const QStringList texts = {QStringLiteral("同学们好，欢迎来到本节课程。"),
+                               QStringLiteral("上一讲我们学习了基础知识。"),
+                               QStringLiteral("今天的内容会围绕核心概念展开。")};
+    for (int i = 0; i < texts.size(); ++i) {
+        Subtitle::Cue c;
+        c.start = i * 4000;
+        c.end = c.start + 3200;
+        c.text = texts.at(i);
+        cues.append(c);
+    }
+
+    SubtitleCoordinator::Context ctx;
+    ctx.currentVideoPath = [] { return QString(); };
+    ctx.playheadMs = [] { return qint64(0); };
+    ctx.mediaDurationMs = [] { return qint64(60000); };
+    ctx.subtitlesEnabled = [] { return true; };
+    ctx.courseContains = [](const QString &) { return true; };
+    ctx.confirmModelSwitch = [](const QString &, const QString &) { return true; };
+    ctx.onModelWipe = [](const QString &) {};
+    ctx.enqueue = [](const QStringList &, TaskOp, const QString &, bool) { return 1; };
+    TaskManager mgr;
+    LiveSubtitleController live;
+    SubtitleCoordinator coord(ctx, &mgr, &live);
+
+    // ① 引擎已切真：mock 成稿被拒装并清除
+    s.setValue(QStringLiteral("asr/engine"), QStringLiteral("sensevoice"));
+    SubtitleCache::write(P, cues, QStringLiteral("mock"), true, true, false);
+    coord.ensureCachedSubtitles(P);
+    check("引擎切真后 mock 成稿不装载",
+          !SubtitleStore::instance().hasCues(P));
+    bool rowGone = !SubtitleCache::tryLoad(P, nullptr, nullptr);
+    check("引擎切真后 mock 缓存行已清除", rowGone);
+
+    // ② 持久化门：store 标记 mock 时 persist 不落库
+    SubtitleStore::instance().setCues(P, cues);
+    SubtitleStore::instance().setSubtitleModel(P, QStringLiteral("mock"));
+    coord.persistSubtitles(P);
+    check("mock 识别结果不持久化成稿", !SubtitleCache::tryLoad(P, nullptr, nullptr));
+
+    // ③ 真引擎的成稿照常落库（守卫不误伤）
+    SubtitleStore::instance().setSubtitleModel(P, QStringLiteral("sensevoice"));
+    coord.persistSubtitles(P);
+    QVector<Subtitle::Cue> back;
+    QString modelBack;
+    check("真引擎成稿照常持久化",
+          SubtitleCache::tryLoad(P, &back, &modelBack) && back.size() == 3
+              && modelBack == QLatin1String("sensevoice"));
+
+    // ④ 引擎仍是 mock：演示语义保持（mock 成稿可装载，供演示使用）
+    s.setValue(QStringLiteral("asr/engine"), QStringLiteral("mock"));
+    SubtitleCache::write(P, cues, QStringLiteral("mock"), true, true, false);
+    SubtitleStore::instance().removeCues(P);
+    coord.ensureCachedSubtitles(P);
+    check("引擎仍为 mock 时演示成稿可装载",
+          SubtitleStore::instance().hasCues(P)
+              && SubtitleStore::instance().cues(P).size() == 3);
+
+    // 收尾
+    SubtitleStore::instance().removeCues(P);
+    SubtitleCache::remove(P);
+    return g_fail == 0 ? 0 : 1;
+}
+
 // ---------------------------------------------------------------- polish
 // purge 场景：校对在跑时移除课程（cancelPolishFor）→ 重新加入 → 应能补跑优化并置已保存。
 int runPolish()
@@ -936,6 +1093,10 @@ int main(int argc, char **argv)
         return runTimeout();
     if (mode == QStringLiteral("seed"))
         return runSeed();
+    if (mode == QStringLiteral("subcancel"))
+        return runSubCancel();
+    if (mode == QStringLiteral("mockload"))
+        return runMockLoad();
     if (mode == QStringLiteral("polish"))
         return runPolish();
     if (mode == QStringLiteral("export"))

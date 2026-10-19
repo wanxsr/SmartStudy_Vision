@@ -18,7 +18,7 @@ read_reg() { # $1=值名（须 MSYS_NO_PATHCONV=1 + 单斜杠 /v，否则 Git Ba
 KEY="$(read_reg apiKey)"
 API_BASE="$(read_reg apiBase)"
 MODEL="$(read_reg apiModel)"
-[ -z "$MODEL" ] && MODEL="glm-4-flash"
+[ -z "$MODEL" ] && MODEL="glm-4-flash-250414"
 
 if [ -z "$KEY" ]; then
     echo "[跳过] 未读到 API Key（App 设置→在线 API 里没配）。"

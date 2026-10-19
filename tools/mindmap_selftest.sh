@@ -185,6 +185,52 @@ int main(int argc, char **argv)
               != materialFingerprint(QStringLiteral("abd"), 2, 3)
           && materialFingerprint(QStringLiteral("abc"), 2, 3)
                  != materialFingerprint(QStringLiteral("abc"), 3, 3));
+    // 断点标签摘要参与指纹（2026-10-18：重打标签应触发过时提示）
+    check("fingerprint includes clip digest",
+          materialFingerprint(QStringLiteral("abc"), 2, 3, QStringLiteral("100|标签A;"))
+              != materialFingerprint(QStringLiteral("abc"), 2, 3, QStringLiteral("100|标签B;"))
+          && materialFingerprint(QStringLiteral("abc"), 2, 3)
+                 != materialFingerprint(QStringLiteral("abc"), 2, 3, QStringLiteral("x"))
+          && materialFingerprint(QStringLiteral("abc"), 2, 3, QString())
+                 == materialFingerprint(QStringLiteral("abc"), 2, 3));
+
+    // ---- assessQuality：退化导图体检（2026-10-18，供生成端自动重试）----
+    {
+        // 富材料 + 全平铺（根+叶子，无分支层）→ 不合格
+        Node flat;
+        flat.title = QStringLiteral("根");
+        for (int i = 0; i < 8; ++i)
+            flat.children << leaf(QStringLiteral("叶%1").arg(i), i * 1000);
+        check("flat rich rejected", !assessQuality(flat, 30, 20).isEmpty());
+        // 小材料同样形态 → 合格（不苛求）
+        check("flat small ok", assessQuality(flat, 10, 5).isEmpty());
+        // 健康图（两级分支、叶子全带出处）→ 合格
+        Node healthy;
+        healthy.title = QStringLiteral("根");
+        Node b1;
+        b1.title = QStringLiteral("B1");
+        b1.children << leaf(QStringLiteral("L1"), 0) << leaf(QStringLiteral("L2"), 1000);
+        Node b2;
+        b2.title = QStringLiteral("B2");
+        b2.children << leaf(QStringLiteral("L3"), 2000) << leaf(QStringLiteral("L4"), 3000)
+                    << leaf(QStringLiteral("L5"), 4000);
+        healthy.children << b1 << b2;
+        check("healthy passes", assessQuality(healthy, 40, 30).isEmpty());
+        // 叶子大量缺 ref（材料带时间戳却无视协议）→ 不合格
+        Node noref;
+        noref.title = QStringLiteral("根");
+        Node nb;
+        nb.title = QStringLiteral("B");
+        nb.children << leaf(QStringLiteral("x"), -1) << leaf(QStringLiteral("y"), -1)
+                    << leaf(QStringLiteral("z"), -1);
+        noref.children << nb << leaf(QStringLiteral("w"), -1);
+        check("no-ref rejected", !assessQuality(noref, 30, 25).isEmpty());
+        // 单分支富材料 → 不合格
+        Node single;
+        single.title = QStringLiteral("根");
+        single.children << b1;
+        check("single branch rejected", !assessQuality(single, 25, 15).isEmpty());
+    }
 
     // ---- 手动编辑：nodeAt / removeNode ----
     {

@@ -247,6 +247,7 @@ void CourseListView::showContextMenu(const QPoint &pos)
     QMenu menu(this);
     if (multi) {
         menu.addAction(QStringLiteral("批量处理（生成字幕+标签）"))->setData(QStringLiteral("batch"));
+        menu.addAction(QStringLiteral("批量 AI 优化字幕"))->setData(QStringLiteral("polishMulti"));
         menu.addAction(QStringLiteral("批量生成思维导图"))->setData(QStringLiteral("mindmapMulti"));
         menu.addSeparator();
         menu.addAction(QStringLiteral("移除所选"))->setData(QStringLiteral("removeMulti"));
@@ -254,6 +255,7 @@ void CourseListView::showContextMenu(const QPoint &pos)
         menu.addAction(QStringLiteral("播放"))->setData(QStringLiteral("play"));
         menu.addSeparator();
         menu.addAction(QStringLiteral("生成字幕"))->setData(QStringLiteral("subtitle"));
+        menu.addAction(QStringLiteral("AI 优化字幕"))->setData(QStringLiteral("polish"));
         menu.addAction(QStringLiteral("检测标签"))->setData(QStringLiteral("detect"));
         menu.addAction(QStringLiteral("抽取知识点"))->setData(QStringLiteral("knowledge"));
         menu.addAction(QStringLiteral("生成知识卡片"))->setData(QStringLiteral("cards"));

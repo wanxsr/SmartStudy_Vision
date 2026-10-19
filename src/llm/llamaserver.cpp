@@ -165,10 +165,13 @@ void LlamaServer::ensureStarted()
             });
 
     m_proc->setProgram(m_exe);
+    // --parallel 2：双槽并发（字幕优化双块并行用）；-c 是全部槽共享的总上下文，
+    // 12288 → 每槽 6144（校对单块提示 ~1.5k + 输出 ~1k，余量充足）
     m_proc->setArguments({QStringLiteral("-m"), m_model,
                           QStringLiteral("--host"), QStringLiteral("127.0.0.1"),
                           QStringLiteral("--port"), QString::number(m_port),
-                          QStringLiteral("-c"), QStringLiteral("8192")});
+                          QStringLiteral("-c"), QStringLiteral("12288"),
+                          QStringLiteral("--parallel"), QStringLiteral("2")});
     m_proc->start();
     m_healthTimer->start();
 }

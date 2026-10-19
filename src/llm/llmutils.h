@@ -30,10 +30,10 @@ QString locateLlamaServer();
 QString locateGguf(const QString &overridePath, const QStringList &priorityKeywords,
                    const QStringList &discardKeywords = {});
 
-// 在线大模型（OpenAI 兼容 chat/completions）公共参数：默认智谱免费 GLM-4-Flash。
+// 在线大模型（OpenAI 兼容 chat/completions）公共参数：默认智谱免费 GLM-4-Flash-250414。
 // 供内容总结 / 断点 AI 等云端调用共用，避免各处重复端点补全与默认模型逻辑。
 QString onlineChatEndpoint(); // 用户 llm/apiBase（空=智谱默认）补全为完整 chat/completions 端点
-QString onlineChatModel();    // 用户 llm/apiModel（空=glm-4-flash）
+QString onlineChatModel();    // 用户 llm/apiModel（空=glm-4-flash-250414）
 
 // 秒 → "H:MM:SS"（不足 1 小时为 "MM:SS"）。提示词时间戳展示共用（总结/断点）。
 QString formatDuration(qint64 totalSeconds);
@@ -68,6 +68,10 @@ struct ChatParams
 {
     int maxNewTokens = 2048;
     double temperature = 0.3;
+    // 重复惩罚（OpenAI 兼容 presence_penalty；仅 >0 时写入请求体）。思维导图等
+    // "组织型"任务在低温下实测会塌缩成复读循环（同一 title 重复 365 次直到
+    // max_tokens 截断，2026-10-19 真实抓包），升温 + 重复惩罚双管齐下治理。
+    double presencePenalty = 0.0;
     int timeoutMs = 120000;
     QString model; // 空 = onlineChatModel()
     // 默认流式。非流式下服务端要等整篇生成完才吐第一个字节，此时传输超时等价于总超时，
@@ -86,6 +90,10 @@ struct ChatParams
     // 用户交互单发（对话窗等）保持 false：闸满照样直发（宁可 429 重试也不让用户干等）。
     // 本地 llama-server（127.0.0.1/localhost）不受闸限制。
     bool queueIfBusy = false;
+    // 关闭 GLM-4.7/5 系列的思考模式（仅对智谱模型生效）。本产品的提示词与输出预算
+    // 是按"非思考模型"设计的；GLM-4.7 默认思考会占用 max_tokens、拖慢批量任务，
+    // 严格 JSON / 「行号. 文本」类任务还容易被思考内容带偏。默认关闭。
+    bool disableThinking = true;
 };
 
 // 取消/超时的语义（2026-10-13 定案）：经 cancelReply() 的取消＝静默（两回调都不触发，

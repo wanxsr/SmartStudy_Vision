@@ -230,12 +230,6 @@ QString polishModelPath()
     return s.value(QStringLiteral("llm/polishModel")).toString().trimmed();
 }
 
-bool autoPolishSubtitles()
-{
-    QSettings s;
-    return s.value(QStringLiteral("llm/autoPolish"), true).toBool();
-}
-
 QString llmApiBase()
 {
     QSettings s;
@@ -251,7 +245,17 @@ QString llmApiKey()
 QString llmApiModel()
 {
     QSettings s;
-    return s.value(QStringLiteral("llm/apiModel")).toString().trimmed();
+    QString m = s.value(QStringLiteral("llm/apiModel")).toString().trimmed();
+    // 旧默认模型迁移：GLM-4.7-Flash 是"混合思考"模型，逐行/结构化输出易被 reasoning
+    // token 挤占且高峰 429 频繁，2026-10-19 起默认改回稳定的非推理快照
+    // glm-4-flash-250414（此前自动迁移写入的 4.7-flash 一并迁回）。
+    // 只迁移"旧默认值"，用户自填的其它模型名一律不动。
+    if (m == QLatin1String("glm-4-flash") || m == QLatin1String("glm-4.7-flash")
+        || m == QLatin1String("glm-4.5-flash") || m == QLatin1String("glm-4.5-flash-250414")) {
+        m = QStringLiteral("glm-4-flash-250414");
+        s.setValue(QStringLiteral("llm/apiModel"), m);
+    }
+    return m;
 }
 
 QString llmApiVisionModel()
@@ -539,10 +543,9 @@ QWidget *SettingsDialog::makeGeneralPage()
     m_asrLang->setCurrentIndex(langIdx < 0 ? 0 : langIdx);
     form->addRow(QStringLiteral("识别语言"), m_asrLang);
 
-    // ---- 本地大模型引擎：字幕校对(1.5B)走 llama-cli（llama.cpp/GGUF）----
-    // （内容总结 / AI 自动断点走在线 API，配置在单独的「在线 API」页）
+    // ---- 本地校对引擎：字幕校对优先在线 API，未配置/失败时回退本地 Qwen(1.5B) ----
     form->addRow(QStringLiteral(""),
-                 new QLabel(QStringLiteral("本地大模型引擎（字幕校对）"), w));
+                 new QLabel(QStringLiteral("本地校对模型（在线不可用时回退）"), w));
     m_llamaCli = new QLineEdit(AppSettings::llamaCliPath(), w);
 #ifdef Q_OS_WIN
     m_llamaCli->setPlaceholderText(
@@ -562,21 +565,14 @@ QWidget *SettingsDialog::makeGeneralPage()
                        QStringLiteral("自动（推荐 1.5B）"));
     form->addRow(QStringLiteral("校对模型"), m_polishModel);
 
-    m_autoPolish = AppSettings::autoPolishSubtitles();
-    {
-        auto *ap = new QCheckBox(
-            QStringLiteral("识别窗口完成后自动 LLM 校对字幕（还原错别字、补标点）"), w);
-        ap->setChecked(m_autoPolish);
-        form->addRow(QStringLiteral(""), ap);
-        connect(ap, &QCheckBox::toggled, this, [this](bool on) { m_autoPolish = on; });
-    }
-
     auto *tip = new QLabel(
         QStringLiteral("SenseVoice：中文最准最快（约 17 倍实时）；模型可在下拉里选，"
                        "新下载的模型放到 tools/sherpa 后会自动出现在列表里。\n"
-                       "大模型（llama-cli + GGUF）：字幕校正在整片识别完毕后自动后台执行，"
-                       "校对模型同样自动发现 tools/llama 下的 *.gguf；"
-                       "内容总结 / AI 自动标签走「在线 API」页的云端免费大模型（需填 Key）。\n"
+                       "字幕校对（手动触发）：配置了「在线 API」Key 时优先走在线大模型；"
+                       "未配置或在线请求失败时回退本地 Qwen（llama-cli / llama-server + GGUF，"
+                       "自动发现 tools/llama 下的 *.gguf）。识别完成后不会自动执行，"
+                       "点「工具 → AI 优化字幕」、字幕面板「AI 校对字幕」或课程列表右键即可校对。\n"
+                       "内容总结 / AI 自动标签同样走「在线 API」页的云端免费大模型（需填 Key）。\n"
                        "留空的路径项将自动在程序目录 tools/ 下查找。"),
         w);
     tip->setWordWrap(true);
@@ -1049,8 +1045,9 @@ QWidget *SettingsDialog::makeEnhancePage()
     m_rmDeblockChk = new QCheckBox(QStringLiteral("去块（低码率压缩块缘，画质差的老录屏适用）"), rmBox);
     m_rmDeblockChk->setChecked(AppSettings::remasterDeblock());
     rmGrid->addWidget(m_rmDeblockChk, rmRow++, 0, 1, 3);
-    m_rmNlmeansChk = new QCheckBox(QStringLiteral("GPU 精降噪（Vulkan 非局部均值——传统降噪质量标杆，噪点重的老片收益大；较慢）"), rmBox);
+    m_rmNlmeansChk = new QCheckBox(QStringLiteral("GPU 精降噪（Vulkan 非局部均值——传统降噪质量标杆；较慢）"), rmBox);
     m_rmNlmeansChk->setChecked(AppSettings::remasterNlmeansOn());
+    m_rmNlmeansChk->setToolTip(QStringLiteral("非局部均值是传统降噪的质量标杆，噪点重的老片收益大；处理较慢"));
     if (!Remaster::vulkanDenoiseAvailable()) {
         m_rmNlmeansChk->setEnabled(false);
         m_rmNlmeansChk->setToolTip(QStringLiteral("本机 Vulkan 不可用（显卡驱动或 ffmpeg 不支持），此功能禁用"));
@@ -1118,18 +1115,8 @@ QWidget *SettingsDialog::makeEnhancePage()
     }
     form->addRow(QStringLiteral(""), rmBox);
 
-    auto *tip = new QLabel(
-        QStringLiteral("工具栏「画质增强」为总开关。智能 Agent 模式：每帧自动分析亮度/对比度/"
-                       "锐度/噪点/饱和度，评估稳定后锁定参数，场景切换或手动调参会重新评估；"
-                       "AI 自动标签/手动断点标注的重点片段内会用更激进的参数。"
-                       "强度含义（0~100）：色彩 40 ≈ 对比度×1.10+饱和度×1.20，亮度 50 ≈ Gamma 0.83 提亮暗部，"
-                       "锐化 50 ≈ unsharp 量 0.50，降噪 50 ≈ 引导滤波混合 65%；0 = 该段不调整。"
-                       "手动模式：本页四段滑杆直接控制，顺序固定 色彩→降噪→亮度→锐化。"
-                       "「AI 画质副本」按上面的管线设置生成高画质副本（课程列表右键或下方按钮发起），"
-                       "完成后开启「画质增强」自动播放重制版。"),
-        w);
-    tip->setWordWrap(true);
-    form->addRow(QStringLiteral(""), tip);
+    // 底部原有一大段灰色说明文字：小字号+灰字在深色底上难辨认（用户反馈），已清空；
+    // 关键信息保留在各控件的 tooltip 与帮助文档里。
     updateEnhancePreview(); // 打开即出预览（provider 注入在构造之后，首次用示例画面）
     return w;
 }
@@ -1239,7 +1226,7 @@ void SettingsDialog::pushAgentOptionsToStages(const VideoFx::Options &opt)
 }
 
 // 在线大模型 API（内容总结专用页，与本地引擎分开）：
-// 默认免费大模型 = 智谱 GLM-4-Flash（bigmodel.cn 注册即得免费 Key）。
+// 默认免费大模型 = 智谱 GLM-4-Flash-250414（bigmodel.cn 注册即得免费 Key）。
 // 任何 OpenAI 兼容服务均可（DeepSeek/Kimi/SiliconFlow…），请求失败直接报错。
 QWidget *SettingsDialog::makeApiPage()
 {
@@ -1248,7 +1235,8 @@ QWidget *SettingsDialog::makeApiPage()
     form->setLabelAlignment(Qt::AlignRight);
 
     auto *head = wrappedLabel(
-        QStringLiteral("内容总结走在线大模型 API（默认免费 GLM-4-Flash）。"), w);
+        QStringLiteral("内容总结 / AI 校对字幕优先走在线大模型 API（默认免费 GLM-4-Flash-250414）。"),
+        w);
     form->addRow(QStringLiteral(""), head);
 
     m_apiBase = new QLineEdit(AppSettings::llmApiBase(), w);
@@ -1263,7 +1251,8 @@ QWidget *SettingsDialog::makeApiPage()
     form->addRow(QStringLiteral("API Key"), m_apiKey);
 
     m_apiModel = new QLineEdit(AppSettings::llmApiModel(), w);
-    m_apiModel->setPlaceholderText(QStringLiteral("默认 glm-4-flash（免费）；可换任意在线模型名"));
+    m_apiModel->setPlaceholderText(
+        QStringLiteral("默认 glm-4-flash-250414（免费）；可换任意在线模型名"));
     form->addRow(QStringLiteral("模型名"), m_apiModel);
 
     m_apiVisionModel = new QLineEdit(AppSettings::llmApiVisionModel(), w);
@@ -1272,8 +1261,10 @@ QWidget *SettingsDialog::makeApiPage()
     form->addRow(QStringLiteral("视觉模型名"), m_apiVisionModel);
 
     auto *tip = new QLabel(
-        QStringLiteral("内容总结只走云端免费 API（智谱 GLM-4-Flash，open.bigmodel.cn 注册即得"
+        QStringLiteral("内容总结只走云端免费 API（智谱 GLM-4-Flash-250414，open.bigmodel.cn 注册即得"
                        "免费 Key），长视频总结分块请求、速度快不吃本机内存。\n"
+                       "AI 校对字幕：配置了 Key 就优先用这里的在线模型；未配置 Key 时用本地 Qwen，"
+                       "在线请求失败也会自动回退本地。\n"
                        "未配置 Key 时点生成总结会明确提示；请求失败也会直接报错（检查网络/Key）。"),
         w);
     tip->setWordWrap(true);
@@ -1290,22 +1281,23 @@ QWidget *SettingsDialog::makeCardsPage()
     form->setLabelAlignment(Qt::AlignRight);
 
     auto *head = wrappedLabel(
-        QStringLiteral("知识卡片可导出为 Obsidian 笔记（Markdown，双向链接+标签），复习时看文档即可。"), w);
+        QStringLiteral("知识卡片可导出为 Markdown 笔记（双向链接+标签），Obsidian、Logseq、思源笔记、"
+                       "Typora 等笔记软件均可打开，复习时看文档即可。"), w);
     form->addRow(QStringLiteral(""), head);
 
     // Vault 目录行：输入框 + 浏览（选目录）
     m_vaultEdit = new QLineEdit(AppSettings::obsidianVault(), w);
-    m_vaultEdit->setPlaceholderText(QStringLiteral("选择 Obsidian Vault 根目录（导出到其下「知映」子文件夹）"));
+    m_vaultEdit->setPlaceholderText(QStringLiteral("选择笔记库根目录（如 Obsidian Vault；导出到其下「知映」子文件夹）"));
     auto *vaultRow = new QHBoxLayout;
     vaultRow->addWidget(m_vaultEdit, 1);
     auto *browse = new QPushButton(QStringLiteral("浏览…"), w);
     vaultRow->addWidget(browse);
     auto *vaultHost = new QWidget(w);
     vaultHost->setLayout(vaultRow);
-    form->addRow(QStringLiteral("Vault 目录"), vaultHost);
+    form->addRow(QStringLiteral("笔记库目录"), vaultHost);
     connect(browse, &QPushButton::clicked, this, [this]() {
         const QString dir = QFileDialog::getExistingDirectory(
-            this, QStringLiteral("选择 Obsidian Vault 目录"),
+            this, QStringLiteral("选择 Markdown 笔记库目录"),
             m_vaultEdit->text().trimmed().isEmpty()
                 ? QString()
                 : m_vaultEdit->text().trimmed());
@@ -1314,7 +1306,7 @@ QWidget *SettingsDialog::makeCardsPage()
     });
 
     m_autoExportCards = AppSettings::autoExportCards();
-    auto *autoChk = new QCheckBox(QStringLiteral("生成知识卡片后自动导出到 Obsidian"), w);
+    auto *autoChk = new QCheckBox(QStringLiteral("生成知识卡片后自动导出到笔记库"), w);
     autoChk->setChecked(m_autoExportCards);
     form->addRow(QStringLiteral(""), autoChk);
     connect(autoChk, &QCheckBox::toggled, this,
@@ -1330,9 +1322,9 @@ QWidget *SettingsDialog::makeCardsPage()
     form->addRow(QStringLiteral(""), m_cardsFramesChk);
 
     auto *tip = wrappedLabel(
-        QStringLiteral("导出为纯本地操作（断网可用）：会在 Vault 下创建「知映」文件夹，按课程\n"
+        QStringLiteral("导出为纯本地操作（断网可用）：会在笔记库下创建「知映」文件夹，按课程\n"
                        "分子目录存放卡片笔记与课程总览；只写新增/变化的卡片，已删除的卡片\n"
-                       "对应文件一并清理；.obsidian 目录与其他文件绝不触碰。\n"
+                       "对应文件一并清理；Obsidian 用户的 .obsidian 配置目录与其他文件绝不触碰。\n"
                        "卡片里的时间戳链接（zhiying://）点击可唤起本程序并跳到对应画面。"),
         w);
     tip->setWordWrap(true);
@@ -1387,7 +1379,6 @@ void SettingsDialog::save()
     s.setValue(QStringLiteral("llm/cli"), m_llamaCli->text().trimmed());
     s.setValue(QStringLiteral("llm/polishModel"),
                m_polishModel ? m_polishModel->currentData().toString() : QString());
-    s.setValue(QStringLiteral("llm/autoPolish"), m_autoPolish);
     s.setValue(QStringLiteral("llm/apiBase"), m_apiBase ? m_apiBase->text().trimmed() : QString());
     s.setValue(QStringLiteral("llm/apiKey"), m_apiKey ? m_apiKey->text().trimmed() : QString());
     s.setValue(QStringLiteral("llm/apiModel"),

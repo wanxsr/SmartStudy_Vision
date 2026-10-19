@@ -56,4 +56,8 @@ QString resolveAsrEngineId();
 // 供识别入口做一次性预检：不就绪快速失败并给指引，而不是逐窗空转无限重试。
 bool asrEngineReady(QString *whyNot = nullptr);
 
+// ASR 启动清扫：系统临时目录里崩溃遗留的窗口切片/半截缓存 .part，以及
+// SenseVoice 模型目录（切片优先落点）的遗留切片。幂等，启动时调用一次。
+void asrStartupCleanup();
+
 #endif // ASRENGINE_H

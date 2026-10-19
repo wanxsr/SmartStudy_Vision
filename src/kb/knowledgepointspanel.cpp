@@ -22,9 +22,11 @@
 
 namespace {
 
-// 出处时间（列表展示，MM:SS / HH:MM:SS）
+// 出处时间（列表展示，MM:SS / HH:MM:SS）；0 = 未能定位，显示破折号而不是 00:00
 QString hmsLabel(qint64 ms)
 {
+    if (ms <= 0)
+        return QStringLiteral("—");
     const qint64 sec = qMax<qint64>(0, ms / 1000);
     const qint64 h = sec / 3600, m = (sec % 3600) / 60, s = sec % 60;
     if (h > 0)
@@ -148,10 +150,11 @@ void KnowledgePointsPanel::buildUi()
         m_table->selectRow(row);
         QMenu menu(m_table);
         QAction *jump = menu.addAction(QStringLiteral("跳转到该出处"));
+        jump->setEnabled(m_shown[row].startMs > 0);
         QAction *edit = menu.addAction(QStringLiteral("编辑该知识点"));
         QAction *del = menu.addAction(QStringLiteral("删除该知识点"));
         QAction *chosen = menu.exec(m_table->viewport()->mapToGlobal(pos));
-        if (chosen == jump) {
+        if (chosen == jump && m_shown[row].startMs > 0) {
             emit seekRequested(m_shown[row].startMs);
         } else if (chosen == del) {
             KnowledgeStore::instance().removePoint(m_shown[row].id);
@@ -168,7 +171,8 @@ void KnowledgePointsPanel::buildUi()
         if (row < 0 || row >= m_shown.size())
             return;
         if (col == 2) {
-            emit seekRequested(m_shown[row].startMs);
+            if (m_shown[row].startMs > 0)
+                emit seekRequested(m_shown[row].startMs);
             return;
         }
         KnowledgePoint p = m_shown[row];
@@ -226,7 +230,8 @@ void KnowledgePointsPanel::rebuild()
         // 出处时间着强调色提示可跳转（双击跳视频，见 buildUi 的 cellDoubleClicked）
         auto *time = new QTableWidgetItem(hmsLabel(p.startMs));
         time->setForeground(QBrush(Theme::colorAccent()));
-        time->setToolTip(QStringLiteral("双击跳转到该时间"));
+        if (p.startMs > 0)
+            time->setToolTip(QStringLiteral("双击跳转到该时间"));
         m_table->setItem(r, 2, time);
         m_table->setItem(r, 3, new QTableWidgetItem(sourceLabel(p.source)));
         m_table->setItem(r, 4, new QTableWidgetItem(p.snippet));
@@ -242,7 +247,8 @@ void KnowledgePointsPanel::rebuild()
     } else if (m_shown.isEmpty()) {
         m_hint->setText(QStringLiteral("没有匹配「%1」的知识点").arg(needle));
     } else {
-        m_hint->setText(QStringLiteral("双击出处时间跳转视频；双击其他列编辑；右键可跳转/编辑/删除"));
+        m_hint->setText(QStringLiteral(
+            "双击出处时间跳转视频（— = 未定位到字幕时间）；双击其他列编辑；右键可跳转/编辑/删除"));
     }
 }
 
