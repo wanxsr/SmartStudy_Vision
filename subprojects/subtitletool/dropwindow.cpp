@@ -137,8 +137,8 @@ DropWindow::DropWindow(QWidget *parent)
     m_resultLabel->setForegroundRole(QPalette::BrightText);
     layout->addWidget(m_resultLabel);
 
-    // 输出选项行：模式（烧录=默认 / 仅 srt）+ 烧录字体（主项目 FontLibrary 免费可商用
-    // 白名单，内置思源黑体开箱即用；改动即时生效并刷新预览）
+    // 输出选项行：模式（烧录=默认 / 仅 srt）+ 烧录字体/字号（主项目 FontLibrary 免费可
+    // 商用白名单，内置思源黑体开箱即用；改动即时生效并刷新预览）
     auto *optRow = new QHBoxLayout();
     m_modeCombo = new QComboBox(this);
     m_modeCombo->addItem(QStringLiteral("烧录字幕视频"), QStringLiteral("burn"));
@@ -146,11 +146,18 @@ DropWindow::DropWindow(QWidget *parent)
     m_fontCombo = new QComboBox(this);
     const QStringList families = FontLibrary::safeFamilies();
     m_fontCombo->addItems(families);
+    m_sizeSpin = new QSpinBox(this);
+    m_sizeSpin->setRange(6, 72);
+    m_sizeSpin->setValue(22);
+    m_sizeSpin->setToolTip(QStringLiteral("烧录字幕字号（画面基准 px，实际按视频分辨率等比换算）"));
     optRow->addWidget(new QLabel(QStringLiteral("输出"), this));
     optRow->addWidget(m_modeCombo);
     optRow->addSpacing(16);
     optRow->addWidget(new QLabel(QStringLiteral("烧录字体"), this));
     optRow->addWidget(m_fontCombo);
+    optRow->addSpacing(16);
+    optRow->addWidget(new QLabel(QStringLiteral("字号"), this));
+    optRow->addWidget(m_sizeSpin);
     optRow->addStretch(1);
     layout->addLayout(optRow);
 
@@ -183,8 +190,18 @@ DropWindow::DropWindow(QWidget *parent)
         s.setValue(QStringLiteral("subtool/burnFont"), family);
         m_pipeline->setBurnFont(family);
         // 已有预览目标：换字体立即重新生成预览（即改即见，预览=成品效果）
-        if (!m_previewVideo.isEmpty())
-            m_preview->showFor(m_previewVideo, m_previewSrt, family);
+        requestPreviewIfAny();
+    });
+
+    // 字号：主程序口径默认 22，烧录/预览时按画面高度等比换算；改动即时刷新预览
+    const int savedSize = QSettings().value(QStringLiteral("subtool/burnFontSize"), 22).toInt();
+    m_sizeSpin->setValue(qBound(6, savedSize, 72));
+    m_pipeline->setBurnFontSize(m_sizeSpin->value());
+    connect(m_sizeSpin, &QSpinBox::valueChanged, this, [this] {
+        QSettings s;
+        s.setValue(QStringLiteral("subtool/burnFontSize"), m_sizeSpin->value());
+        m_pipeline->setBurnFontSize(m_sizeSpin->value());
+        requestPreviewIfAny();
     });
 
     // 操作按钮行
@@ -279,12 +296,16 @@ DropWindow::DropWindow(QWidget *parent)
             });
     connect(m_pipeline, &SubtitlePipeline::queueChanged, this,
             [this] { updateButtons(); });
-    // 点已完成行：查看该视频的烧录效果预览（无成稿 srt 的行不动作）
+    // 成稿 srt 一写出就立即预览（实时演示烧录效果）：不等全片烧录完成，8 秒片段
+    // 数秒即可生成；此时整片烧录还在后台继续
+    connect(m_pipeline, &SubtitlePipeline::srtReady, this,
+            [this](const QString &p, const QString &srt) { requestPreview(p, srt); });
+    // 点任意行：该视频旁有同名成稿 srt 就展示预览（含失败/取消但曾有成稿的行）
     connect(m_list, &QListWidget::currentRowChanged, this, [this](int row) {
         if (row < 0)
             return;
         const QListWidgetItem *it = m_list->item(row);
-        if (it && it->data(Qt::UserRole + 1).toString() == QStringLiteral("✓ 完成"))
+        if (it)
             requestPreview(it->data(Qt::UserRole).toString());
     });
     updateButtons();
@@ -292,12 +313,23 @@ DropWindow::DropWindow(QWidget *parent)
 
 void DropWindow::requestPreview(const QString &videoPath)
 {
-    const QString srt = srtSiblingPath(videoPath);
-    if (!QFileInfo::exists(srt))
+    requestPreview(videoPath, srtSiblingPath(videoPath));
+}
+
+void DropWindow::requestPreview(const QString &videoPath, const QString &srtPath)
+{
+    if (!QFileInfo::exists(srtPath))
         return; // 无成稿（行未完成/曾被删）：保持当前预览不动
     m_previewVideo = videoPath;
-    m_previewSrt = srt;
-    m_preview->showFor(videoPath, srt, m_fontCombo->currentText());
+    m_previewSrt = srtPath;
+    m_preview->showFor(videoPath, srtPath, m_fontCombo->currentText(), m_sizeSpin->value());
+}
+
+void DropWindow::requestPreviewIfAny()
+{
+    // 换字体/字号时重生成当前预览目标（即改即见）；尚无目标则不动
+    if (!m_previewVideo.isEmpty())
+        requestPreview(m_previewVideo, m_previewSrt);
 }
 
 void DropWindow::enqueueFiles(const QStringList &paths)

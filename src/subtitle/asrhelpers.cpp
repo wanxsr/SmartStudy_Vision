@@ -27,16 +27,20 @@ QString cachePath(const QString &mediaPath)
         QStringLiteral("ssv_asr_cache_%1.wav").arg(MediaUtils::cacheKey(mediaPath)));
 }
 
-// 缓存完整性：大小必须接近"时长×码率"（90% 下限），半截文件一律视为无效
-bool cacheValid(const QString &wav, qint64 durationMs)
+// 缓存完整性（覆盖校验）：文件大小反推的音频时长必须覆盖到所需末端——半截缓存
+// 覆不满，且随窗口推进必然失效（切片用缓存时逐窗校验，末端递增）。不依赖调用方
+// 传"全片时长"：批量 run() 传全片末端、live 分窗传窗口末端，两路语义自动一致。
+// （此前 live 分窗把 45s 窗口长当全片时长传进来，阈值从全片量级掉到 ~1.3MB，
+// 历史遗留的半截缓存永久漏检 → 该区间切片为空、字幕静默丢失）
+bool cacheValid(const QString &wav, qint64 windowEndMs)
 {
     const QFileInfo fi(wav);
     if (!fi.exists() || fi.size() <= 44)
         return false;
-    if (durationMs <= 0)
+    if (windowEndMs <= 0)
         return true; // 未知时长只做存在性检查（配合原子重命名已足够）
-    // 浮点判定：整数式 `durationMs/1000*32000*9/10` 对 <2s 的媒体会截断成过低的阈值
-    return fi.size() >= durationMs * kBytesPerSec / 1000.0 * 0.9;
+    const qint64 wavDurationMs = (fi.size() - 44) * 1000 / kBytesPerSec;
+    return wavDurationMs >= windowEndMs;
 }
 } // namespace
 
@@ -78,15 +82,29 @@ QString ensureCachedWav(const QString &mediaPath, qint64 durationMs)
                  QStringLiteral("-f"), QStringLiteral("wav"), part});
     ProcessRegistry::add(&p);
     if (!p.waitForFinished(600000) || p.exitCode() != 0) {
+        const QString errTail =
+            QString::fromLocal8Bit(p.readAllStandardError()).right(300).simplified();
         p.kill();
         QFile::remove(part);
-        Logger::instance().warn(QStringLiteral("ASR 缓存：整条音频抽取失败 %1")
-                                    .arg(QFileInfo(mediaPath).fileName()));
+        // 失败必须落日志（此前唯一静默路径是改名失败，UI 报"详见 zhiying.log"却无任何记录）
+        Logger::instance().warn(QStringLiteral("ASR 缓存：整条音频抽取失败 %1（exit=%2%3）")
+                                    .arg(QFileInfo(mediaPath).fileName())
+                                    .arg(p.exitCode())
+                                    .arg(errTail.isEmpty()
+                                             ? QString()
+                                             : QStringLiteral("：%1").arg(errTail)));
         return {};
     }
-    QFile::remove(wav);
+    // 旧缓存可能被占用（正在切片读取/杀毒扫描）：删不掉时如实记日志，改名必然失败
+    if (QFile::exists(wav) && !QFile::remove(wav))
+        Logger::instance().warn(QStringLiteral("ASR 缓存：旧缓存被占用无法删除 %1"
+                                              "（切片/杀毒扫描中？稍后重试）")
+                                    .arg(QFileInfo(wav).fileName()));
     if (!QFile::rename(part, wav)) {
         QFile::remove(part);
+        Logger::instance().warn(QStringLiteral("ASR 缓存：音频缓存改名失败 %1 → %2")
+                                    .arg(QFileInfo(part).fileName(),
+                                         QFileInfo(wav).fileName()));
         return {};
     }
     Logger::instance().info(QStringLiteral("ASR 缓存：已生成全片音频 %1")
@@ -94,10 +112,12 @@ QString ensureCachedWav(const QString &mediaPath, qint64 durationMs)
     return wav;
 }
 
-QString cachedWavPathIfReady(const QString &mediaPath, qint64 durationMs)
+// 查询可用的整片缓存：windowEndMs = 后续切片需要覆盖到的末端（含尾部语境），
+// 缓存实际时长不足即视为不可用（调用方回退直接从媒体切窗）
+QString cachedWavPathIfReady(const QString &mediaPath, qint64 windowEndMs)
 {
     const QString wav = cachePath(mediaPath);
-    return cacheValid(wav, durationMs) ? wav : QString();
+    return cacheValid(wav, windowEndMs) ? wav : QString();
 }
 
 void removeCachedWav(const QString &mediaPath)

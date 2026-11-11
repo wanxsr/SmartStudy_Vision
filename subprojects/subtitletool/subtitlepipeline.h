@@ -40,6 +40,8 @@ public:
     void setOutputMode(bool burnVideo) { m_burnVideo = burnVideo; }
     // 烧录字体（窗口下拉写入；与预览面板共用同一值，保证预览=成品）
     void setBurnFont(const QString &family) { m_burnFont = family; }
+    // 烧录字号基准 px（主程序口径 22；烧录时按画面高度 PlayResY=288 等比换算）
+    void setBurnFontSize(int px) { m_burnFontSize = px; }
 
     // 追加待处理视频（绝对路径化；已在队列/正在处理的自动去重）。空闲时立即开跑。
     void enqueue(const QStringList &videoPaths);
@@ -59,6 +61,8 @@ signals:
     void fileStage(const QString &path, const QString &text); // 阶段说明（抓音频/识别/优化…）
     void fileProgress(const QString &path, int percent);      // 0~100；-1 = 不确定（忙碌指示）
     void fileNote(const QString &path, const QString &note);  // 附加说明（回退本地/跳过优化等）
+    // 成稿 srt 一写出就发（烧录阶段开始前）：预览面板据此"实时演示"——不等整片烧录完
+    void srtReady(const QString &path, const QString &srtPath);
     // videoOut = 烧录模式成功时的成品视频路径（仅 srt 模式/失败时为空）
     void fileFinished(const QString &path, bool ok, const QString &message,
                       const QString &srtPath, const QString &videoOut = QString());
@@ -108,6 +112,7 @@ private:
     QString m_targetLang = QStringLiteral("zh"); // 译文语言（窗口下拉写入，见 setTargetLang）
     bool m_burnVideo = true;              // 输出模式：识别后是否烧录（窗口下拉写入）
     QString m_burnFont;                   // 烧录字体族（窗口下拉写入，预览共用）
+    int m_burnFontSize = 22;              // 烧录字号基准 px（窗口数字框写入，主程序同默认）
     bool m_polishRan = false;             // 本文件校对阶段是否真正跑过（写文案用）
     QVector<Subtitle::Cue> m_finalCues;   // 翻译合并后的成稿（m_hasFinalCues 时 writeSrt 用它）
     bool m_hasFinalCues = false;

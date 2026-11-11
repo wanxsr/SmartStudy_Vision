@@ -180,6 +180,10 @@ void SubtitlePipeline::beginFile(const QString &path)
                 }
                 const PrepResult r = watcher->result();
                 if (!r.ok) {
+                    // 准备失败落日志：UI 报"详见 zhiying.log"就必须真有据可查（此前
+                    // 音频抽取的静默失败只发界面，日志里查无此事）
+                    Logger::instance().warn(QStringLiteral("字幕管线：准备失败 %1：%2")
+                                                .arg(QFileInfo(path).fileName(), r.error));
                     finishFile(false, r.error);
                     return;
                 }
@@ -473,6 +477,9 @@ void SubtitlePipeline::writeSrt(bool polished)
     }
     Logger::instance().info(QStringLiteral("字幕管线：") + msg
                             + QStringLiteral(" → ") + srtPath);
+    // 成稿一出就上抛（烧录阶段开始前）：预览面板拿 8 秒片段"实时演示"烧录效果，
+    // 不必等全片重编码完
+    emit srtReady(path, srtPath);
     // 输出模式（窗口下拉）：烧录模式接 Burning 阶段（ffmpeg 全片重编码，成功后一并
     // 上抛视频路径）；仅 srt 模式直接收尾。srt 始终写出——它既是烧录滤镜的输入，
     // 也是可编辑成稿
@@ -509,7 +516,8 @@ void SubtitlePipeline::startBurn(const QString &srtPath)
     const QStringList args = {
         QStringLiteral("-hide_banner"), QStringLiteral("-y"),
         QStringLiteral("-i"), path,
-        QStringLiteral("-vf"), VideoBurn::buildBurnFilter(srtPath, m_burnFont, m_videoHeight),
+        QStringLiteral("-vf"), VideoBurn::buildBurnFilter(srtPath, m_burnFont, m_burnFontSize,
+                                                          m_videoHeight),
         QStringLiteral("-c:v"), QStringLiteral("libx264"),
         QStringLiteral("-preset"), QStringLiteral("veryfast"),
         QStringLiteral("-crf"), QStringLiteral("20"),

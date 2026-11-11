@@ -14,6 +14,7 @@
 #include <QMainWindow>
 #include <QProgressBar>
 #include <QPushButton>
+#include <QSpinBox>
 #include <QStringList>
 
 class DropWindow : public QMainWindow
@@ -42,8 +43,11 @@ private:
     void clearPendingRows();
     void openOutputFolder();
     void updateButtons();
-    // 让预览面板展示该视频的烧录效果（无同名 .srt 成稿时不动作）
+    // 让预览面板展示该视频的烧录效果（srt 不存在时不动作）
     void requestPreview(const QString &videoPath);
+    void requestPreview(const QString &videoPath, const QString &srtPath);
+    // 换字体/字号后重生成当前预览目标
+    void requestPreviewIfAny();
 
     SubtitlePipeline *m_pipeline;
     QListWidget *m_list;        // 文件队列（文本 = 路径 + 状态；UserRole = 路径，UserRole+1 = 状态）
@@ -56,6 +60,7 @@ private:
     QComboBox *m_targetCombo;   // 译文语言（subtool/targetLang，off=单语）
     QComboBox *m_modeCombo;     // 输出模式：烧录字幕视频（默认）/ 仅导出 srt（subtool/outputMode）
     QComboBox *m_fontCombo;     // 烧录字体：FontLibrary 免费可商用白名单（subtool/burnFont）
+    QSpinBox *m_sizeSpin;       // 烧录字号 px 6~72（subtool/burnFontSize，默认 22）
     QPushButton *m_chooseBtn;
     QPushButton *m_cancelBtn;
     QPushButton *m_clearBtn;

@@ -93,15 +93,17 @@ QString burnedPathFor(const QString &videoPath)
                                                     + QStringLiteral("_烧录.mp4"));
 }
 
-// 烧录样式公式与主程序 exportdialog.cpp burnStyleSuffix 一致，样式值取主程序默认
-//（字号 22、白色、加粗 Bold=1、无描边无阴影、底边距 0）。SRT 由 libass 以
-// PlayResY=288 渲染 → 字号/边距按画面高度等比换算；720 为探测失败时的兜底基准。
+// 烧录样式公式与主程序 exportdialog.cpp burnStyleSuffix 一致，字号/字体来自子工具
+// 控件（fontSizeBase 为主程序口径的画面基准 px），其余样式值取主程序默认（白色、
+// 加粗 Bold=1、无描边无阴影、底边距 0）。SRT 由 libass 以 PlayResY=288 渲染 →
+// 字号/边距按画面高度等比换算；720 为探测失败时的兜底基准。
 // 内置字体只在 Qt 进程内注册，libass（ffmpeg 子进程）看不见——用 fontsdir 喂给
 // tools/fonts 目录，按 FontName 匹配，保证烧录字体与下拉选择一致。
-QString buildBurnFilter(const QString &srtPath, const QString &fontFamily, int probedHeight)
+QString buildBurnFilter(const QString &srtPath, const QString &fontFamily, int fontSizeBase,
+                        int probedHeight)
 {
     const int refH = probedHeight > 0 ? probedHeight : 720;
-    const int fontSize = qMax(6, qRound(22 * 288.0 / refH));
+    const int fontSize = qMax(6, qRound(fontSizeBase * 288.0 / refH));
     const int marginV = 2; // 底边距 0（主程序默认）换算后 +2
     const QString family = fontFamily.isEmpty() ? QStringLiteral("sans-serif") : fontFamily;
     QString filter = QStringLiteral("subtitles=%1").arg(escapeFilterPath(srtPath));
@@ -146,9 +148,11 @@ QString makeShiftedSrt(const QString &srtPath, qint64 startMs, const QString &tm
     return path;
 }
 
-QString previewClipPathFor(const QString &videoPath, const QString &fontFamily)
+QString previewClipPathFor(const QString &videoPath, const QString &fontFamily, int fontSizeBase)
 {
-    const QByteArray key = (videoPath + QLatin1Char('|') + fontFamily).toUtf8();
+    const QByteArray key = (videoPath + QLatin1Char('|') + fontFamily + QLatin1Char('|')
+                            + QString::number(fontSizeBase))
+                               .toUtf8();
     const QString hash = QString::fromLatin1(
         QCryptographicHash::hash(key, QCryptographicHash::Md5).toHex().left(16));
     return QDir(QStandardPaths::writableLocation(QStandardPaths::TempLocation))

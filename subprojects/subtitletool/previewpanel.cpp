@@ -22,9 +22,10 @@
 
 namespace {
 
-// 预览片段长度：用户定案「视频播放进度一半到 30s 后」
-constexpr qint64 kPreviewLenMs = 30 * 1000;
-// 片尾不足 3 秒时改为「结尾前 30 秒」（避免 30 秒片段只剩个零头）
+// 预览片段长度：用户定案「实时演示烧录效果，演示时长 8 秒」——生成快（数秒级），
+// 出稿即可看，观感接近实时
+constexpr qint64 kPreviewLenMs = 8 * 1000;
+// 片尾不足 3 秒时改为「结尾前 8 秒」（避免片段只剩个零头）
 constexpr qint64 kMinTailLenMs = 3 * 1000;
 
 // ms → HH:MM:SS（用户偏好：时间显示只到秒）
@@ -36,6 +37,9 @@ QString fmtTime(qint64 ms)
         .arg(s / 60 % 60, 2, 10, QLatin1Char('0'))
         .arg(s % 60, 2, 10, QLatin1Char('0'));
 }
+
+constexpr auto kPlaceholderText =
+    "处理完成后在此实时预览烧录字幕效果\n（视频时长一半处起 8 秒，与导出同字体同字号同样式）";
 
 } // namespace
 
@@ -49,9 +53,7 @@ PreviewPanel::PreviewPanel(QWidget *parent)
     // 占位页与视频页二选一：QVideoWidget 是原生窗口，叠 QLabel 子控件易被吞，
     // 用 QStackedWidget 切换最稳
     m_stack = new QStackedWidget(this);
-    m_placeholder = new QLabel(QStringLiteral("处理完成后在此预览烧录字幕效果\n"
-                                              "（视频时长一半处起 30 秒，与导出同字体同样式）"),
-                               this);
+    m_placeholder = new QLabel(QString::fromUtf8(kPlaceholderText), this);
     m_placeholder->setAlignment(Qt::AlignCenter);
     m_placeholder->setWordWrap(true);
     m_placeholder->setStyleSheet(
@@ -102,7 +104,7 @@ PreviewPanel::~PreviewPanel()
 }
 
 void PreviewPanel::showFor(const QString &videoPath, const QString &srtPath,
-                           const QString &fontFamily)
+                           const QString &fontFamily, int fontSize)
 {
     if (videoPath.isEmpty() || srtPath.isEmpty() || !QFileInfo::exists(videoPath)
         || !QFileInfo::exists(srtPath)) {
@@ -110,10 +112,10 @@ void PreviewPanel::showFor(const QString &videoPath, const QString &srtPath,
         return;
     }
     ++m_genSeq; // 作废在途探测/生成回调
-    // 同视频同字体的片段本次会话已生成过（起点/时长说明仍有效）：直接播，不再重编码。
-    // 注意须在改写成员前判断——换字体/换视频必然重生成，保证说明行与画面一致
+    // 同视频同样式的片段本次会话已生成过（起点/时长说明仍有效）：直接播，不再重编码。
+    // 注意须在改写成员前判断——换字体/字号/视频必然重生成，保证说明行与画面一致
     const bool sameTarget = (videoPath == m_videoPath && fontFamily == m_font
-                             && !m_clipPath.isEmpty());
+                             && fontSize == m_fontSize && !m_clipPath.isEmpty());
     if (sameTarget && QFileInfo::exists(m_clipPath) && !m_proc) {
         playClip();
         return;
@@ -121,7 +123,8 @@ void PreviewPanel::showFor(const QString &videoPath, const QString &srtPath,
     m_videoPath = videoPath;
     m_srtPath = srtPath;
     m_font = fontFamily;
-    m_clipPath = VideoBurn::previewClipPathFor(videoPath, fontFamily);
+    m_fontSize = fontSize;
+    m_clipPath = VideoBurn::previewClipPathFor(videoPath, fontFamily, fontSize);
     m_partPath = m_clipPath + QStringLiteral(".part");
     if (m_proc) { // 换字体/换视频：取消在途生成（finished 回调经代次守卫作废）
         m_proc->disconnect(this);
@@ -195,7 +198,8 @@ void PreviewPanel::startGenerate(qint64 totalDurationMs, int probedHeight)
         QStringLiteral("-ss"), VideoBurn::secondsArg(startMs),
         QStringLiteral("-t"), VideoBurn::secondsArg(lenMs),
         QStringLiteral("-i"), m_videoPath,
-        QStringLiteral("-vf"), VideoBurn::buildBurnFilter(shiftSrt, m_font, probedHeight),
+        QStringLiteral("-vf"), VideoBurn::buildBurnFilter(shiftSrt, m_font, m_fontSize,
+                                                          probedHeight),
         QStringLiteral("-c:v"), QStringLiteral("libx264"),
         QStringLiteral("-preset"), QStringLiteral("veryfast"),
         QStringLiteral("-crf"), QStringLiteral("23"),
@@ -268,18 +272,19 @@ void PreviewPanel::startGenerate(qint64 totalDurationMs, int probedHeight)
     m_caption->setText(QStringLiteral("预览生成中… 0%"));
 }
 
-// 播放已生成的片段（循环）；说明行给出起点/时长/字体，让"看的就是导出效果"有据可查
+// 播放已生成的片段（循环）；说明行给出起点/时长/字体/字号，让"看的就是导出效果"有据可查
 void PreviewPanel::playClip()
 {
     m_player->setSource(QUrl::fromLocalFile(m_clipPath));
     m_stack->setCurrentWidget(m_video);
     m_player->play();
-    m_caption->setText(QStringLiteral("预览：%1 起 %2 秒 · 字体 %3 · 与烧录导出同滤镜同样式")
+    m_caption->setText(QStringLiteral("预览：%1 起 %2 秒 · 字体 %3 · 字号 %4px · "
+                                      "与烧录导出同滤镜同样式")
                            .arg(fmtTime(m_previewStartMs))
                            .arg(static_cast<int>(m_previewLenMs / 1000))
-                           .arg(m_font));
-    m_placeholder->setText(QStringLiteral("处理完成后在此预览烧录字幕效果\n"
-                                          "（视频时长一半处起 30 秒，与导出同字体同样式）"));
+                           .arg(m_font)
+                           .arg(m_fontSize));
+    m_placeholder->setText(QString::fromUtf8(kPlaceholderText));
 }
 
 void PreviewPanel::clear()
@@ -298,8 +303,7 @@ void PreviewPanel::clear()
     }
     m_player->setSource(QUrl());
     m_stack->setCurrentWidget(m_placeholder);
-    setPlaceholder(QStringLiteral("处理完成后在此预览烧录字幕效果\n"
-                                  "（视频时长一半处起 30 秒，与导出同字体同样式）"));
+    setPlaceholder(QString::fromUtf8(kPlaceholderText));
     m_caption->clear();
 }
 

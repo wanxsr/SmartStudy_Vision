@@ -26,16 +26,18 @@ MediaInfo probeMedia(const QString &path);
 QString burnedPathFor(const QString &videoPath);
 
 // 构造 -vf 参数值：subtitles='<srt>':force_style='...':fontsdir='...'
-// 样式取主程序默认（字号 22、白色、加粗、无描边、底边距 0），字体来自子工具字体下拉
-QString buildBurnFilter(const QString &srtPath, const QString &fontFamily, int probedHeight);
+// 字体/字号来自子工具下拉与数字框（fontSizeBase 为主程序口径的画面基准 px，烧录时按
+// 画面高度 PlayResY=288 等比换算）；其余样式取主程序默认（白色、加粗、无描边、底边距 0）
+QString buildBurnFilter(const QString &srtPath, const QString &fontFamily, int fontSizeBase,
+                        int probedHeight);
 
 // 把 srt 时间轴平移 -startMs 后写到 tmpDir/name（截段烧录对齐用：输入寻址 -ss 后
 // 输出时间轴从 0 开始，不平移会把字幕显示成原始绝对时间）；失败返回空串
 QString makeShiftedSrt(const QString &srtPath, qint64 startMs, const QString &tmpDir,
                        const QString &name);
 
-// 预览片段临时文件路径（%TEMP% 下，按 视频|字体 哈希命名——同视频同字体直接复用）
-QString previewClipPathFor(const QString &videoPath, const QString &fontFamily);
+// 预览片段临时文件路径（%TEMP% 下，按 视频|字体|字号 哈希命名——同视频同样式直接复用）
+QString previewClipPathFor(const QString &videoPath, const QString &fontFamily, int fontSizeBase);
 
 // ms → 秒字符串（ffmpeg -ss/-t 参数用，三位小数）
 QString secondsArg(qint64 ms);
