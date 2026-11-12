@@ -1,7 +1,7 @@
-// ===== 本地大模型(llama.cpp)路径定位 + 在线大模型(OpenAI 兼容)请求封装 =====
-//        路径定位：设置项优先，留空则在程序目录 tools/llama 自动发现，便于换模型不必改程序。
-//        在线请求：内容总结 / AI 断点 / 知识点抽取 / 答疑等所有云端调用共用同一套
-//        "构造请求 + 解析响应与错误体"逻辑，避免各处重复（见 postChat/postVisionChat）。
+// ===== 在线大模型(OpenAI 兼容)请求封装 + SenseVoice 模型发现 =====
+//        在线请求：内容总结 / 断点 AI / 字幕校对 / 知识点抽取 / 答疑等所有云端调用
+//        共用同一套"构造请求 + 解析响应与错误体"逻辑，避免各处重复
+//        （见 postChat/postVisionChat）。本地 llama 通道已于 2026-11-10 移除。
 #ifndef LLMUTILS_H
 #define LLMUTILS_H
 
@@ -11,24 +11,13 @@
 #include <QStringList>
 #include <QVector>
 
+#include <atomic>
 #include <functional>
+#include <memory>
 
 class QNetworkReply;
 
 namespace LlmUtils {
-
-// 找 llama-cli.exe：设置 override 优先，其次 tools/llama 各候选目录（含打包后的 exe 旁布局）
-QString locateLlamaCli();
-
-// 找 llama-server.exe（常驻本地服务的二进制）：定位规则与 llama-cli 相同
-QString locateLlamaServer();
-
-// 找 GGUF 模型文件：
-//   override 非空且存在 → 直接返回；
-//   否则在 tools/llama 目录里，剔除名字含 discardKeywords 的文件后，
-//   按 priorityKeywords 顺序取第一个名字含该关键词的模型；都无则取第一个 gguf。
-QString locateGguf(const QString &overridePath, const QStringList &priorityKeywords,
-                   const QStringList &discardKeywords = {});
 
 // 在线大模型（OpenAI 兼容 chat/completions）公共参数：默认智谱免费 GLM-4-Flash-250414。
 // 供内容总结 / 断点 AI 等云端调用共用，避免各处重复端点补全与默认模型逻辑。
@@ -39,7 +28,6 @@ QString onlineChatModel();    // 用户 llm/apiModel（空=glm-4-flash-250414）
 QString formatDuration(qint64 totalSeconds);
 
 // 列出本机可用的本地模型文件（供设置页下拉选择，空=自动找）：
-QStringList availableGgufModels();   // tools/llama 下所有 *.gguf 绝对路径
 QStringList availableOnnxModels();   // tools/sherpa 下所有 *.onnx 绝对路径（递归）
 
 // 剥掉 llama-cli 输出里的 ANSI 颜色码（答案首行前会出现 ESC[0m，不剥会挡掉首行匹配）
@@ -84,12 +72,19 @@ struct ChatParams
     QString apiKey;
     // 错误信息里的服务名（空 = "在线 API"；本地服务传"本地 llama-server"便于排查）
     QString serviceLabel;
-    // 云端并发闸（2026-10-16）：免费 Key 并发红线=3，批量管线（总结 map/提炼/卡片）
-    // 置 true 让请求在闸满时排队等槽位（FIFO，槽位释放后自动发出；排队期间 postChat
-    // 返回 nullptr——调用方须容忍空 reply，结果照常经 ok/fail 回调送达）。
+    // 云端并发闸（2026-10-16）：免费 Key 并发红线实测 1~2（3 路必 429/1302），批量管线
+    //（总结 map/提炼/卡片）置 true 让请求在闸满时排队等槽位（FIFO，槽位释放后自动发出；
+    // 排队期间 postChat 返回 nullptr——调用方须容忍空 reply，结果照常经 ok/fail 回调送达）。
     // 用户交互单发（对话窗等）保持 false：闸满照样直发（宁可 429 重试也不让用户干等）。
     // 本地 llama-server（127.0.0.1/localhost）不受闸限制。
     bool queueIfBusy = false;
+    // 排队请求的取消句柄（可选，配合 queueIfBusy）：排队期间被置位 → 出队时静默丢弃，
+    // 不真正发出请求、两回调都不触发。生成器 stop() 时置位即可撤回还在排队的请求；
+    // 已在途的请求取消仍走 cancelReply(m_reply)。
+    std::shared_ptr<std::atomic<bool>> cancelFlag;
+    // 空返回视为成功（2026-10-21）：字幕校对的稀疏协议下“一行都没错就什么都不输出”
+    // 是合法结果；默认 false（空返回仍判“返回为空”失败，总结/导图类空结果无意义）
+    bool emptyIsOk = false;
     // 关闭 GLM-4.7/5 系列的思考模式（仅对智谱模型生效）。本产品的提示词与输出预算
     // 是按"非思考模型"设计的；GLM-4.7 默认思考会占用 max_tokens、拖慢批量任务，
     // 严格 JSON / 「行号. 文本」类任务还容易被思考内容带偏。默认关闭。
@@ -127,6 +122,13 @@ bool parseSseFrame(const QByteArray &frame, QString *delta, bool *done, QString 
 // 注意：只推进游标、不改 buf，故调用方仍可用整包做非 SSE 的兜底解析。
 int drainSseFrames(const QByteArray &buf, int *pos,
                    const std::function<void(const QByteArray &)> &onFrame);
+
+// ---- 模型档位（2026-11-12）----
+// QSettings llm/apiTier："free"（默认）= 免费档并发红线实测 2；"paid" = 收费档，
+// 放宽并发/块大小以逼近模型上限。云端闸与校对/翻译的分层并发都按此取值；
+// 各二进制读各自 QSettings 命名空间（主程序无此键 → 默认 free，行为不变）。
+bool cloudTierPaid();
+int cloudMaxInFlight();   // 云端并发上限（免费 2 / 收费 6）
 
 } // namespace LlmUtils
 

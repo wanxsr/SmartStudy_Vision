@@ -3,6 +3,7 @@
 #include "apiconfigstore.h"
 #include "asrhelpers.h"
 #include "fontlibrary.h"
+#include "llmutils.h"
 #include "logger.h"
 #include "mediautils.h"
 #include "processregistry.h"
@@ -307,6 +308,8 @@ void SubtitlePipeline::startPolish()
     m_stage = Stage::Polishing;
     if (!m_polisher) {
         m_polisher = new TextPolisher(this);
+        // 通道上限按模型档位（免费 2 / 收费 6，云端闸 tierCap 同步联动）
+        m_polisher->setChannelCap(LlmUtils::cloudMaxInFlight());
         // 每块流程结束（成功/对齐失败都发）释放一个槽位并补位；被 stop 作废的块不发，
         // 由取消路径直接收尾——双保险守卫（阶段 + 路径）拦迟到信号串扰
         connect(m_polisher, &TextPolisher::chunkFinished, this,
@@ -337,9 +340,9 @@ void SubtitlePipeline::startPolish()
         startTranslate();
         return;
     }
-    // 整片分块（45 条/块，glm-4-flash 输出 token 上限内的安全打包值），
-    // pumpPolish 保持 2 块在途——免费 Key 并发红线内的云端并行
-    constexpr int kChunk = 45;
+    // 整片分块（按模型档位：免费 45 条/块 + 2 并发——glm-4-flash 输出 token 上限内
+    // 的安全打包值；收费 90 条/块 + 6 并发逼近上限，输出预算同步放宽 8K）
+    const int kChunk = LlmUtils::cloudTierPaid() ? 90 : 45;
     const QVector<Subtitle::Cue> cues = SubtitleStore::instance().cues(path);
     m_polishQueue.clear();
     for (int i = 0; i < cues.size(); i += kChunk)
@@ -357,7 +360,7 @@ void SubtitlePipeline::pumpPolish()
 {
     if (m_stage != Stage::Polishing)
         return;
-    constexpr int kPolishParallel = 2; // 与云端闸并发上限一致；校对/翻译两阶段互斥不叠加
+    const int kPolishParallel = LlmUtils::cloudMaxInFlight(); // 与云端闸并发上限一致
     while (m_polishInFlight < kPolishParallel && !m_polishQueue.isEmpty()) {
         const QVector<Subtitle::Cue> chunk = m_polishQueue.takeFirst();
         ++m_polishInFlight;

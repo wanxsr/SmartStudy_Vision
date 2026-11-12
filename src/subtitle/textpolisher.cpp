@@ -1,31 +1,32 @@
 #include "textpolisher.h"
 
-#include "llamaserver.h"
 #include "llmutils.h"
 #include "logger.h"
 #include "settingsdialog.h"
 #include "subtitlestore.h"
 
 #include <QApplication>
+#include <QDateTime>
 #include <QFileInfo>
-#include <QProcess>
 #include <QRegularExpression>
-#include <QSemaphore>
 #include <QThread>
 #include <QtConcurrent>
 #include <algorithm>
 #include <memory>
 
 // ===== TextPolisher 实现 =====
-// 每批字幕(一块)的校对 = 一次本地 LLM 单轮调用：提示词要求"只纠错不改写、行号一一对应"，
+// 每批字幕(一块)的校对 = 一次在线 LLM 单轮调用：提示词要求"只纠错不改写、行号一一对应"，
 // 低温度(0.1)抑制发挥；输出按行号解析并与原文逐行对齐，行数不匹配则整批丢弃保留原文。
-// 校对在 QtConcurrent 工作线程执行，同一时刻最多一个作业，作业按序排队。
-// 推理通道两级：常驻 llama-server（HTTP，模型只加载一次，块间省 ~10s）优先；
-// 服务不可用/启动失败 → 回退 llama-cli 进程路径（旧行为，冷启动但零依赖）。
-// HTTP 请求在工作线程发起、经 invokeMethod 转到 GUI 线程执行（QNetworkAccessManager
-// 线程约束），worker 用信号量阻塞等结果——与旧的 QProcess 轮询等待同构。
+// 校对在 QtConcurrent 工作线程执行，双块并行（云端并发闸统一限流）；块按序排队。
+// 通道仅在线（2026-11-10 移除本地 Qwen/llama 通道：识别链保持本地全离线，文本后处理
+// 统一云端）。在线失败：该块保留原文，本轮余下块快速跳过（不再逐块等超时），
+// 冷却期满的新一轮自动重试在线。HTTP 请求在工作线程发起、经 invokeMethod 转到
+// GUI 线程执行（QNetworkAccessManager 线程约束），worker 用信号量阻塞等结果。
 
 namespace {
+
+// 在线失败后的冷却期：期内余下块直接走本地，期满的新一轮重新尝试在线
+constexpr qint64 kOnlineRetryCooldownMs = 5 * 60 * 1000;
 
 // 校对提示词：只改确凿同音错/错别字，宁缺毋滥；行号一一对应，禁止括号注释、禁止改写增删。
 // 实测小模型(1.5b)会"很有把握地"乱猜或加词，必须用"不猜不改"强约束 + finishJob 的编辑距离护栏兜底。
@@ -461,18 +462,19 @@ static QString applySpokenFractions(const QString &text)
 }
 
 // 口语角度换写（确定性，不依赖模型）：“九十度”→90°、“一百八十度”→180°。
-// 只转换 中文数字(二~九百九十九)+度；“一度”是常用副词（一度下降/一度犹豫）不转；
-// 温度/制度/程度等“度”前无数字本就匹配不上，原样保留
+// 只转换 ≥10 的读数（四十五度/九十度…）：“一度/二度/三度”的副词用法（一度下降/
+// 三度当选）远多于读数用法，不转；温度/制度/程度等“度”前无数字本就匹配不上；
+// “第X度”（第X度音区）量词用法同样不转
 static QString applySpokenDegrees(const QString &text)
 {
-    static const QRegularExpression re(QStringLiteral("([一二三四五六七八九十百]{1,4})度"));
+    static const QRegularExpression re(QStringLiteral("(?<!第)([一二三四五六七八九十百]{1,4})度"));
     QString out;
     int last = 0;
     QRegularExpressionMatchIterator it = re.globalMatch(text);
     while (it.hasNext()) {
         const QRegularExpressionMatch m = it.next();
         const int v = parseSmallNum(m.captured(1));
-        if (v < 2)
+        if (v < 10)
             continue;
         out += text.mid(last, m.capturedStart() - last);
         out += QStringLiteral("%1°").arg(v);
@@ -762,31 +764,14 @@ static QVector<Subtitle::Cue> splitCueForDisplay(const Subtitle::Cue &cue)
 TextPolisher::TextPolisher(QObject *parent)
     : QObject(parent)
 {
-    m_cli = LlmUtils::locateLlamaCli();
-    m_model = LlmUtils::locateGguf(AppSettings::polishModelPath(),
-                                   QStringList{QStringLiteral("1.5b")});
     if (onlineAvailable()) {
-        // 在线优先；本地作为失败回退（未配置本地模型时只走在线）
         Logger::instance().info(
-            QStringLiteral("AI 校对：已就绪（在线 %1 @ %2；%3）")
-                .arg(LlmUtils::onlineChatModel(), LlmUtils::onlineChatEndpoint(),
-                     localAvailable() ? QStringLiteral("失败回退本地 Qwen")
-                                      : QStringLiteral("本地 Qwen 未就绪，仅在线")));
-    } else if (localAvailable()) {
-        const QString via = LlamaServer::instance().available()
-            ? QStringLiteral("常驻 llama-server（不可用时回退 llama-cli）")
-            : QStringLiteral("llama-cli 进程");
-        Logger::instance().info(QStringLiteral("AI 校对：已就绪(本地 %1，经 %2)")
-                                    .arg(QFileInfo(m_model).fileName(), via));
-    } else if (m_model.isEmpty()) {
-        // 常见原因：从不含 tools/llama 的旧目录启动（模型不随 exe 走）
-        Logger::instance().info(QStringLiteral(
-            "AI 校对：暂不启用（未配置在线 API Key，也未找到 1.5B 本地模型；"
-            "可在 设置→在线 API 填 Key，或用 tools/download_llm_models.sh 下载模型）"));
+            QStringLiteral("AI 校对：已就绪（在线 %1 @ %2）")
+                .arg(LlmUtils::onlineChatModel(), LlmUtils::onlineChatEndpoint()));
     } else {
         Logger::instance().info(QStringLiteral(
-            "AI 校对：暂不启用（未配置在线 API Key，且未找到 llama-server.exe / llama-cli.exe；"
-            "请确认程序从含 tools/llama 的目录运行）"));
+            "AI 校对：暂不启用（未配置在线 API Key；可在 设置→在线 API 填 Key，"
+            "本地通道已移除）"));
     }
 }
 
@@ -798,31 +783,24 @@ TextPolisher::~TextPolisher()
 bool TextPolisher::onlineAvailable() const
 {
     // 在线 API 的可用判据沿用全项目口径：配置了 Key 即认为可用。
-    // 实际请求失败时 processQueue 会回退本地 Qwen。
     return !AppSettings::llmApiKey().trimmed().isEmpty();
-}
-
-bool TextPolisher::localAvailable() const
-{
-    // 模型是本地通道的前提；推理通道二选一：常驻 server 或 llama-cli 进程
-    if (m_model.isEmpty() || !QFileInfo::exists(m_model))
-        return false;
-    if (LlamaServer::instance().available())
-        return true;
-    return !m_cli.isEmpty() && QFileInfo::exists(m_cli);
 }
 
 bool TextPolisher::available() const
 {
-    return onlineAvailable() || localAvailable();
+    return onlineAvailable();
 }
 
 void TextPolisher::polishAsync(const QString &videoPath, const QVector<Subtitle::Cue> &cues)
 {
     if (!available() || cues.isEmpty() || videoPath.isEmpty())
         return;
-    // 一轮新的校对（队列与在途全空）重新尝试在线；上一轮失败过不再拖累这一轮
-    if (m_inFlights.isEmpty() && m_queue.isEmpty())
+    // 在线失败后的冷却期内不再重试在线（任务队列串行逐块喂时"队列空闲"每块都成立，
+    // 不能作为重置依据——否则在线挂起时每块都等一次完整超时）。冷却期满的新一轮
+    // 校对重新尝试在线，网络恢复后自动回到在线优先
+    if (m_inFlights.isEmpty() && m_queue.isEmpty()
+        && QDateTime::currentMSecsSinceEpoch() - m_lastOnlineFailMs.load()
+               > kOnlineRetryCooldownMs)
         m_onlineDown.store(false);
     m_queue.append({videoPath, cues});
     processQueue();
@@ -864,107 +842,61 @@ void TextPolisher::processQueue()
 {
     if (m_queue.isEmpty() || !available())
         return;
+    // 在线冷却期内 useOnline=false → 余下块在 dispatchJob 快速跳过（不发请求、
+    // 保留原文），冷却期满的新一轮自动重试在线
     const bool useOnline = onlineAvailable() && !m_onlineDown.load();
-    const bool localReady = localAvailable();
-    // 常驻服务懒启动（异步，加载约 10s）：此前用 available() 在排队时判定——服务
-    // 从未被启动过时恒为 false，导致每块都走 llama-cli 冷加载（~10s/块），“常驻
-    // 优先”永远休眠。改为本地可用且在线不可用（或本轮在线已挂）时排队即拉起；
-    // 就绪判定交给 runServerChunk 的 waitForReady（等待/失败回退 cli 语义不变）。
-    if (localReady && !useOnline)
-        LlamaServer::instance().ensureStarted();
-    // 派发：server 通道允许 2 块并行（llama-server --parallel 2 双槽；块间相互独立，
-    // 写回按三元组匹配与完成顺序无关）；在线/cli 通道保持串行
+    // 批代次：一批（并行双块共用一个代次）开始时才 next()——若每块各取一次，
+    // 先派出的块 gen 落后 current() 会被 stale() 判废，结果静默丢弃且在途表项
+    // 泄漏（chunkFinished 永不发，按块计数的调用方卡死）。在途非空时排队块
+    // 归入当前批（沿用 current()），stop()/cancelFor 作废语义不变
+    if (m_inFlights.isEmpty())
+        m_generation.next();
+    const int gen = m_generation.current();
+    // 派发：按通道上限并行（2026-11-10 提速：免费档 2 路红线；2026-11-12 起收费档
+    // 由调用方 setChannelCap 放宽逼近上限，云端闸 tierCap 同步联动不会 429；块间
+    // 相互独立，写回按三元组匹配与完成顺序无关；调用方仍按块串行喂单块时行为
+    // 与原先一致）
     while (!m_queue.isEmpty()) {
-        const int cap = (!useOnline && localReady) ? 2 : 1;
-        if (m_inFlights.size() >= cap)
+        if (m_inFlights.size() >= m_channelCap)
             return;
-        dispatchJob(m_queue.takeFirst(), useOnline, localReady);
+        dispatchJob(gen, m_queue.takeFirst(), useOnline);
     }
 }
 
-void TextPolisher::dispatchJob(const Job &job, bool useOnline, bool localReady)
+void TextPolisher::dispatchJob(int gen, const Job &job, bool useOnline)
 {
-    const int gen = m_generation.next();
-    InFlight f{gen, job.path, std::make_shared<std::atomic<bool>>(false)};
+    InFlight f{job.path, std::make_shared<std::atomic<bool>>(false)};
     m_inFlights.append(f);
     auto cancel = f.cancel;
     const QString prompt = buildPrompt(job.cues);
     const int expected = job.cues.size();
-    const int maxTokens = qBound(512, expected * 80, 4096);
-    // m_proc 共享指针：stop() 兜底杀 cli 进程（server 通道无进程）；并行下只跟踪
-    // 最近一个，真正的收尾靠全局代次作废 + worker 自杀
-    auto proc = std::make_shared<QProcess>();
-    m_proc = proc;
-    proc->setProgram(m_cli);
-    proc->setArguments({QStringLiteral("-m"), m_model,
-                        QStringLiteral("--temp"), QStringLiteral("0.1"),
-                        QStringLiteral("-c"), QStringLiteral("8192"),
-                        QStringLiteral("-n"), QString::number(maxTokens),
-                        QStringLiteral("--no-display-prompt"),
-                        QStringLiteral("-st"), // 新版 llama-cli：单轮生成完即退出（缺省会进交互等 stdin）
-                        QStringLiteral("-p"), prompt});
-    const bool useServer = localReady; // 就绪判定在 runServerChunk 的 waitForReady
-    QtConcurrent::run([this, proc, gen, cancel, job, expected, prompt, maxTokens,
-                       localReady, useServer, useOnline]() {
+    // 输出预算：免费档 glm-4-flash 上限 ~4K；收费档放宽 8K 配合大块（90 条/块）
+    const int maxTokens =
+        qBound(512, expected * 80, LlmUtils::cloudTierPaid() ? 8192 : 4096);
+    if (!useOnline) {
+        // 在线已判挂（冷却期）：快速跳过——本块保留原文，不发请求、不占工作线程
+        QMetaObject::invokeMethod(
+            this,
+            [this, gen, cancel, job]() { finishJob(gen, cancel, job, {}); },
+            Qt::QueuedConnection);
+        return;
+    }
+    QtConcurrent::run([this, gen, cancel, job, expected, prompt, maxTokens]() {
         auto stale = [&]() {
             return gen != m_generation.current() || cancel->load();
         };
         QVector<QString> lines;
-        bool done = false;
-        if (useOnline) {
-            done = runOnlineChunk(expected, prompt, maxTokens, &lines);
-            if (stale())
-                return; // stop()/cancelFor() 已作废：结果丢弃
-            if (!done) {
-                // 本轮第一次在线失败：提示一次并让余下块直接走本地，不再逐块等超时
-                if (!m_onlineDown.exchange(true)) {
-                    const QString path = job.path;
-                    QMetaObject::invokeMethod(
-                        this, [this, path]() { emit onlineFallback(path); },
-                        Qt::QueuedConnection);
-                }
-            }
-        }
-        if (!done && localReady) {
-            if (useServer) {
-                done = runServerChunk(gen, expected, prompt, maxTokens, &lines);
-                if (stale())
-                    return; // stop()/cancelFor() 已作废：结果丢弃，不回退不收尾
-            }
-            if (!done) {
-                // 本地回退：llama-cli 进程路径。双块并行双双回退时必须串行
-                //（两个 llama-cli 同时跑内存翻倍、互相拖慢），全局信号量闸住
-                static QSemaphore kCliSlot(1);
-                kCliSlot.acquire();
-                if (stale()) {
-                    kCliSlot.release();
-                    return;
-                }
-                proc->start();
-                if (!proc->waitForStarted(15000)) {
-                    kCliSlot.release();
-                    QMetaObject::invokeMethod(
-                        this,
-                        [this, gen, cancel, job]() { finishJob(gen, cancel, job, {}); },
-                        Qt::QueuedConnection);
-                    return;
-                }
-                QByteArray out;
-                while (proc->state() == QProcess::Running) {
-                    if (stale()) { // stop() 已叫停：杀进程并放弃
-                        proc->kill();
-                        proc->waitForFinished(3000);
-                        kCliSlot.release();
-                        return;
-                    }
-                    if (proc->waitForReadyRead(200))
-                        out += proc->readAllStandardOutput();
-                    else
-                        proc->readAllStandardError(); // 排空日志
-                }
-                out += proc->readAllStandardOutput();
-                lines = LlmUtils::parseNumberedLines(QString::fromUtf8(out), expected);
-                kCliSlot.release();
+        const bool done = runOnlineChunk(expected, prompt, maxTokens, &lines);
+        if (stale())
+            return; // stop()/cancelFor() 已作废：结果丢弃
+        if (!done) {
+            // 本轮第一次在线失败：提示一次（该块保留原文），本轮余下块快速跳过
+            if (!m_onlineDown.exchange(true)) {
+                m_lastOnlineFailMs.store(QDateTime::currentMSecsSinceEpoch());
+                const QString path = job.path;
+                QMetaObject::invokeMethod(
+                    this, [this, path]() { emit onlineDown(path); },
+                    Qt::QueuedConnection);
             }
         }
         QMetaObject::invokeMethod(
@@ -974,53 +906,8 @@ void TextPolisher::dispatchJob(const Job &job, bool useOnline, bool localReady)
     });
 }
 
-// 本地 llama-server 通道（worker 线程内调用）：等服务就绪 → GUI 线程发 HTTP →
-// 信号量等结果。返回 false = 服务不可用/失败（调用方回退 cli 进程路径）。
-bool TextPolisher::runServerChunk(int gen, int expected, const QString &prompt, int maxTokens,
-                                  QVector<QString> *lines)
-{
-    auto &srv = LlamaServer::instance();
-    if (!srv.waitForReady(60000))
-        return false; // 启动失败/超时（原因已由 server 记日志）
-    auto sem = std::make_shared<QSemaphore>();
-    auto out = std::make_shared<QString>();
-    auto err = std::make_shared<QString>();
-    // 网络请求必须在 GUI 线程发起（QNetworkAccessManager 归属约束）。捕获全用
-    // shared_ptr 不持 this：TextPolisher 可能先于回调销毁（单例 srv 生命周期=进程，安全）。
-    QMetaObject::invokeMethod(
-        qApp,
-        [&srv, sem, out, err, prompt, maxTokens]() {
-            srv.touch(); // 重置 10 分钟空闲倒计时
-            LlmUtils::ChatParams p;
-            p.endpoint = srv.endpoint();
-            p.model = srv.modelId();
-            p.serviceLabel = QStringLiteral("本地 llama-server");
-            p.temperature = 0.1;
-            p.maxNewTokens = maxTokens;
-            p.stream = false;
-            p.timeoutMs = 120000;
-            LlmUtils::postChat(prompt, p,
-                               [out, sem](const QString &r) { *out = r; sem->release(); },
-                               [err, sem](const QString &e) { *err = e; sem->release(); });
-        },
-        Qt::QueuedConnection);
-    // 等待上限 = 服务超时 + 余量。取消无法中断在途请求（有界：1.5B 一块几十秒），
-    // acquire 返回后 worker 交还控制权时按代次丢弃——与旧 cli 路径的取消粒度一致。
-    if (!sem->tryAcquire(1, 150000))
-        *err = QStringLiteral("等待本地服务响应超时");
-    Q_UNUSED(gen);
-    if (!err->isEmpty()) {
-        Logger::instance().warn(
-            QStringLiteral("AI 校对：本地 llama-server 调用失败（%1），本块回退 llama-cli")
-                .arg(*err));
-        return false;
-    }
-    *lines = LlmUtils::parseNumberedLines(*out, expected);
-    return true;
-}
-
 // 在线 API 通道（worker 线程内调用）：请求经 GUI 线程发出，信号量等结果。
-// 返回 false = 网络/HTTP 失败或返回无法按行解析 → 调用方回退本地 Qwen。
+// 返回 false = 网络/HTTP 失败或返回无法按行解析 → 该块保留原文（无本地回退）。
 bool TextPolisher::runOnlineChunk(int expected, const QString &prompt, int maxTokens,
                                   QVector<QString> *lines)
 {
@@ -1048,6 +935,8 @@ bool TextPolisher::runOnlineChunk(int expected, const QString &prompt, int maxTo
                 p.maxNewTokens = maxTokens;
                 p.stream = true; // 流式：长生成不会被传输超时误杀，ok 收到的是全文
                 p.timeoutMs = 180000;
+                p.queueIfBusy = true; // 入云端并发闸（免费 Key 红线 1~2，与内容总结等共用）
+                p.emptyIsOk = true; // 稀疏协议：一行没错就什么都不输出，空返回=零修正
                 LlmUtils::postChat(prompt, p,
                                    [out, sem](const QString &r) { *out = r; sem->release(); },
                                    [err, sem](const QString &e) { *err = e; sem->release(); });
@@ -1056,10 +945,13 @@ bool TextPolisher::runOnlineChunk(int expected, const QString &prompt, int maxTo
         if (!sem->tryAcquire(1, 190000))
             *err = QStringLiteral("等待在线响应超时");
         if (err->isEmpty()) {
+            // 稀疏协议下空返回 = 本块无需修正（合法结果，按零修正收尾走确定性
+            // 后处理），不是失败；行号全对不上的失控输出同样按零修正兜底（宁缺毋滥）
             *lines = LlmUtils::parseNumberedLines(*out, expected);
-            if (!lines->isEmpty())
-                return true;
-            lastErr = QStringLiteral("返回无法按行解析");
+            if (lines->isEmpty() && !out->trimmed().isEmpty())
+                Logger::instance().info(QStringLiteral(
+                    "AI 校对：在线输出未按行号解析，本块按零修正保留原文"));
+            return true;
         } else {
             lastErr = *err;
         }
@@ -1072,7 +964,9 @@ bool TextPolisher::runOnlineChunk(int expected, const QString &prompt, int maxTo
             QThread::msleep(kRetryDelayMs[attempt]);
     }
     Logger::instance().warn(
-        QStringLiteral("AI 校对：在线模型调用失败（%1），本块回退本地 Qwen").arg(lastErr));
+        QStringLiteral("AI 校对：在线模型调用失败（%1），本块保留原文（本轮余下块快速跳过，"
+                       "冷却期满重试在线）")
+            .arg(lastErr));
     return false;
 }
 
@@ -1081,9 +975,10 @@ void TextPolisher::finishJob(int gen, const std::shared_ptr<std::atomic<bool>> &
 {
     if (gen != m_generation.current() || cancel->load())
         return; // 已被 stop()/cancelFor() 作废
-    // 从在途表摘除本块（按代次定位；cancelFor 已摘除的找不到即跳过）
+    // 从在途表摘除本块（并行块共用 gen，按每块唯一的 cancel 指针定位；
+    // cancelFor 已摘除的找不到即跳过）
     for (int i = 0; i < m_inFlights.size(); ++i)
-        if (m_inFlights.at(i).gen == gen) {
+        if (m_inFlights.at(i).cancel == cancel) {
             m_inFlights.removeAt(i);
             break;
         }
@@ -1137,6 +1032,10 @@ void TextPolisher::finishJob(int gen, const std::shared_ptr<std::atomic<bool>> &
                        <= 24) {
                 merged.last().text += cues.at(i).text;
                 merged.last().end = qMax(merged.last().end, cues.at(i).end);
+                // 碎条上用户标注的关键词一并带走，不能随碎条删除无声丢失
+                for (const QString &kw : cues.at(i).keywords)
+                    if (!merged.last().keywords.contains(kw))
+                        merged.last().keywords << kw;
                 absorbed << i;
                 mergedIndexOf[i] = merged.size() - 1;
                 continue;

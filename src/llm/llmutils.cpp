@@ -17,6 +17,7 @@
 #include <QNetworkReply>
 #include <QNetworkRequest>
 #include <QRegularExpression>
+#include <QSettings>
 #include <QUrl>
 
 #include <functional>
@@ -25,28 +26,6 @@
 namespace LlmUtils {
 
 namespace {
-// tools/llama 的候选目录（开发：exe 在 build/deploy-release，向上两级到项目根；
-// 打包：exe 旁 tools/llama）
-QList<QDir> llamaDirs()
-{
-    QList<QDir> dirs;
-    const QString app = QCoreApplication::applicationDirPath();
-    auto add = [&dirs](const QString &p) {
-        const QDir d(p);
-        if (d.exists())
-            dirs << d;
-    };
-    add(QDir(app).absoluteFilePath(QStringLiteral("../../tools/llama")));
-    add(QDir(app).absoluteFilePath(QStringLiteral("../tools/llama")));
-    add(QDir(app).absoluteFilePath(QStringLiteral("tools/llama")));
-    add(QStringLiteral("tools/llama")); // 从项目根启动（开发脚本等）
-    // 兜底：源码树（编译期注入，见 devroot.h）——exe 误落任何构建目录也能找到
-    const QString dev = DevRoot::candidate(QStringLiteral("tools/llama"));
-    if (!dev.isEmpty())
-        dirs << QDir(dev);
-    return dirs;
-}
-
 // tools/sherpa 的候选目录（SenseVoice 模型与 sherpa-onnx 运行时）
 QList<QDir> sherpaDirs()
 {
@@ -85,15 +64,30 @@ QNetworkAccessManager *sharedNam()
     return nam;
 }
 
-// ---- 云端并发闸（2026-10-16）----
+// ---- 云端并发闸（2026-10-16；2026-11-12 改档位联动）----
 // 免费档并发红线实测只有 1~2（2026-10-19，glm-4-flash-250414：2 路勉强、3 路必 1302
-// "账户已达到速率限制"；此前 glm-4.7-flash 时代按 3 设的闸已超线）。queueIfBusy=true
-// 的云端请求共用这道闸：在途 <2 直发，超出排队等槽位。
+// "账户已达到速率限制"）。2026-11-12 起闸值按模型档位（QSettings llm/apiTier）联动：
+// free=2 不变；paid=6 放宽以逼近收费模型上限（配合校对/翻译分层的档位并发）。
+// queueIfBusy=true 的云端请求共用这道闸：在途 <上限 直发，超出排队等槽位。
 // 本地 llama-server（localhost）不受限——不占云端配额、自有队列。仅 GUI 线程
 //（postChat 契约），无需加锁。
-constexpr int kCloudMaxInFlight = 2;
 int s_cloudInFlight = 0;
-QVector<std::function<QNetworkReply *()>> s_cloudQueue;
+// 模型档位 → 并发上限（免费 2 / 收费 6，见 LlmUtils::cloudTierPaid 注释）
+int tierCap()
+{
+    QSettings s;
+    const QString tier = s.value(QStringLiteral("llm/apiTier"), QStringLiteral("free"))
+                             .toString();
+    return tier.compare(QStringLiteral("paid"), Qt::CaseInsensitive) == 0 ? 6 : 2;
+}
+// 排队条目：starter 连同取消句柄一起保存——出队时句柄已置位（生成器 stop()）则
+// 静默丢弃，不再真实发出请求（此前排队请求取消不生效，照发白烧免费 Key 配额）
+struct QueuedCloudRequest
+{
+    std::function<QNetworkReply *()> starter;
+    std::shared_ptr<std::atomic<bool>> cancelFlag; // 可为空 = 不可取消
+};
+QVector<QueuedCloudRequest> s_cloudQueue;
 
 bool isLocalEndpoint(const QString &url)
 {
@@ -105,11 +99,14 @@ bool isLocalEndpoint(const QString &url)
 void cloudSlotReleased()
 {
     --s_cloudInFlight;
-    // FIFO 放行排队请求；迟到的 reply 由自身 finished/destroyed 归还槽位
-    while (s_cloudInFlight < kCloudMaxInFlight && !s_cloudQueue.isEmpty()) {
-        const auto starter = s_cloudQueue.takeFirst();
+    // FIFO 放行排队请求；已取消的条目直接丢弃（不占槽位、两回调都不触发）；
+    // 迟到的 reply 由自身 finished/destroyed 归还槽位
+    while (s_cloudInFlight < tierCap() && !s_cloudQueue.isEmpty()) {
+        const QueuedCloudRequest item = s_cloudQueue.takeFirst();
+        if (item.cancelFlag && item.cancelFlag->load())
+            continue;
         ++s_cloudInFlight;
-        starter();
+        item.starter();
     }
 }
 
@@ -218,7 +215,7 @@ QNetworkReply *postChatImpl(const QJsonObject &body, const ChatParams &params,
                         return;
                     }
                     const QString out = text->trimmed();
-                    if (out.isEmpty())
+                    if (out.isEmpty() && !params.emptyIsOk)
                         fail(QStringLiteral("%1 返回为空").arg(service));
                     else
                         ok(out);
@@ -261,7 +258,7 @@ QNetworkReply *postChatImpl(const QJsonObject &body, const ChatParams &params,
                                         .value(QStringLiteral("content"))
                                         .toString()
                                         .trimmed();
-                if (out.isEmpty())
+                if (out.isEmpty() && !params.emptyIsOk)
                     fail(QStringLiteral("%1 返回为空").arg(service));
                 else
                     ok(out);
@@ -272,11 +269,11 @@ QNetworkReply *postChatImpl(const QJsonObject &body, const ChatParams &params,
     // ---- 并发闸调度：本地直发；闸内直发；闸满且允许排队 → FIFO，返回空 reply ----
     if (!params.queueIfBusy || isLocalEndpoint(url))
         return starter();
-    if (s_cloudInFlight < kCloudMaxInFlight) {
+    if (s_cloudInFlight < tierCap()) {
         ++s_cloudInFlight;
         return starter();
     }
-    s_cloudQueue.append(starter);
+    s_cloudQueue.append({starter, params.cancelFlag});
     return nullptr; // 排队中：契约见 ChatParams::queueIfBusy（结果照常走 ok/fail 回调）
 }
 } // namespace
@@ -288,81 +285,6 @@ void cancelReply(QNetworkReply *reply)
         return;
     reply->setProperty("zhi_cancelled", true);
     reply->abort();
-}
-
-QString locateLlamaCli()
-{
-    const QString override = AppSettings::llamaCliPath();
-    if (!override.isEmpty() && QFileInfo::exists(override))
-        return override;
-    if (!override.isEmpty())
-        return override; // 显式配置但不存在：仍返回该值，由调用方按"未就绪"处理
-    for (const QDir &d : llamaDirs()) {
-        // 二进制名按平台区分（Windows 带 .exe，Linux 无扩展名）
-#ifdef Q_OS_WIN
-        const QString cand = d.absoluteFilePath(QStringLiteral("llama-cli.exe"));
-#else
-        const QString cand = d.absoluteFilePath(QStringLiteral("llama-cli"));
-#endif
-        if (QFileInfo::exists(cand))
-            return cand;
-    }
-    return QString();
-}
-
-// 常驻 llama-server 的定位：与 llama-cli 同目录布局（二进制名不同）
-QString locateLlamaServer()
-{
-    for (const QDir &d : llamaDirs()) {
-#ifdef Q_OS_WIN
-        const QString cand = d.absoluteFilePath(QStringLiteral("llama-server.exe"));
-#else
-        const QString cand = d.absoluteFilePath(QStringLiteral("llama-server"));
-#endif
-        if (QFileInfo::exists(cand))
-            return cand;
-    }
-    return QString();
-}
-
-QString locateGguf(const QString &overridePath, const QStringList &priorityKeywords,
-                   const QStringList &discardKeywords)
-{
-    const QString override = overridePath.trimmed();
-    if (!override.isEmpty() && QFileInfo::exists(override))
-        return override;
-
-    QStringList files; // 绝对路径
-    for (const QDir &d : llamaDirs())
-        for (const QString &name : d.entryList(QStringList{QStringLiteral("*.gguf")}, QDir::Files))
-            files << d.absoluteFilePath(name);
-    if (files.isEmpty())
-        return QString();
-
-    auto discard = [&discardKeywords](const QString &abs) {
-        const QString n = QFileInfo(abs).fileName().toLower();
-        for (const QString &k : discardKeywords)
-            if (n.contains(k.toLower()))
-                return true;
-        return false;
-    };
-    // 优先关键词（有序）；都无则第一个未剔除的 gguf
-    QString fallback;
-    QStringList remaining;
-    for (const QString &abs : files) {
-        if (discard(abs))
-            continue;
-        remaining << abs;
-        if (fallback.isEmpty())
-            fallback = abs;
-    }
-    for (const QString &kw : priorityKeywords) {
-        const QString k = kw.toLower();
-        for (const QString &abs : remaining)
-            if (QFileInfo(abs).fileName().toLower().contains(k))
-                return abs;
-    }
-    return fallback;
 }
 
 QString onlineChatEndpoint()
@@ -393,15 +315,6 @@ QString formatDuration(qint64 totalSeconds)
             .arg(h).arg(m, 2, 10, QLatin1Char('0')).arg(s, 2, 10, QLatin1Char('0'));
     return QStringLiteral("%1:%2")
         .arg(m, 2, 10, QLatin1Char('0')).arg(s, 2, 10, QLatin1Char('0'));
-}
-
-QStringList availableGgufModels()
-{
-    QStringList out;
-    for (const QDir &d : llamaDirs())
-        for (const QString &name : d.entryList(QStringList{QStringLiteral("*.gguf")}, QDir::Files))
-            out << d.absoluteFilePath(name);
-    return out;
 }
 
 QStringList availableOnnxModels()
@@ -523,9 +436,9 @@ QVector<QString> parseNumberedLines(const QString &out, int expected)
     // 恢复失败 → 严格路径部分采纳：找到的行照常修正，缺失行留空（保留原文）。
     // 但**行内还嵌着行号标记**的严格行不可信——无换行长行里行首锚定会把后续行
     // 并进第 1 行（实测 "1. 甲乙丙丁3. 戊己庚辛" 吞成一行），整行丢弃保原文。
-    // 正则与 parseNumberedLineMap 的分隔符集保持一致
+    // 分隔符后紧跟数字的不算（3.14、12:30、25.3 这类数值是正文，不是行号）
     static const QRegularExpression inlineMarker(
-        QStringLiteral("\\d\\s*[.、:：)）]"));
+        QStringLiteral("\\d\\s*[.、:：)）](?!\\s*\\d)"));
     for (int i = 0; i < expected; ++i)
         if (!result[i].isEmpty() && inlineMarker.match(result[i]).hasMatch())
             result[i].clear();
@@ -663,6 +576,23 @@ int drainSseFrames(const QByteArray &buf, int *pos,
             onFrame(frame);
     }
     return count;
+}
+
+// ---- 模型档位（2026-11-12）----
+// QSettings llm/apiTier："free"（默认）= 免费档并发红线实测 2；"paid" = 收费档，
+// 放宽并发/块大小以逼近模型上限。云端闸（tierCap）与校对/翻译的分层并发都按此取值；
+// 各二进制读各自 QSettings 命名空间（主程序无此键 → 默认 free，行为不变）。
+bool cloudTierPaid()
+{
+    QSettings s;
+    return s.value(QStringLiteral("llm/apiTier"), QStringLiteral("free"))
+               .toString()
+               .compare(QStringLiteral("paid"), Qt::CaseInsensitive) == 0;
+}
+
+int cloudMaxInFlight()
+{
+    return cloudTierPaid() ? 6 : 2;
 }
 
 } // namespace LlmUtils
