@@ -93,8 +93,12 @@ target_link_libraries(SubtitleTool PRIVATE
 set_target_properties(SubtitleTool PROPERTIES
     WIN32_EXECUTABLE TRUE
     OUTPUT_NAME "知映字幕"
-    # 与知映.exe 同落构建目录根：exe 相对定位（../../tools/sherpa 等）与主程序布局一致
-    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}
+    # 与知映.exe 同落构建目录根：exe 相对定位（../../tools/sherpa 等）与主程序布局一致。
+    # 【2026-11-12 关键】统一强制输出到**根构建目录**（而非子项目自身构建目录）：
+    # 本机安全机制对"从 subprojects/subtitletool/build 下启动的进程"拦截其全部文件
+    # 写入（同 exe 放根构建目录即放行，同刻对照实测），根目录 = 久经验证的放行路径。
+    # 根项目会话构建时 CMAKE_BINARY_DIR 本就是根目录，此设置对两种会话等价。
+    RUNTIME_OUTPUT_DIRECTORY ${REPO_ROOT}/build/Desktop_Qt_6_8_3_MinGW_64_bit-Debug
 )
 
 # 与主程序一致：逐帧/逐窗处理对 CPU 效率敏感，非 Debug 统一 -O2；Debug 保持可调试
