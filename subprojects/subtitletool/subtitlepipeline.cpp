@@ -490,37 +490,63 @@ void SubtitlePipeline::writeSrt(bool polished)
     }
     Logger::instance().info(QStringLiteral("字幕管线：") + msg
                             + QStringLiteral(" → ") + srtPath);
-    // 成稿一出就上抛（烧录阶段开始前）：预览面板拿 8 秒片段"实时演示"烧录效果，
-    // 不必等全片重编码完
+    // 成稿一出就上抛：预览面板拿 8 秒片段"实时演示"烧录效果——用户看过预览、
+    // 在界面点「烧录成片」后才走 Burning（burnNow），不再自动烧录
     emit srtReady(path, srtPath);
-    // 输出模式（窗口下拉）：烧录模式接 Burning 阶段（ffmpeg 全片重编码，成功后一并
-    // 上抛视频路径）；仅 srt 模式直接收尾。srt 始终写出——它既是烧录滤镜的输入，
-    // 也是可编辑成稿
-    if (m_burnVideo) {
-        m_finishMsg = msg;
-        startBurn(srtPath);
-        return;
-    }
     finishFile(true, msg, srtPath);
 }
 
-// ===== 烧录阶段：ffmpeg 全片重编码把字幕写进画面（与预览面板共用 VideoBurn 滤镜）=====
-// 输出 <名>_烧录.mp4：显式 -f mp4 支持 .part 中间名 + 完成后原子改名（ffmpeg 靠扩展名
-// 猜封装格式，.part 会报 "Unable to choose an output format"，见主程序降噪第十一轮教训）。
-// -progress pipe:1 解析 out_time_us 报百分比；stderr 缓冲只在失败时整体取尾部。
-void SubtitlePipeline::startBurn(const QString &srtPath)
+// ===== 用户确认后的按需烧录：把已有成稿 srt 烧进视频画面（与预览共用 VideoBurn 滤镜）=====
+bool SubtitlePipeline::burnNow(const QString &videoPath)
 {
-    const QString path = m_current;
+    if (m_stage != Stage::Idle)
+        return false; // 管线忙（识别/烧录进行中）：按钮本应禁用，双保险
+    const QString path = QFileInfo(videoPath).absoluteFilePath();
+    const QString srt = srtPathFor(path);
+    if (!QFileInfo::exists(srt))
+        return false; // 无成稿
+    m_current = path;
     m_stage = Stage::Burning;
-    emit fileStage(path, QStringLiteral("烧录字幕：全片重编码…"));
-    emit fileProgress(path, 76);
+    m_cancelRequested = false;
+    emit fileStarted(path);
+    emit fileStage(path, QStringLiteral("烧录字幕：探测画面高度…"));
+    emit fileProgress(path, -1);
+    const int gen = m_gen.next();
+    auto *watcher = new QFutureWatcher<VideoBurn::MediaInfo>(this);
+    connect(watcher, &QFutureWatcher<VideoBurn::MediaInfo>::finished, this,
+            [this, watcher, gen, path, srt] {
+        watcher->deleteLater();
+        if (!m_gen.isValid(gen) || m_stage != Stage::Burning)
+            return; // 已取消/已收尾
+        if (m_cancelRequested) {
+            finishFile(false, QStringLiteral("已取消"));
+            return;
+        }
+        const VideoBurn::MediaInfo info = watcher->result();
+        m_durationMs = info.durationMs; // 进度换算用
+        m_videoHeight = info.height;    // 烧录字号换算用（失败 0 → 720 兜底）
+        startBurn(path, srt);
+    });
+    watcher->setFuture(QtConcurrent::run([path]() {
+        return VideoBurn::probeMedia(path);
+    }));
+    return true;
+}
 
+// 烧录执行：ffmpeg 全片重编码。输出 <名>_烧录.mp4：显式 -f mp4 支持 .part 中间名 +
+// 完成后原子改名（ffmpeg 靠扩展名猜封装格式，.part 会报 "Unable to choose an output
+// format"，见主程序降噪第十一轮教训）。-progress pipe:1 解析 out_time_us 报百分比；
+// stderr 缓冲只在失败时整体取尾部。
+void SubtitlePipeline::startBurn(const QString &path, const QString &srtPath)
+{
     const QString ff = MediaUtils::findFfmpeg();
     if (ff.isEmpty()) {
         finishFile(false, QStringLiteral("烧录失败：找不到 ffmpeg（字幕已写出：")
                               + srtPath + QStringLiteral("）"));
         return;
     }
+    emit fileStage(path, QStringLiteral("烧录字幕：全片重编码…"));
+    emit fileProgress(path, 0);
     m_burnOutPath = VideoBurn::burnedPathFor(path);
     const QString partPath = m_burnOutPath + QStringLiteral(".part");
     QFile::remove(partPath); // 上次中断的残件
@@ -550,8 +576,7 @@ void SubtitlePipeline::startBurn(const QString &srtPath)
             const qint64 us = VideoBurn::outTimeUsFromProgressBuf(m_burnProgBuf);
             if (us >= 0 && m_durationMs > 0) {
                 const int elapsedMs = us / 1000;
-                const int pct = 76
-                                + qBound(0, elapsedMs * 24 / static_cast<int>(m_durationMs), 24);
+                const int pct = qBound(0, elapsedMs * 100 / static_cast<int>(m_durationMs), 100);
                 emit fileProgress(m_current, pct);
             }
         });
@@ -601,7 +626,7 @@ void SubtitlePipeline::onBurnFinished(int code, QProcess::ExitStatus status)
         return;
     }
     Logger::instance().info(QStringLiteral("字幕管线：烧录完成 → ") + m_burnOutPath);
-    finishFile(true, m_finishMsg, srtPath, m_burnOutPath);
+    finishFile(true, QStringLiteral("完成：烧录字幕视频已生成"), srtPath, m_burnOutPath);
 }
 
 void SubtitlePipeline::finishFile(bool ok, const QString &message, const QString &srtPath,

@@ -25,6 +25,7 @@ public:
     ~PreviewPanel() override;
 
     // 切换预览目标：视频 + 已生成的 srt + 烧录字体/字号。任一缺失（文件不存在）→ 显示占位。
+    // 预览窗口 = 第一句字幕起的前 8 秒（保证有文本可看）；srt 无任何字幕 → 提示占位。
     // 同视频同样式且帧序列已生成 → 直接轮播；否则后台抽帧后轮播。
     void showFor(const QString &videoPath, const QString &srtPath, const QString &fontFamily,
                  int fontSize);
@@ -45,7 +46,8 @@ private:
     QString m_srtPath;
     QString m_font;
     int m_fontSize = 22;         // 烧录字号基准 px（与窗口数字框同步）
-    qint64 m_previewStartMs = 0; // 本次预览片段起点（时长 50% 处）
+    qint64 m_firstCueMs = -1;    // 第一句字幕起点（预览窗口对齐到它，保证有文本可看）
+    qint64 m_previewStartMs = 0; // 本次预览片段起点
     qint64 m_previewLenMs = 0;   // 片段长度（≤8s，短视频整段）
     int m_genSeq = 0;            // 生成代次：新请求/清空后作废在途探测与抽帧回调
     QProcess *m_proc = nullptr;  // 抽帧 ffmpeg（同一时间至多一个）

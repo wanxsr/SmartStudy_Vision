@@ -3,6 +3,7 @@
 #include "logger.h"
 #include "mediautils.h"
 #include "processregistry.h"
+#include "subtitletypes.h"
 #include "theme.h"
 #include "videoburner.h"
 
@@ -25,11 +26,11 @@ namespace {
 // 预览片段长度：用户定案「实时演示烧录效果，演示时长 8 秒」——抽帧数秒级完成，
 // 出稿即可看，观感接近实时
 constexpr qint64 kPreviewLenMs = 8 * 1000;
-// 片尾不足 3 秒时改为「结尾前 8 秒」（避免片段只剩个零头）
-constexpr qint64 kMinTailLenMs = 3 * 1000;
 // 轮播帧率：5fps 对字幕演示足够（烧录字幕的画面主体是静态文字），40 帧 = 8 秒一圈
 constexpr int kFramesPerSec = 5;
 constexpr int kFrameMs = 1000 / kFramesPerSec;
+// 预览起点提前量：第一句字幕前 0.8s，能看到字幕"出现"的瞬间
+constexpr qint64 kFirstCueLeadMs = 800;
 
 // ms → HH:MM:SS（用户偏好：时间显示只到秒）
 QString fmtTime(qint64 ms)
@@ -42,7 +43,7 @@ QString fmtTime(qint64 ms)
 }
 
 constexpr auto kPlaceholderText =
-    "处理完成后在此实时预览烧录字幕效果\n（视频时长一半处起 8 秒，与导出同字体同字号同样式）";
+    "处理完成后在此实时预览烧录字幕效果\n（从第一句字幕起 8 秒，与导出同字体同字号同样式）";
 
 } // namespace
 
@@ -110,6 +111,26 @@ void PreviewPanel::showFor(const QString &videoPath, const QString &srtPath,
         clear();
         return;
     }
+    // 预览窗口对齐到第一句字幕（用户定案：展示"前 8 秒具备文本"的画面）：
+    // 起点 = 第一句起点前 0.8s（能看到字幕"出现"的瞬间），无字幕则明确提示
+    QFile srtFile(srtPath);
+    if (!srtFile.open(QIODevice::ReadOnly)) {
+        clear();
+        return;
+    }
+    const QVector<Subtitle::Cue> cues = Subtitle::parseSrt(srtFile.readAll());
+    if (cues.isEmpty()) {
+        ++m_genSeq;
+        m_videoPath = videoPath;
+        m_srtPath = srtPath;
+        m_timer->stop();
+        m_frames.clear();
+        m_stack->setCurrentWidget(m_placeholder);
+        setPlaceholder(QStringLiteral("该视频暂无字幕文本（识别为空/纯音乐），无可预览内容"));
+        m_caption->clear();
+        return;
+    }
+    m_firstCueMs = cues.first().start;
     ++m_genSeq; // 作废在途探测/抽帧回调
     // 同视频同样式的帧序列本次会话已生成过（起点/时长说明仍有效）：直接轮播。
     // 注意须在改写成员前判断——换字体/字号/视频必然重新生成，保证说明行与画面一致
@@ -174,15 +195,12 @@ void PreviewPanel::showFor(const QString &videoPath, const QString &srtPath,
 
 // 后台 ffmpeg 直接抽帧（一次完成「截段 + 烧录 + 出帧」，无中间视频）：
 // -ss 输入寻址 + 时间轴平移 srt（VideoBurn 同一套规则）；fps=5 控制帧量，
-// crf 无关紧要（png 输出），preset veryfast 提速
+// png 输出与码率无关，preset veryfast 提速
 void PreviewPanel::startGenerate(qint64 totalDurationMs, int probedHeight)
 {
-    qint64 startMs = totalDurationMs / 2;
+    // 起点 = 第一句字幕前 0.8s（看到字幕出现的瞬间），窗口 8 秒
+    qint64 startMs = qMax<qint64>(0, m_firstCueMs - kFirstCueLeadMs);
     qint64 lenMs = qMin<qint64>(kPreviewLenMs, totalDurationMs - startMs);
-    if (lenMs < kMinTailLenMs) {
-        startMs = qMax<qint64>(0, totalDurationMs - kPreviewLenMs);
-        lenMs = totalDurationMs - startMs;
-    }
     if (lenMs <= 0) {
         setPlaceholder(QStringLiteral("视频时长异常，预览不可用"));
         m_caption->clear();

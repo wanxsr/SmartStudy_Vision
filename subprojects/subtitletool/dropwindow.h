@@ -58,9 +58,9 @@ private:
     QLabel *m_resultLabel;      // 最近一次结果（含输出路径）
     QComboBox *m_sourceCombo;   // 识别语言（写自身命名空间 asr/language，独立于知映）
     QComboBox *m_targetCombo;   // 译文语言（subtool/targetLang，off=单语）
-    QComboBox *m_modeCombo;     // 输出模式：烧录字幕视频（默认）/ 仅导出 srt（subtool/outputMode）
     QComboBox *m_fontCombo;     // 烧录字体：FontLibrary 免费可商用白名单（subtool/burnFont）
     QSpinBox *m_sizeSpin;       // 烧录字号 px 6~72（subtool/burnFontSize，默认 22）
+    QPushButton *m_burnBtn;     // 烧录成片：对当前预览目标执行烧录（先预览→再确认）
     QPushButton *m_chooseBtn;
     QPushButton *m_cancelBtn;
     QPushButton *m_clearBtn;

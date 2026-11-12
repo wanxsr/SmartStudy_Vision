@@ -104,7 +104,7 @@ DropWindow::DropWindow(QWidget *parent)
     // 拖放提示区（虚线框；压缩为小高度——主区域让给烧录预览，文件列表紧贴其下）
     m_hint = new QLabel(
         QStringLiteral("把视频文件拖到这里（可多选），或点击下方「选择视频」。\n"
-                       "默认把 AI 优化后的字幕烧进视频（输出模式可切换仅导出 .srt）。"));
+                       "处理完成后先预览烧录效果，确认无误再点「烧录成片」。"));
     m_hint->setAlignment(Qt::AlignCenter);
     m_hint->setWordWrap(true);
     m_hint->setStyleSheet(QStringLiteral(
@@ -138,12 +138,9 @@ DropWindow::DropWindow(QWidget *parent)
     m_resultLabel->setForegroundRole(QPalette::BrightText);
     layout->addWidget(m_resultLabel);
 
-    // 输出选项行：模式（烧录=默认 / 仅 srt）+ 烧录字体/字号（主项目 FontLibrary 免费可
-    // 商用白名单，内置思源黑体开箱即用；改动即时生效并刷新预览）
+    // 输出选项行：烧录字体/字号（主项目 FontLibrary 免费可商用白名单，内置思源黑体
+    // 开箱即用；改动即时生效并刷新预览）+「烧录成片」按钮（先预览→确认后再烧录）
     auto *optRow = new QHBoxLayout();
-    m_modeCombo = new QComboBox(this);
-    m_modeCombo->addItem(QStringLiteral("烧录字幕视频"), QStringLiteral("burn"));
-    m_modeCombo->addItem(QStringLiteral("仅导出 srt 字幕"), QStringLiteral("srt"));
     m_fontCombo = new QComboBox(this);
     const QStringList families = FontLibrary::safeFamilies();
     m_fontCombo->addItems(families);
@@ -151,29 +148,18 @@ DropWindow::DropWindow(QWidget *parent)
     m_sizeSpin->setRange(6, 72);
     m_sizeSpin->setValue(22);
     m_sizeSpin->setToolTip(QStringLiteral("烧录字幕字号（画面基准 px，实际按视频分辨率等比换算）"));
-    optRow->addWidget(new QLabel(QStringLiteral("输出"), this));
-    optRow->addWidget(m_modeCombo);
-    optRow->addSpacing(16);
     optRow->addWidget(new QLabel(QStringLiteral("烧录字体"), this));
     optRow->addWidget(m_fontCombo);
     optRow->addSpacing(16);
     optRow->addWidget(new QLabel(QStringLiteral("字号"), this));
     optRow->addWidget(m_sizeSpin);
+    optRow->addSpacing(16);
+    m_burnBtn = new QPushButton(QStringLiteral("烧录成片"), this);
+    m_burnBtn->setToolTip(QStringLiteral("看过预览后，把成稿字幕烧进当前视频（输出同目录 "
+                                         "<名>_烧录.mp4）"));
+    optRow->addWidget(m_burnBtn);
     optRow->addStretch(1);
     layout->addLayout(optRow);
-
-    const QSettings settingsOut;
-    const QString outMode = settingsOut.value(QStringLiteral("subtool/outputMode"),
-                                              QStringLiteral("burn")).toString();
-    m_modeCombo->setCurrentIndex(m_modeCombo->findData(outMode) < 0 ? 0
-                                                                    : m_modeCombo->findData(outMode));
-    m_pipeline->setOutputMode(m_modeCombo->currentData().toString() == QStringLiteral("burn"));
-    connect(m_modeCombo, &QComboBox::currentIndexChanged, this, [this] {
-        const bool burn = m_modeCombo->currentData().toString() == QStringLiteral("burn");
-        QSettings s;
-        s.setValue(QStringLiteral("subtool/outputMode"), m_modeCombo->currentData().toString());
-        m_pipeline->setOutputMode(burn);
-    });
 
     // 字体初值：旧配置值不在白名单时临时插入兼容（与主程序字体页同做法）；默认内置字体
     const QString savedFont = QSettings().value(QStringLiteral("subtool/burnFont"),
@@ -192,6 +178,17 @@ DropWindow::DropWindow(QWidget *parent)
         m_pipeline->setBurnFont(family);
         // 已有预览目标：换字体立即重新生成预览（即改即见，预览=成品效果）
         requestPreviewIfAny();
+    });
+    // 烧录成片：对当前预览目标执行（先预览→确认→烧录）。管线空闲才受理
+    connect(m_burnBtn, &QPushButton::clicked, this, [this] {
+        if (m_previewVideo.isEmpty())
+            return;
+        if (m_pipeline->burnNow(m_previewVideo))
+            statusBar()->showMessage(
+                QStringLiteral("烧录已开始：") + QFileInfo(m_previewVideo).fileName(), 8000);
+        else
+            statusBar()->showMessage(
+                QStringLiteral("当前无法烧录（管线忙或无成稿字幕），请稍候"), 8000);
     });
 
     // 字号：主程序口径默认 22，烧录/预览时按画面高度等比换算；改动即时刷新预览
@@ -416,6 +413,8 @@ void DropWindow::updateButtons()
     m_cancelBtn->setEnabled(m_pipeline->isBusy());
     m_clearBtn->setEnabled(m_pipeline->pendingCount() > 0);
     m_folderBtn->setEnabled(!m_lastSrtPath.isEmpty());
+    // 烧录成片：管线空闲且有预览目标时可用（烧录进行中由 isBusy 禁用）
+    m_burnBtn->setEnabled(!m_pipeline->isBusy() && !m_previewVideo.isEmpty());
 }
 
 void DropWindow::dragEnterEvent(QDragEnterEvent *event)
