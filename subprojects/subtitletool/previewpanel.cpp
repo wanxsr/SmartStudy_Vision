@@ -6,27 +6,30 @@
 #include "theme.h"
 #include "videoburner.h"
 
-#include <QAudioOutput>
+#include <QCryptographicHash>
+#include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QFutureWatcher>
 #include <QLabel>
-#include <QMediaPlayer>
+#include <QPixmap>
 #include <QProcess>
 #include <QStandardPaths>
 #include <QStackedWidget>
-#include <QUrl>
+#include <QTimer>
 #include <QVBoxLayout>
-#include <QVideoWidget>
 #include <QtConcurrent>
 
 namespace {
 
-// 预览片段长度：用户定案「实时演示烧录效果，演示时长 8 秒」——生成快（数秒级），
+// 预览片段长度：用户定案「实时演示烧录效果，演示时长 8 秒」——抽帧数秒级完成，
 // 出稿即可看，观感接近实时
 constexpr qint64 kPreviewLenMs = 8 * 1000;
 // 片尾不足 3 秒时改为「结尾前 8 秒」（避免片段只剩个零头）
 constexpr qint64 kMinTailLenMs = 3 * 1000;
+// 轮播帧率：5fps 对字幕演示足够（烧录字幕的画面主体是静态文字），40 帧 = 8 秒一圈
+constexpr int kFramesPerSec = 5;
+constexpr int kFrameMs = 1000 / kFramesPerSec;
 
 // ms → HH:MM:SS（用户偏好：时间显示只到秒）
 QString fmtTime(qint64 ms)
@@ -50,8 +53,7 @@ PreviewPanel::PreviewPanel(QWidget *parent)
     lay->setContentsMargins(0, 0, 0, 0);
     lay->setSpacing(4);
 
-    // 占位页与视频页二选一：QVideoWidget 是原生窗口，叠 QLabel 子控件易被吞，
-    // 用 QStackedWidget 切换最稳
+    // 占位页与画面页二选一（QStackedWidget 切换式，避免布局抖动）
     m_stack = new QStackedWidget(this);
     m_placeholder = new QLabel(QString::fromUtf8(kPlaceholderText), this);
     m_placeholder->setAlignment(Qt::AlignCenter);
@@ -60,8 +62,10 @@ PreviewPanel::PreviewPanel(QWidget *parent)
         QStringLiteral("color: #%1; background: transparent;")
             .arg(Theme::colorHint().name().mid(1)));
     m_stack->addWidget(m_placeholder);
-    m_video = new QVideoWidget(this);
-    m_stack->addWidget(m_video);
+    m_frame = new QLabel(this);
+    m_frame->setAlignment(Qt::AlignCenter);
+    m_frame->setStyleSheet(QStringLiteral("background: #141414;"));
+    m_stack->addWidget(m_frame);
     m_stack->setStyleSheet(QStringLiteral(
         "QStackedWidget { border: 1px dashed #5A5A5A; border-radius: 6px; }"));
     lay->addWidget(m_stack, 1);
@@ -73,27 +77,22 @@ PreviewPanel::PreviewPanel(QWidget *parent)
             .arg(Theme::colorHint().name().mid(1)));
     lay->addWidget(m_caption);
 
-    m_player = new QMediaPlayer(this);
-    m_audio = new QAudioOutput(this);
-    m_player->setAudioOutput(m_audio);
-    m_player->setVideoOutput(m_video);
-    // 30 秒片段循环播放（EndOfMedia → 重播）
-    connect(m_player, &QMediaPlayer::mediaStatusChanged, this,
-            [this](QMediaPlayer::MediaStatus st) {
-                if (st == QMediaPlayer::EndOfMedia && !m_videoPath.isEmpty())
-                    m_player->play();
-            });
-    connect(m_player, &QMediaPlayer::errorOccurred, this, [this](QMediaPlayer::Error,
-                                                                 const QString &msg) {
-        Logger::instance().warn(QStringLiteral("预览播放失败：") + msg);
-        m_stack->setCurrentWidget(m_placeholder);
-        setPlaceholder(QStringLiteral("预览播放失败：") + msg);
+    m_timer = new QTimer(this);
+    m_timer->setInterval(kFrameMs);
+    connect(m_timer, &QTimer::timeout, this, [this] {
+        if (m_frames.isEmpty())
+            return;
+        m_frameIdx = (m_frameIdx + 1) % m_frames.size(); // 循环轮播
+        const QPixmap pm(m_frames.at(m_frameIdx));
+        if (!pm.isNull())
+            m_frame->setPixmap(
+                pm.scaled(m_frame->size(), Qt::KeepAspectRatio, Qt::SmoothTransformation));
     });
 }
 
 PreviewPanel::~PreviewPanel()
 {
-    // 停生成（kill 后 ProcessRegistry 在程序退出统一补杀；残件留给哈希重建自愈）
+    // 停抽帧（kill 后 ProcessRegistry 在程序退出统一补杀；残件留给哈希重建自愈）
     if (m_proc) {
         m_proc->disconnect(this);
         if (m_proc->state() != QProcess::NotRunning)
@@ -111,29 +110,43 @@ void PreviewPanel::showFor(const QString &videoPath, const QString &srtPath,
         clear();
         return;
     }
-    ++m_genSeq; // 作废在途探测/生成回调
-    // 同视频同样式的片段本次会话已生成过（起点/时长说明仍有效）：直接播，不再重编码。
-    // 注意须在改写成员前判断——换字体/字号/视频必然重生成，保证说明行与画面一致
+    ++m_genSeq; // 作废在途探测/抽帧回调
+    // 同视频同样式的帧序列本次会话已生成过（起点/时长说明仍有效）：直接轮播。
+    // 注意须在改写成员前判断——换字体/字号/视频必然重新生成，保证说明行与画面一致
     const bool sameTarget = (videoPath == m_videoPath && fontFamily == m_font
-                             && fontSize == m_fontSize && !m_clipPath.isEmpty());
-    if (sameTarget && QFileInfo::exists(m_clipPath) && !m_proc) {
-        playClip();
+                             && fontSize == m_fontSize && !m_frames.isEmpty());
+    if (sameTarget) {
+        playFrames();
         return;
     }
     m_videoPath = videoPath;
     m_srtPath = srtPath;
     m_font = fontFamily;
     m_fontSize = fontSize;
-    m_clipPath = VideoBurn::previewClipPathFor(videoPath, fontFamily, fontSize);
-    m_partPath = m_clipPath + QStringLiteral(".part");
-    if (m_proc) { // 换字体/换视频：取消在途生成（finished 回调经代次守卫作废）
+    m_framesDir =
+        QDir(QStandardPaths::writableLocation(QStandardPaths::TempLocation))
+            .absoluteFilePath(
+                QStringLiteral("zhiying_sub_frames_%1")
+                    .arg(QString::fromLatin1(
+                        QCryptographicHash::hash((videoPath + QLatin1Char('|') + fontFamily
+                                                  + QLatin1Char('|')
+                                                  + QString::number(fontSize))
+                                                     .toUtf8(),
+                                                 QCryptographicHash::Md5)
+                            .toHex()
+                            .left(16))));
+
+    if (m_proc) { // 换字体/字号/视频：取消在途抽帧（finished 回调经代次守卫作废）
         m_proc->disconnect(this);
         if (m_proc->state() != QProcess::NotRunning)
             m_proc->kill();
         m_proc->deleteLater();
         m_proc = nullptr;
-        QFile::remove(m_partPath);
     }
+    m_frames.clear();
+    m_frameIdx = -1;
+    m_timer->stop();
+    QDir(m_framesDir).removeRecursively(); // 上一目标的残帧
 
     // 后台探测时长/分辨率（GUI 线程不做同步 ffmpeg 等待，与主程序 ExportDialog 同做法）
     m_stack->setCurrentWidget(m_placeholder);
@@ -159,8 +172,9 @@ void PreviewPanel::showFor(const QString &videoPath, const QString &srtPath,
     }));
 }
 
-// 后台 ffmpeg 生成 30 秒烧录片段：输入寻址 -ss 起播快 + 时间轴平移 srt（VideoBurn
-// 同一套规则）。crf 23/preset veryfast——预览重观感不重码率，生成越快越好
+// 后台 ffmpeg 直接抽帧（一次完成「截段 + 烧录 + 出帧」，无中间视频）：
+// -ss 输入寻址 + 时间轴平移 srt（VideoBurn 同一套规则）；fps=5 控制帧量，
+// crf 无关紧要（png 输出），preset veryfast 提速
 void PreviewPanel::startGenerate(qint64 totalDurationMs, int probedHeight)
 {
     qint64 startMs = totalDurationMs / 2;
@@ -186,7 +200,14 @@ void PreviewPanel::startGenerate(qint64 totalDurationMs, int probedHeight)
         m_caption->clear();
         return;
     }
-    QFile::remove(m_partPath);
+    // 帧序列目录：清残帧后重建
+    QDir dir(m_framesDir);
+    dir.removeRecursively();
+    if (!dir.mkpath(QStringLiteral("."))) {
+        setPlaceholder(QStringLiteral("预览帧目录创建失败"));
+        m_caption->clear();
+        return;
+    }
     const QString ff = MediaUtils::findFfmpeg();
     if (ff.isEmpty()) {
         setPlaceholder(QStringLiteral("找不到 ffmpeg，预览不可用"));
@@ -198,17 +219,12 @@ void PreviewPanel::startGenerate(qint64 totalDurationMs, int probedHeight)
         QStringLiteral("-ss"), VideoBurn::secondsArg(startMs),
         QStringLiteral("-t"), VideoBurn::secondsArg(lenMs),
         QStringLiteral("-i"), m_videoPath,
-        QStringLiteral("-vf"), VideoBurn::buildBurnFilter(shiftSrt, m_font, m_fontSize,
-                                                          probedHeight),
-        QStringLiteral("-c:v"), QStringLiteral("libx264"),
-        QStringLiteral("-preset"), QStringLiteral("veryfast"),
-        QStringLiteral("-crf"), QStringLiteral("23"),
-        QStringLiteral("-c:a"), QStringLiteral("aac"),
-        QStringLiteral("-movflags"), QStringLiteral("+faststart"),
-        QStringLiteral("-f"), QStringLiteral("mp4"),
-        QStringLiteral("-nostats"),
-        QStringLiteral("-progress"), QStringLiteral("pipe:1"),
-        m_partPath,
+        QStringLiteral("-vf"),
+        VideoBurn::buildBurnFilter(shiftSrt, m_font, m_fontSize, probedHeight)
+            + QStringLiteral(",fps=%1").arg(kFramesPerSec),
+        QStringLiteral("-q:v"), QStringLiteral("3"),
+        QStringLiteral("-start_number"), QStringLiteral("0"),
+        QDir(m_framesDir).absoluteFilePath(QStringLiteral("f_%03d.png")),
     };
 
     m_progBuf.clear();
@@ -224,60 +240,62 @@ void PreviewPanel::startGenerate(qint64 totalDurationMs, int probedHeight)
         }
     });
     connect(m_proc, &QProcess::errorOccurred, this, [this, gen](QProcess::ProcessError e) {
-        if (gen != m_genSeq)
-            return;
-        if (e == QProcess::FailedToStart) { // 失败启动不会再发 finished，须在此收尾
-            QProcess *proc = m_proc;
-            m_proc = nullptr;
-            if (proc) {
-                proc->deleteLater();
-            }
-            setPlaceholder(QStringLiteral("预览生成失败：ffmpeg 启动失败"));
-            m_caption->clear();
-        }
+        if (gen != m_genSeq || e != QProcess::FailedToStart)
+            return; // 失败启动不会再发 finished，须在此收尾
+        m_proc = nullptr;
+        setPlaceholder(QStringLiteral("预览生成失败：ffmpeg 启动失败"));
+        m_caption->clear();
     });
-    connect(m_proc, &QProcess::finished, this,
-            [this, gen](int code, QProcess::ExitStatus st) {
-                if (gen != m_genSeq)
-                    return; // 期间用户换了目标/字体：残件留给下一次清理
-                QProcess *proc = m_proc;
-                m_proc = nullptr;
-                const QString errTail =
-                    proc ? QString::fromLocal8Bit(proc->readAllStandardError()).right(300)
-                         : QString();
-                if (proc)
-                    proc->deleteLater();
-                if (st != QProcess::NormalExit || code != 0) {
-                    QFile::remove(m_partPath);
-                    Logger::instance().warn(
-                        QStringLiteral("预览生成失败 code=%1：").arg(code) + errTail);
-                    setPlaceholder(QStringLiteral("预览生成失败（%1）")
-                                       .arg(errTail.isEmpty()
-                                                ? QStringLiteral("ffmpeg 退出码 %1").arg(code)
-                                                : errTail.simplified()));
-                    m_caption->clear();
-                    return;
-                }
-                QFile::remove(m_clipPath);
-                if (!QFile::rename(m_partPath, m_clipPath)) {
-                    setPlaceholder(QStringLiteral("预览生成失败（改名输出）"));
-                    m_caption->clear();
-                    return;
-                }
-                playClip();
-            });
+    connect(m_proc, &QProcess::finished, this, [this, gen](int code, QProcess::ExitStatus st) {
+        if (gen != m_genSeq)
+            return; // 期间用户换了目标/字体：残帧留在哈希目录，下次清
+        QProcess *proc = m_proc;
+        m_proc = nullptr;
+        const QString errTail =
+            proc ? QString::fromLocal8Bit(proc->readAllStandardError()).right(300)
+                 : QString();
+        if (proc)
+            proc->deleteLater();
+        if (st != QProcess::NormalExit || code != 0) {
+            Logger::instance().warn(QStringLiteral("预览抽帧失败 code=%1：%2")
+                                        .arg(code)
+                                        .arg(errTail));
+            setPlaceholder(QStringLiteral("预览生成失败（%1）")
+                               .arg(errTail.isEmpty()
+                                        ? QStringLiteral("ffmpeg 退出码 %1").arg(code)
+                                        : errTail.simplified()));
+            m_caption->clear();
+            return;
+        }
+        // 收集帧序列（按文件名序 = 时间序）
+        const QStringList names = QDir(m_framesDir)
+                                      .entryList({QStringLiteral("f_*.png")}, QDir::Files,
+                                                 QDir::Name);
+        for (const QString &f : names)
+            m_frames << QDir(m_framesDir).absoluteFilePath(f);
+        if (m_frames.isEmpty()) {
+            setPlaceholder(QStringLiteral("预览生成失败（无帧输出，该段可能无画面）"));
+            m_caption->clear();
+            return;
+        }
+        playFrames();
+    });
     m_proc->start(ff, args);
     m_stack->setCurrentWidget(m_placeholder);
     setPlaceholder(QStringLiteral("预览生成中…（约数秒）"));
     m_caption->setText(QStringLiteral("预览生成中… 0%"));
 }
 
-// 播放已生成的片段（循环）；说明行给出起点/时长/字体/字号，让"看的就是导出效果"有据可查
-void PreviewPanel::playClip()
+// 帧序列循环轮播；说明行给出起点/时长/字体/字号，让"看的就是导出效果"有据可查
+void PreviewPanel::playFrames()
 {
-    m_player->setSource(QUrl::fromLocalFile(m_clipPath));
-    m_stack->setCurrentWidget(m_video);
-    m_player->play();
+    m_frameIdx = 0;
+    const QPixmap pm(m_frames.first());
+    if (!pm.isNull())
+        m_frame->setPixmap(
+            pm.scaled(m_frame->size(), Qt::KeepAspectRatio, Qt::SmoothTransformation));
+    m_stack->setCurrentWidget(m_frame);
+    m_timer->start();
     m_caption->setText(QStringLiteral("预览：%1 起 %2 秒 · 字体 %3 · 字号 %4px · "
                                       "与烧录导出同滤镜同样式")
                            .arg(fmtTime(m_previewStartMs))
@@ -292,8 +310,9 @@ void PreviewPanel::clear()
     ++m_genSeq;
     m_videoPath.clear();
     m_srtPath.clear();
-    m_clipPath.clear();
-    m_partPath.clear();
+    m_frames.clear();
+    m_frameIdx = -1;
+    m_timer->stop();
     if (m_proc) {
         m_proc->disconnect(this);
         if (m_proc->state() != QProcess::NotRunning)
@@ -301,7 +320,6 @@ void PreviewPanel::clear()
         m_proc->deleteLater();
         m_proc = nullptr;
     }
-    m_player->setSource(QUrl());
     m_stack->setCurrentWidget(m_placeholder);
     setPlaceholder(QString::fromUtf8(kPlaceholderText));
     m_caption->clear();

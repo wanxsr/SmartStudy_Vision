@@ -16,7 +16,11 @@ endif()
 
 set(REPO_ROOT ${CMAKE_CURRENT_LIST_DIR}/../..)
 
-find_package(Qt6 REQUIRED COMPONENTS Core Gui Widgets Network Concurrent Sql Multimedia MultimediaWidgets)
+find_package(Qt6 REQUIRED COMPONENTS Core Gui Widgets Network Concurrent Sql)
+# 【刻意不引入 Qt6::Multimedia】2026-11-12 实测：进程加载 Multimedia 内置的 FFmpeg
+# 库后，会被 Windows 安全机制按"未签名程序内嵌 FFmpeg"行为特征动态拦截其进程树的
+# 全部文件写入（音频抽取/烧录/日志全灭）。预览因此改为 ffmpeg 抽帧 + QTimer 轮播
+#（见 previewpanel），进程内不再出现任何 FFmpeg 库。
 
 # 子项目自有源码：管线编排 + 云端翻译器 + 拖拽窗口 + 烧录工具/预览面板 + API 设置对话框/配置库 + 入口 + AppSettings 兼容层
 set(SUBTOOL_SOURCES
@@ -84,8 +88,6 @@ target_link_libraries(SubtitleTool PRIVATE
     Qt6::Concurrent
     Qt6::Network
     Qt6::Sql
-    Qt6::Multimedia
-    Qt6::MultimediaWidgets
 )
 
 set_target_properties(SubtitleTool PROPERTIES
