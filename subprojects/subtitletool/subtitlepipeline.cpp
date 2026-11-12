@@ -211,8 +211,22 @@ void SubtitlePipeline::beginFile(const QString &path)
             return r;
         // 抓取音频：整片转 16k 单声道 wav 缓存到临时目录（后续识别窗口秒级切片）
         emit fileStage(path, QStringLiteral("抓取音频：抽取 16k 单声道缓存…"));
-        if (AsrHelpers::ensureCachedWav(path, r.durationMs).isEmpty()) {
-            r.error = QStringLiteral("音频抽取失败（详见 zhiying.log）");
+        QString extractErr;
+        if (AsrHelpers::ensureCachedWav(path, r.durationMs, &extractErr).isEmpty()) {
+            r.error = QStringLiteral("音频抽取失败%1")
+                          .arg(extractErr.isEmpty()
+                                   ? QString()
+                                   : QStringLiteral("：%1").arg(extractErr));
+            // 写盘被系统拒绝的典型场景（2026-11-12 实测定案）：新构建程序**首次运行**
+            // 会被 Windows 安全机制临时拦截文件写入（首跑被拒、二跑恢复），wav 写不进
+            // 临时目录即报此错。给用户可行动的指引，而不是只指向日志——此刻日志多半
+            // 也被同一拦截挡住
+            if (extractErr.contains(QStringLiteral("denied"), Qt::CaseInsensitive)
+                || extractErr.contains(QStringLiteral("拒绝访问")))
+                r.error += QStringLiteral(
+                    "——写入被系统拒绝：很可能是新构建程序首次运行被安全软件临时拦截，"
+                    "请稍候重新入队再试一次（第二次运行即恢复）；也可将程序目录加入"
+                    "安全软件信任区/排除项");
             return r;
         }
         r.ok = true;

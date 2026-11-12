@@ -37,8 +37,24 @@ void appendToFile(const QString &line)
         QFile::rename(path, old);
     }
     QFile f(path);
-    if (!f.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text))
-        return; // 目录不可写等场景静默放弃，只丢文件侧不影响运行
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text)) {
+        // 主日志打不开（被占用/权限/路径解析异常）：不再静默丢——落备用位置
+        //（%TEMP%/zhiying_fallback.log）并把解析路径+原因打到 stderr，
+        // 保证"详见日志"永远真有日志可查（2026-11-12 排查日志静默失效时加）
+        const QString fallback = QStandardPaths::writableLocation(QStandardPaths::TempLocation)
+                                 + QStringLiteral("/zhiying_fallback.log");
+        QFile fb(fallback);
+        if (fb.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text)) {
+            fb.write(QStringLiteral("[主日志打开失败 err=%1 path=%2] %3\n")
+                         .arg(f.errorString(), path, line)
+                         .toUtf8());
+        }
+        fprintf(stderr, "[log-open-failed path=%s err=%s] %s\n",
+                path.toUtf8().constData(), f.errorString().toUtf8().constData(),
+                line.toUtf8().constData());
+        fflush(stderr);
+        return;
+    }
     f.write(line.toUtf8());
     f.write("\n");
 }
@@ -88,9 +104,10 @@ void Logger::initFileLogging()
         g_prevHandler = qInstallMessageHandler(fileMessageHandler);
         g_handlerInstalled = true;
     }
-    appendToFile(QStringLiteral("========== 知映启动 %1 ==========")
+    appendToFile(QStringLiteral("========== 知映启动 %1（log=%2）==========")
                      .arg(QDateTime::currentDateTime().toString(
-                         QStringLiteral("yyyy-MM-dd HH:mm:ss"))));
+                              QStringLiteral("yyyy-MM-dd HH:mm:ss")),
+                          logFilePath()));
 }
 
 void Logger::log(int level, const QString &message)

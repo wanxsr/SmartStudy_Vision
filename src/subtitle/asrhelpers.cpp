@@ -63,8 +63,10 @@ bool hasAudioStream(const QString &mediaPath, const QString &ffmpeg)
     return audioRe.match(err).hasMatch();
 }
 
-QString ensureCachedWav(const QString &mediaPath, qint64 durationMs)
+QString ensureCachedWav(const QString &mediaPath, qint64 durationMs, QString *errorDetail)
 {
+    if (errorDetail)
+        errorDetail->clear();
     const QString ff = MediaUtils::findFfmpeg();
     if (ff.isEmpty() || mediaPath.isEmpty())
         return {};
@@ -75,13 +77,15 @@ QString ensureCachedWav(const QString &mediaPath, qint64 durationMs)
     const QString part = wav + QStringLiteral(".%1.part")
                                    .arg(QUuid::createUuid().toString(QUuid::Id128).left(8));
 
-    // ---- 抽取（自动重试 1 次：源视频被播放器/杀毒短暂占用是常见瞬时故障，快速失败
-    //      场景下多等 2s 重试即可恢复；真损坏的文件重试仍失败并给出 stderr 原因）----
+    // ---- 抽取（有界自动重试：源视频被播放器/杀毒短暂占用、以及**新构建程序首次运行
+    //      被 Windows 安全机制临时拦截文件写入**都是常见瞬时故障（实测首跑被拒、二跑
+    //      恢复），2/5/10s 退避重试可自动扛过扫描窗口；真损坏的文件重试仍失败并给原因）----
     QString errTail;
     bool extracted = false;
-    for (int attempt = 0; attempt < 2 && !extracted; ++attempt) {
+    static const QList<int> kRetryWaits = {2, 5, 10}; // 共 3 次尝试 + 2 次退避
+    for (int attempt = 0; attempt <= kRetryWaits.size() && !extracted; ++attempt) {
         if (attempt > 0)
-            QThread::sleep(2); // 稍候重试，等占用方退出（工作线程内，有界不卡 UI）
+            QThread::sleep(kRetryWaits.at(attempt - 1));
         QProcess p;
         p.start(ff, {QStringLiteral("-y"), QStringLiteral("-hide_banner"),
                      QStringLiteral("-loglevel"), QStringLiteral("error"),
@@ -98,18 +102,20 @@ QString ensureCachedWav(const QString &mediaPath, qint64 durationMs)
         p.kill();
         QFile::remove(part);
         Logger::instance().warn(QStringLiteral("ASR 缓存：整条音频抽取失败 %1"
-                                              "（第 %2/2 次，exit=%3%4）")
+                                              "（第 %2/%3 次，exit=%4%5）")
                                     .arg(QFileInfo(mediaPath).fileName())
                                     .arg(attempt + 1)
+                                    .arg(kRetryWaits.size() + 1)
                                     .arg(p.exitCode())
                                     .arg(errTail.isEmpty()
                                              ? QString()
                                              : QStringLiteral("：%1").arg(errTail)));
     }
     if (!extracted) {
-        Logger::instance().warn(QStringLiteral("ASR 缓存：音频抽取最终失败 %1（重试已尽，"
-                                              "多半是文件损坏/编码不支持，见上方原因）")
+        Logger::instance().warn(QStringLiteral("ASR 缓存：音频抽取最终失败 %1（重试已尽）")
                                     .arg(QFileInfo(mediaPath).fileName()));
+        if (errorDetail)
+            *errorDetail = errTail;
         return {};
     }
 
@@ -140,6 +146,8 @@ QString ensureCachedWav(const QString &mediaPath, qint64 durationMs)
         QFile::remove(part);
         Logger::instance().warn(QStringLiteral("ASR 缓存：音频缓存持续被占用，放弃本次"
                                               "（%1）").arg(QFileInfo(wav).fileName()));
+        if (errorDetail)
+            *errorDetail = QStringLiteral("缓存文件被占用（第 5/5 次重试后仍失败）");
         return {};
     }
     Logger::instance().info(QStringLiteral("ASR 缓存：已生成全片音频 %1")

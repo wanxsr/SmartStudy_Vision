@@ -19,11 +19,16 @@ bool hasAudioStream(const QString &mediaPath, const QString &ffmpeg);
 
 // 返回缓存的 16k wav 全路径；失败返回空串（调用方回退为直接从媒体抽取）。
 // 写入采用"临时文件+原子重命名"，并在完整性校验失败时自动重建。
-QString ensureCachedWav(const QString &mediaPath, qint64 durationMs);
+// durationMs = 全片时长（覆盖校验：缓存实际时长必须 ≥ 它，半截缓存重建）。
+// errorDetail 非空时带回失败原因（ffmpeg stderr 尾部/系统错误），供界面给出可行动指引
+QString ensureCachedWav(const QString &mediaPath, qint64 durationMs,
+                        QString *errorDetail = nullptr);
 
-// 缓存若已就绪(存在且大小与时长匹配)返回其路径，否则空串——
+// 缓存若已就绪（存在且实际时长覆盖到 windowEndMs）返回其路径，否则空串——
 // 严格防止拿到正在写入的半截缓存（否则切出的音频错位、识别必然错乱）。
-QString cachedWavPathIfReady(const QString &mediaPath, qint64 durationMs);
+// windowEndMs = 本次切片需要覆盖到的末端（窗口起点+窗口长+尾部语境），不依赖
+// "全片时长"：批量与分窗两路调用各自传自己的末端，校验语义自动一致。
+QString cachedWavPathIfReady(const QString &mediaPath, qint64 windowEndMs);
 
 // 删除该视频的整片音频缓存（含半截 .part）。移除课程/彻底清理时调用；
 // 若此刻恰好有切片进程在读，Windows 上删除会静默失败，遗留文件由系统临时目录清理兜底。
