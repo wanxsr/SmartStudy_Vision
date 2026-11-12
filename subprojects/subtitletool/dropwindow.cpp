@@ -2,6 +2,7 @@
 
 #include "apidialog.h"
 #include "fontlibrary.h"
+#include "logger.h"
 #include "theme.h"
 #include "videoburner.h"
 
@@ -294,12 +295,15 @@ DropWindow::DropWindow(QWidget *parent)
                 }
                 updateButtons();
             });
-    connect(m_pipeline, &SubtitlePipeline::queueChanged, this,
-            [this] { updateButtons(); });
     // 成稿 srt 一写出就立即预览（实时演示烧录效果）：不等全片烧录完成，8 秒片段
     // 数秒即可生成；此时整片烧录还在后台继续
     connect(m_pipeline, &SubtitlePipeline::srtReady, this,
             [this](const QString &p, const QString &srt) { requestPreview(p, srt); });
+    // 音频抽取写盘被拒（新构建程序首跑被安全机制按镜像路径拦截，进程树连坐、WMI
+    // 亦被拒——2026-11-12 全通路实测）：无进程内自愈可能，管线已给出可行动指引
+    //（重试一次 / 加信任区），此处不再做注定失败的重启
+    connect(m_pipeline, &SubtitlePipeline::queueChanged, this,
+            [this] { updateButtons(); });
     // 点任意行：该视频旁有同名成稿 srt 就展示预览（含失败/取消但曾有成稿的行）
     connect(m_list, &QListWidget::currentRowChanged, this, [this](int row) {
         if (row < 0)

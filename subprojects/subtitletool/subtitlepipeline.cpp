@@ -217,10 +217,9 @@ void SubtitlePipeline::beginFile(const QString &path)
                           .arg(extractErr.isEmpty()
                                    ? QString()
                                    : QStringLiteral("：%1").arg(extractErr));
-            // 写盘被系统拒绝的典型场景（2026-11-12 实测定案）：新构建程序**首次运行**
-            // 会被 Windows 安全机制临时拦截文件写入（首跑被拒、二跑恢复），wav 写不进
-            // 临时目录即报此错。给用户可行动的指引，而不是只指向日志——此刻日志多半
-            // 也被同一拦截挡住
+            // 写盘被系统拒绝（2026-11-12 实测定案）：新构建程序的进程启动后被安全
+            // 机制拦截其进程树的所有文件写入（进程内重试无效，进程退出即恢复）。
+            // 给用户可行动的指引，而不是只指向日志——此刻日志多半也被同一拦截挡住
             if (extractErr.contains(QStringLiteral("denied"), Qt::CaseInsensitive)
                 || extractErr.contains(QStringLiteral("拒绝访问")))
                 r.error += QStringLiteral(

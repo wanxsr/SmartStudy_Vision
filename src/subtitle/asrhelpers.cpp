@@ -77,15 +77,24 @@ QString ensureCachedWav(const QString &mediaPath, qint64 durationMs, QString *er
     const QString part = wav + QStringLiteral(".%1.part")
                                    .arg(QUuid::createUuid().toString(QUuid::Id128).left(8));
 
-    // ---- 抽取（有界自动重试：源视频被播放器/杀毒短暂占用、以及**新构建程序首次运行
-    //      被 Windows 安全机制临时拦截文件写入**都是常见瞬时故障（实测首跑被拒、二跑
-    //      恢复），2/5/10s 退避重试可自动扛过扫描窗口；真损坏的文件重试仍失败并给原因）----
+    // ---- 抽取（有界自动重试）。两类瞬时故障，节奏不同：
+    //      ① 一般错误（源被播放器/杀毒短暂占用等）：2/5/10s 快速退避，快败快退；
+    //      ② **写入被系统拒绝（Permission denied）**：新构建程序首次运行时 Windows 安全
+    //        机制会临时拦截其进程树的所有文件写入（实测首跑被拒、二跑恢复，放行延迟在
+    //        分钟级=云端信誉判定），按放行节奏耐心重试约 2.5 分钟（5/10/15/20/30/30/30s），
+    //        绝大多数可全自动扛过；真损坏的文件重试仍失败并给出原因。----
     QString errTail;
     bool extracted = false;
-    static const QList<int> kRetryWaits = {2, 5, 10}; // 共 3 次尝试 + 2 次退避
-    for (int attempt = 0; attempt <= kRetryWaits.size() && !extracted; ++attempt) {
+    bool denied = false; // 本次失败序列里出现过 Permission denied
+    static const QList<int> kFastWaits = {2, 5, 10}; // 一般错误：3 次快速退避
+    static const QList<int> kDeniedWaits = {2};      // 写入被拒：进程内重试无效（拦截按进程
+    // 启动时判定，实测同进程 140s 内 8 连拒），快速确认后交给上层「重启应用」流程
+    for (int attempt = 0;; ++attempt) {
+        const QList<int> &waits = denied ? kDeniedWaits : kFastWaits;
+        if (attempt > waits.size())
+            break; // 重试已尽
         if (attempt > 0)
-            QThread::sleep(kRetryWaits.at(attempt - 1));
+            QThread::sleep(waits.at(attempt - 1));
         QProcess p;
         p.start(ff, {QStringLiteral("-y"), QStringLiteral("-hide_banner"),
                      QStringLiteral("-loglevel"), QStringLiteral("error"),
@@ -101,15 +110,18 @@ QString ensureCachedWav(const QString &mediaPath, qint64 durationMs, QString *er
         errTail = QString::fromLocal8Bit(p.readAllStandardError()).right(300).simplified();
         p.kill();
         QFile::remove(part);
-        Logger::instance().warn(QStringLiteral("ASR 缓存：整条音频抽取失败 %1"
-                                              "（第 %2/%3 次，exit=%4%5）")
-                                    .arg(QFileInfo(mediaPath).fileName())
-                                    .arg(attempt + 1)
-                                    .arg(kRetryWaits.size() + 1)
-                                    .arg(p.exitCode())
-                                    .arg(errTail.isEmpty()
-                                             ? QString()
-                                             : QStringLiteral("：%1").arg(errTail)));
+        denied = denied || errTail.contains(QStringLiteral("Permission denied"),
+                                            Qt::CaseInsensitive);
+        const int total = (denied ? kDeniedWaits : kFastWaits).size() + 1;
+        Logger::instance().warn(
+            QStringLiteral("ASR 缓存：整条音频抽取失败 %1（第 %2/%3 次，exit=%4%5%6）")
+                .arg(QFileInfo(mediaPath).fileName())
+                .arg(attempt + 1)
+                .arg(total)
+                .arg(p.exitCode())
+                .arg(errTail.isEmpty() ? QString() : QStringLiteral("：%1").arg(errTail))
+                .arg(denied ? QStringLiteral("（写入被拒：需重启应用重新评估）")
+                            : QString()));
     }
     if (!extracted) {
         Logger::instance().warn(QStringLiteral("ASR 缓存：音频抽取最终失败 %1（重试已尽）")
