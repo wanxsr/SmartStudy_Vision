@@ -13,6 +13,7 @@
 #include <QFileInfo>
 #include <QProcess>
 #include <QRegularExpression>
+#include <QThread>
 #include <QUuid>
 
 namespace AsrHelpers {
@@ -73,38 +74,72 @@ QString ensureCachedWav(const QString &mediaPath, qint64 durationMs)
     // 唯一临时名：并发预热互不踩踏，写完原子改名，杜绝读到半截文件
     const QString part = wav + QStringLiteral(".%1.part")
                                    .arg(QUuid::createUuid().toString(QUuid::Id128).left(8));
-    QProcess p;
-    p.start(ff, {QStringLiteral("-y"), QStringLiteral("-hide_banner"),
-                 QStringLiteral("-loglevel"), QStringLiteral("error"),
-                 QStringLiteral("-i"), mediaPath,
-                 QStringLiteral("-vn"), QStringLiteral("-ac"), QStringLiteral("1"),
-                 QStringLiteral("-ar"), QStringLiteral("16000"),
-                 QStringLiteral("-f"), QStringLiteral("wav"), part});
-    ProcessRegistry::add(&p);
-    if (!p.waitForFinished(600000) || p.exitCode() != 0) {
-        const QString errTail =
-            QString::fromLocal8Bit(p.readAllStandardError()).right(300).simplified();
+
+    // ---- 抽取（自动重试 1 次：源视频被播放器/杀毒短暂占用是常见瞬时故障，快速失败
+    //      场景下多等 2s 重试即可恢复；真损坏的文件重试仍失败并给出 stderr 原因）----
+    QString errTail;
+    bool extracted = false;
+    for (int attempt = 0; attempt < 2 && !extracted; ++attempt) {
+        if (attempt > 0)
+            QThread::sleep(2); // 稍候重试，等占用方退出（工作线程内，有界不卡 UI）
+        QProcess p;
+        p.start(ff, {QStringLiteral("-y"), QStringLiteral("-hide_banner"),
+                     QStringLiteral("-loglevel"), QStringLiteral("error"),
+                     QStringLiteral("-i"), mediaPath,
+                     QStringLiteral("-vn"), QStringLiteral("-ac"), QStringLiteral("1"),
+                     QStringLiteral("-ar"), QStringLiteral("16000"),
+                     QStringLiteral("-f"), QStringLiteral("wav"), part});
+        ProcessRegistry::add(&p);
+        if (p.waitForFinished(600000) && p.exitCode() == 0) {
+            extracted = true;
+            break;
+        }
+        errTail = QString::fromLocal8Bit(p.readAllStandardError()).right(300).simplified();
         p.kill();
         QFile::remove(part);
-        // 失败必须落日志（此前唯一静默路径是改名失败，UI 报"详见 zhiying.log"却无任何记录）
-        Logger::instance().warn(QStringLiteral("ASR 缓存：整条音频抽取失败 %1（exit=%2%3）")
+        Logger::instance().warn(QStringLiteral("ASR 缓存：整条音频抽取失败 %1"
+                                              "（第 %2/2 次，exit=%3%4）")
                                     .arg(QFileInfo(mediaPath).fileName())
+                                    .arg(attempt + 1)
                                     .arg(p.exitCode())
                                     .arg(errTail.isEmpty()
                                              ? QString()
                                              : QStringLiteral("：%1").arg(errTail)));
+    }
+    if (!extracted) {
+        Logger::instance().warn(QStringLiteral("ASR 缓存：音频抽取最终失败 %1（重试已尽，"
+                                              "多半是文件损坏/编码不支持，见上方原因）")
+                                    .arg(QFileInfo(mediaPath).fileName()));
         return {};
     }
-    // 旧缓存可能被占用（正在切片读取/杀毒扫描）：删不掉时如实记日志，改名必然失败
-    if (QFile::exists(wav) && !QFile::remove(wav))
-        Logger::instance().warn(QStringLiteral("ASR 缓存：旧缓存被占用无法删除 %1"
-                                              "（切片/杀毒扫描中？稍后重试）")
-                                    .arg(QFileInfo(wav).fileName()));
-    if (!QFile::rename(part, wav)) {
-        QFile::remove(part);
-        Logger::instance().warn(QStringLiteral("ASR 缓存：音频缓存改名失败 %1 → %2")
+
+    // ---- 落盘（循环检测重试：旧缓存 wav 可能正被切片/杀毒占用——remove+rename 都会
+    //      失败；占用通常几秒内释放，循环等它，最多 5 次×2s 后放弃并落日志）----
+    bool done = false;
+    for (int attempt = 0; attempt < 5 && !done; ++attempt) {
+        if (attempt > 0)
+            QThread::sleep(2);
+        if (QFile::exists(wav) && !QFile::remove(wav)) {
+            Logger::instance().warn(QStringLiteral("ASR 缓存：旧缓存被占用无法删除 %1"
+                                                  "（第 %2/5 次重试，切片/杀毒扫描中？）")
+                                        .arg(QFileInfo(wav).fileName())
+                                        .arg(attempt + 1));
+            continue;
+        }
+        if (QFile::rename(part, wav)) {
+            done = true;
+            break;
+        }
+        Logger::instance().warn(QStringLiteral("ASR 缓存：音频缓存改名失败 %1 → %2"
+                                              "（第 %3/5 次重试）")
                                     .arg(QFileInfo(part).fileName(),
-                                         QFileInfo(wav).fileName()));
+                                         QFileInfo(wav).fileName())
+                                    .arg(attempt + 1));
+    }
+    if (!done) {
+        QFile::remove(part);
+        Logger::instance().warn(QStringLiteral("ASR 缓存：音频缓存持续被占用，放弃本次"
+                                              "（%1）").arg(QFileInfo(wav).fileName()));
         return {};
     }
     Logger::instance().info(QStringLiteral("ASR 缓存：已生成全片音频 %1")
