@@ -21,10 +21,12 @@
 #include "logger.h"
 #include "mindmapgenerator.h"
 #include "mindmapstore.h"
+#include "pdfaligner.h"
+#include "pdfdocstore.h"
+#include "pdfparser.h"
 #include "processregistry.h"
 #include "segmenter.h"
 #include "settingsdialog.h"
-#include "silencedetector.h"
 #include "subtitlestore.h"
 #include "quizgenerator.h"
 #include "summarygenerator.h"
@@ -198,8 +200,6 @@ void TaskManager::start()
 void TaskManager::stopAll()
 {
     m_cancelled = true;
-    if (m_detector)
-        m_detector->cancel();
     if (m_summaryGen)
         m_summaryGen->stop();
     if (m_clipFinder)
@@ -225,6 +225,8 @@ void TaskManager::stopAll()
         m_denoiseProc->deleteLater();
         m_denoiseProc = nullptr;
     }
+    if (m_pdfParser)
+        m_pdfParser->stop(); // PDF 解析（后台抽取代次作废 + 在途扫描页 OCR 中止）
     if (m_remasterPipe)
         m_remasterPipe->cancel(); // 析构链在 TaskManager 销毁时等待工作线程自然结束
     abortRest();
@@ -249,7 +251,8 @@ void TaskManager::removeTasks(const QList<int> &ids)
             if (!wasLive && !clipWaiting && item.op != TaskOp::Summary
                 && item.op != TaskOp::AiClip && item.op != TaskOp::Knowledge
                 && item.op != TaskOp::Cards && item.op != TaskOp::MindMap
-                && item.op != TaskOp::Keyframes && item.op != TaskOp::Quiz)
+                && item.op != TaskOp::Keyframes && item.op != TaskOp::Quiz
+                && item.op != TaskOp::ParsePdf)
                 continue;
             if (!wasLive && item.op == TaskOp::Summary && m_summaryGen)
                 m_summaryGen->stop();
@@ -275,6 +278,8 @@ void TaskManager::removeTasks(const QList<int> &ids)
                 m_keyframePicker->stop();
             if (!wasLive && item.op == TaskOp::Quiz && m_quizGen)
                 m_quizGen->stop();
+            if (!wasLive && item.op == TaskOp::ParsePdf && m_pdfParser)
+                m_pdfParser->stop();
             if (m_runningId == id)
                 m_runningId = -1; // 被移除的进行中任务：清掉调度游标，让 processNext 继续
         }
@@ -409,9 +414,6 @@ void TaskManager::runTask(int id)
     case TaskOp::Clip:
         beginClip(item);
         break;
-    case TaskOp::Silence:
-        beginSilence(item);
-        break;
     case TaskOp::Summary:
         beginSummary(item);
         break;
@@ -426,6 +428,9 @@ void TaskManager::runTask(int id)
         break;
     case TaskOp::Remaster:
         beginRemaster(item);
+        break;
+    case TaskOp::ParsePdf:
+        beginParsePdf(item);
         break;
     case TaskOp::Knowledge:
         beginKnowledge(item);
@@ -569,86 +574,6 @@ void TaskManager::emitSubtitlePartial(const QString &path, QVector<Subtitle::Cue
         Qt::QueuedConnection);
 }
 
-void TaskManager::beginSilence(const TaskItem &item)
-{
-    const int id = item.id;
-    const QString path = item.path;
-    const QString ff = MediaUtils::findFfmpeg();
-    if (ff.isEmpty()) {
-        finishTask(id, false, QStringLiteral("未找到 ffmpeg"));
-        return;
-    }
-    if (!m_detector) {
-        m_detector = new SilenceDetector(this);
-        connect(m_detector, &SilenceDetector::progress, this, [this](int pct) {
-            const int rid = runningIdIfOp(TaskOp::Silence);
-            if (rid < 0)
-                return;
-            setStatus(rid, TaskState::Running,
-                      QStringLiteral("分析静音… %1%").arg(pct));
-        });
-        connect(m_detector, &SilenceDetector::finished, this,
-                [this](const QString &p, const QVector<SilenceRange> &ranges,
-                       bool cancelled, const QString &error) {
-                    const int rid = m_runningId;
-                    // 守卫：回调只认“正在运行的静音任务”（取消后迟到的信号不误伤下一任务）
-                    if (rid < 0 || taskIndex(rid) < 0
-                        || m_tasks.at(taskIndex(rid)).op != TaskOp::Silence)
-                        return;
-                    if (cancelled) {
-                        if (m_taskCancelActive) {
-                            m_taskCancelActive = false;
-                            finishCancelled(rid, QStringLiteral("用户取消，已终止分析"));
-                        } else {
-                            // 整队取消：标记后走 processNext → abortRest 收尾
-                            m_cancelled = true;
-                            finishCancelled(rid, QStringLiteral("已取消"));
-                        }
-                        return;
-                    }
-                    if (!error.isEmpty()) {
-                        finishTask(rid, false, error);
-                        return;
-                    }
-                    SilenceStore::instance().setRanges(p, ranges);
-                    finishTask(rid, true,
-                               ranges.isEmpty()
-                                   ? QStringLiteral("未检测到明显静音段")
-                                   : QStringLiteral("检测到 %1 段静音").arg(ranges.size()));
-                });
-    }
-    // 时长探测（同步跑 ffmpeg，最长 10s）放后台线程：beginSubtitle/beginCards/
-    // beginAiClip 同款模式——在 GUI 线程等它会把界面冻住最长 10 秒
-    setStatus(id, TaskState::Running, QStringLiteral("分析静音…"));
-    (void)QtConcurrent::run([this, id, path, ff]() {
-        const qint64 dur = fetchDurationMs(path);
-        QMetaObject::invokeMethod(
-            this,
-            [this, id, path, ff, dur]() {
-                if (runningIdIfOp(TaskOp::Silence) != id)
-                    return; // 已被取消/收尾：迟到结果丢弃
-                // 预检在途窗口内的取消在这里落袋：detector 尚未 start，cancelTask 的
-                // cancel() 是空操作、没有任何回调来收尾——不补检查的话任务会无视取消
-                // 照常跑完全片分析（单任务取消与整队取消同窗同病）
-                if (m_taskCancelActive) {
-                    m_taskCancelActive = false;
-                    finishCancelled(id, QStringLiteral("用户取消，已终止分析"));
-                    return;
-                }
-                if (m_cancelled) {
-                    finishCancelled(id, QStringLiteral("已取消"));
-                    return;
-                }
-                if (dur <= 0) {
-                    finishTask(id, false,
-                               QStringLiteral("获取视频时长失败（需要本机 ffmpeg）"));
-                    return;
-                }
-                m_detector->start(path, ff, dur); // 时长供进度换算
-            },
-            Qt::QueuedConnection);
-    });
-}
 
 void TaskManager::beginClip(const TaskItem &item)
 {
@@ -1313,6 +1238,13 @@ void TaskManager::beginKeyframes(const TaskItem &item)
                                 const QString srcDir = QDir::tempPath();
                                 const QString dstDir = FrameGrabber::thumbDirFor(p);
                                 QDir().mkpath(dstDir);
+                                // 先清旧批次：Keyframes 可重跑（失败重试/清空已完成后再跑），
+                                // 固定名 keyframe_N.jpg 在 QFile::copy 下不覆盖已存在目标——
+                                // 不清旧文件重跑必"拷贝失败"或部分成功导致画面集缩水错位
+                                for (const QFileInfo &old :
+                                     QDir(dstDir).entryInfoList({QStringLiteral("keyframe_*.jpg")},
+                                                                QDir::Files))
+                                    QFile::remove(old.absoluteFilePath());
                                 QVector<KeyframeItem> items;
                                 int n = 0;
                                 for (const KeyframePick &pick : picks) {
@@ -1422,14 +1354,15 @@ void TaskManager::beginPolish(const TaskItem &item)
                     m_polishChangedCount += changed;
                     runPolishNext();
                 });
-        connect(m_polisher, &TextPolisher::onlineFallback, this, [this](const QString &) {
+        connect(m_polisher, &TextPolisher::onlineDown, this, [this](const QString &) {
             if (m_polishTaskId >= 0 && m_polishTaskId == m_runningId)
                 setStatus(m_runningId, TaskState::Running,
-                          QStringLiteral("在线校对失败，已回退本地 Qwen…"));
+                          QStringLiteral("在线校对失败，本轮余下块保留原文…"));
         });
     }
     if (!m_polisher->available()) {
-        finishTask(id, false, QStringLiteral("AI 优化不可用（缺 llama-cli 或 1.5B 模型）"));
+        finishTask(id, false,
+                   QStringLiteral("AI 优化不可用（未配置在线 API Key，见 设置→在线 API）"));
         return;
     }
     // 整片分块（30 条/块，与实时校对口径一致），逐块串行执行
@@ -1484,8 +1417,16 @@ void TaskManager::cancelTask(int id)
     if (idx < 0)
         return;
     const TaskItem item = m_tasks.at(idx);
-    if (item.live)
-        return; // 监视行走 removeTasks（主窗口负责停实时识别）
+    if (item.live) {
+        // live 优化字幕可中止：行置已取消 + 请求协调器停 TextPolisher（块计数
+        // 由 cancelPolishFor 一并清理，此后该视频可重新起跑校对）；其余监视行
+        //（实时字幕）仍走 removeTasks（主窗口负责停实时识别）
+        if (item.op == TaskOp::Polish) {
+            setStatus(id, TaskState::Cancelled, QStringLiteral("已取消"));
+            emit livePolishCancelRequested(item.path);
+        }
+        return;
+    }
 
     if (item.state != TaskState::Running) {
         removeTasks({id}); // 排队中的任务：直接移除
@@ -1502,11 +1443,6 @@ void TaskManager::cancelTask(int id)
             m_subEngine->requestCancel();
         setStatus(id, TaskState::Running, QStringLiteral("正在终止识别…"));
         return;
-    case TaskOp::Silence:
-        m_taskCancelActive = true;
-        if (m_detector)
-            m_detector->cancel();
-        return; // detector finished(cancelled) 回调里 finishCancelled
     case TaskOp::Summary:
         if (m_summaryGen)
             m_summaryGen->stop();
@@ -1574,6 +1510,12 @@ void TaskManager::cancelTask(int id)
                       + QStringLiteral(".part"));
         finishCancelled(id, QStringLiteral("用户取消"));
         return;
+    case TaskOp::ParsePdf:
+        // 代次作废即停：解析结果整份替换入库发生在最后一步，中途取消不落库
+        if (m_pdfParser)
+            m_pdfParser->stop();
+        finishCancelled(id, QStringLiteral("用户取消"));
+        return;
     case TaskOp::Remaster:
         // 管线的 cancel 只置原子标志：工作线程在轮询间隙自行杀进程、清 .part，
         // finished(已取消) 回调里 finishCancelled（不跨线程碰 QProcess）
@@ -1581,6 +1523,159 @@ void TaskManager::cancelTask(int id)
             m_remasterPipe->cancel();
         return;
     }
+}
+
+// ---- 解析讲义/论文 PDF（文本层 + 扫描页视觉 OCR 兜底 → pdf_docs → 自动对齐）----
+
+void TaskManager::beginParsePdf(const TaskItem &item)
+{
+    const int id = item.id;
+    // 双层架构：path=arg=PDF 绝对路径 → 全局文献解析（文献层入口，无视频绑定）；
+    // path=视频路径 + arg=PDF → 讲义模式（解析+对齐+课程守卫，与之前一致）
+    const bool global = item.path == item.arg;
+    const QString videoPath = global ? QString() : item.path;
+    const QString pdfPath = item.arg;
+    if (pdfPath.isEmpty() || !QFileInfo::exists(pdfPath)) {
+        finishTask(id, false, QStringLiteral("PDF 文件不存在（可能已被移动/删除）"));
+        return;
+    }
+    if (!PdfParser::available()) {
+        finishTask(id, false,
+                   QStringLiteral("未安装 Qt PDF 组件：请在 Qt MaintenanceTool → Additional "
+                                  "Libraries 勾选「Qt PDF」后重新编译"));
+        return;
+    }
+    // 幂等命中：PDF 未变（size/mtime 一致）且已有行框几何，秒完成；顺手补跑对齐
+    //（此前可能因无帧文字跳过，现在材料齐了）。全局模式无对齐。
+    // 解析新鲜但缺行框（本功能上线前的存量解析）→ 落到完整解析重跑，顺带补齐 page_blocks
+    if (PdfDocStore::instance().hasFreshParse(pdfPath)
+        && PdfDocStore::instance().hasBlocks(pdfPath)) {
+        if (!global && !PdfDocStore::instance().hasAlign(videoPath, pdfPath))
+            runPdfAlignNow(videoPath, pdfPath);
+        finishTask(id, true, QStringLiteral("已有解析结果，直接可用"));
+        return;
+    }
+    if (!m_pdfParser) {
+        m_pdfParser = new PdfParser(this);
+        // 回调一律过双守卫（运行中且是本任务）：取消/清队后的迟到结果不得落库
+        connect(m_pdfParser, &PdfParser::stateChanged, this, [this](const QString &info) {
+            const int rid = runningIdIfOp(TaskOp::ParsePdf);
+            if (rid >= 0)
+                setStatus(rid, TaskState::Running, info);
+        });
+        connect(m_pdfParser, &PdfParser::finished, this,
+                [this](const QString &pdfPath, const QVector<PdfPageText> &pages,
+                       const QVector<PdfBox> &boxes) {
+                    const int rid = runningIdIfOp(TaskOp::ParsePdf);
+                    if (rid < 0 || rid != m_pdfTaskId || pdfPath != m_pdfPath)
+                        return;
+                    // 课程守卫（仅讲义模式）：解析期间关联视频全被移除 → 不写库
+                    //（防"复活"），如实收尾。全局模式无视频绑定，直接落库
+                    if (!m_pdfGlobal && PdfDocStore::instance().videosForPdf(pdfPath).isEmpty()) {
+                        finishTask(rid, true, QStringLiteral("关联视频已移除，丢弃解析结果"));
+                        return;
+                    }
+                    const QFileInfo fi(pdfPath);
+                    if (!PdfDocStore::instance().replacePages(
+                            pdfPath, fi.size(), fi.lastModified().toMSecsSinceEpoch(), pages)) {
+                        finishTask(rid, false, QStringLiteral("解析结果写入数据库失败"));
+                        return;
+                    }
+                    // 行框几何落库（page_blocks）。失败不致命：页文本已完整可用，
+                    // 且 hasBlocks 门控会让下次解析自动重跑补齐（自愈）
+                    if (!PdfDocStore::instance().replacePageBlocks(
+                            pdfPath, fi.size(), fi.lastModified().toMSecsSinceEpoch(), boxes))
+                        Logger::instance().warn(
+                            QStringLiteral("PDF %1：行框几何写入失败（文本已入库，下次解析自动补齐）")
+                                .arg(QFileInfo(pdfPath).fileName()));
+                    int nonEmpty = 0;
+                    for (const PdfPageText &p : pages)
+                        if (!p.text.trimmed().isEmpty())
+                            ++nonEmpty;
+                    // 对齐紧跟解析（帧 OCR 缓存为空时 runPdfAlignNow 内部自行跳过）；
+                    // 全局模式无视频绑定，跳过对齐
+                    if (!m_pdfGlobal)
+                        runPdfAlignNow(m_pdfVideoPath, pdfPath);
+                    finishTask(rid, true,
+                               QStringLiteral("解析完成：%1 页（%2 页有文字，行框 %3）")
+                                   .arg(pages.size())
+                                   .arg(nonEmpty)
+                                   .arg(boxes.size()));
+                });
+        connect(m_pdfParser, &PdfParser::failed, this,
+                [this](const QString &pdfPath, const QString &reason) {
+                    const int rid = runningIdIfOp(TaskOp::ParsePdf);
+                    if (rid < 0 || rid != m_pdfTaskId || pdfPath != m_pdfPath)
+                        return;
+                    finishTask(rid, false, reason);
+                });
+    }
+    if (m_pdfParser->busy()) { // 不应发生（队列串行），防御性处理
+        finishTask(id, false, QStringLiteral("已有 PDF 解析在跑"));
+        return;
+    }
+    setStatus(id, TaskState::Running, QStringLiteral("准备解析…"));
+    m_pdfTaskId = id;
+    m_pdfVideoPath = videoPath;
+    m_pdfPath = pdfPath;
+    m_pdfGlobal = global;
+    m_pdfParser->startAsync(pdfPath);
+}
+
+// 时刻↔页码对齐：断点帧的画面 OCR 文字（板书/幻灯片）× PDF 各页文本词面匹配，
+// 连续同页合并成区间入 pdf_align。没有帧文字（未跑过卡片管线/无断点）时跳过并说明。
+void TaskManager::runPdfAlignNow(const QString &videoPath, const QString &pdfPath)
+{
+    const QFileInfo vi(videoPath);
+    if (!vi.exists())
+        return;
+    QVector<QPair<int, QString>> pages;
+    for (const PdfPageText &p : PdfDocStore::instance().pagesFor(pdfPath))
+        pages.append({ p.page, p.text });
+    if (pages.isEmpty())
+        return;
+    const auto index = PdfAlign::buildIndex(pages);
+
+    // 对齐两路输入（互补，都命中才算数）：
+    //   ① 帧画面 OCR 文字（板书/幻灯片——需先跑过卡片管线才有缓存）
+    //   ② 字幕文本（反思第一轮加入：讲义型视频老师照讲义念，字幕与页文本高度同源，
+    //      不依赖任何前置管线——覆盖率的主力路；短句命中词种 ≥2 的门槛与帧一致）
+    const auto frames = CardStore::instance().ocrListFor(
+        videoPath, vi.size(), vi.lastModified().toMSecsSinceEpoch());
+    const QVector<Subtitle::Cue> cues = SubtitleStore::instance().cues(videoPath);
+    if (frames.isEmpty() && cues.isEmpty()) {
+        Logger::instance().info(
+            QStringLiteral("讲义对齐跳过（无帧画面文字也无字幕，可先识别字幕或执行「生成知识卡片」）：%1")
+                .arg(QFileInfo(pdfPath).fileName()));
+        return;
+    }
+    QVector<QPair<qint64, int>> hits;
+    int matchedFrames = 0;
+    for (const auto &f : frames) {
+        const int page = PdfAlign::matchPage(f.second, index);
+        if (page > 0) {
+            hits.append({ f.first, page });
+            ++matchedFrames;
+        }
+    }
+    int matchedCues = 0;
+    for (const Subtitle::Cue &c : cues) {
+        const int page = PdfAlign::matchPage(c.text, index);
+        if (page > 0) {
+            hits.append({ c.start, page });
+            ++matchedCues;
+        }
+    }
+    const auto ranges = PdfAlign::mergeRanges(hits);
+    PdfDocStore::instance().replaceAlign(videoPath, pdfPath, ranges);
+    Logger::instance().info(QStringLiteral("讲义对齐完成：%1 ← %2（帧 %3/%4、字幕句 %5/%6 命中，%7 个区间）")
+                                .arg(QFileInfo(videoPath).fileName(),
+                                     QFileInfo(pdfPath).fileName())
+                                .arg(matchedFrames)
+                                .arg(frames.size())
+                                .arg(matchedCues)
+                                .arg(cues.size())
+                                .arg(ranges.size()));
 }
 
 int TaskManager::runningIdIfOp(TaskOp op) const
@@ -1707,6 +1802,12 @@ void TaskManager::beginDenoise(const TaskItem &item)
                                QStringLiteral("音频降噪处理失败（检查音轨是否可解码）"));
                     return;
                 }
+                // 课程在生成期间被移除：丢弃产物不落盘（防已删课程的副本重新写回磁盘）
+                if (m_courseContains && !m_courseContains(path)) {
+                    QFile::remove(part);
+                    finishTask(id, false, QStringLiteral("课程已移除，降噪副本已丢弃"));
+                    return;
+                }
                 QFile::remove(out);
                 if (!QFile::rename(part, out)) {
                     QFile::remove(part);
@@ -1740,7 +1841,8 @@ void TaskManager::beginRemaster(const TaskItem &item)
     }
     m_remasterId = id;
 
-    const QString out = Remaster::remasterCachePath(path);
+    // 缓存键含音轨降噪位：arg 带 "denoise"（入队时降噪开关开着）的副本与不带的分开缓存
+    const QString out = Remaster::remasterCachePath(path, item.arg.contains(QLatin1String("denoise")));
     if (QFileInfo::exists(out)) {
         finishTask(id, true, QStringLiteral("已有AI画质副本，直接可用"));
         return;
@@ -1808,12 +1910,20 @@ void TaskManager::beginRemaster(const TaskItem &item)
                 setStatus(id, TaskState::Running, QStringLiteral("%1 %2%").arg(stage).arg(pct));
             });
     connect(m_remasterPipe, &Remaster::Pipeline::finished, this,
-            [this, id](bool ok, const QString &err) {
+            [this, id, path, rq](bool ok, const QString &err) {
                 if (m_remasterId != id)
                     return; // 已被取消/替换：迟到回调忽略
                 m_remasterPipe->deleteLater();
                 m_remasterPipe = nullptr;
                 m_remasterId = -1;
+                // 课程在生成期间被移除：管线已把副本落位（管线内部 rename），
+                // 这里立即删掉产物不留给已删课程（内存/DB 均有守卫，此处补文件面）
+                if (ok && m_courseContains && !m_courseContains(path)) {
+                    QFile::remove(rq.outputPath);
+                    QFile::remove(rq.outputPath + QStringLiteral(".part"));
+                    finishTask(id, false, QStringLiteral("课程已移除，AI画质副本已丢弃"));
+                    return;
+                }
                 if (!ok) {
                     if (err == QStringLiteral("已取消"))
                         finishCancelled(id, QStringLiteral("用户取消"));

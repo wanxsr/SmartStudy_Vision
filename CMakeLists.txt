@@ -44,8 +44,6 @@ set(PROJECT_SOURCES
         src/llm/generationguard.h
         src/llm/keyframepicker.cpp
         src/llm/keyframepicker.h
-        src/llm/llamaserver.cpp
-        src/llm/llamaserver.h
         src/agent/knowledgeagent.cpp
         src/agent/knowledgeagent.h
         src/agent/assistantdialog.cpp
@@ -82,12 +80,10 @@ set(PROJECT_SOURCES
         src/kb/segmenter.h
         src/kb/framegrabber.cpp
         src/kb/framegrabber.h
-        src/kb/cardspanel.cpp
-        src/kb/cardspanel.h
-        src/kb/cardeditdialog.cpp
-        src/kb/cardeditdialog.h
-        src/kb/knowledgepointspanel.cpp
-        src/kb/knowledgepointspanel.h
+        src/kb/documentstore.cpp
+        src/kb/documentstore.h
+        src/kb/knowledgelibrarywidget.cpp
+        src/kb/knowledgelibrarywidget.h
         src/kb/obsidianexporter.cpp
         src/kb/obsidianexporter.h
         src/kb/docexporter.cpp
@@ -97,14 +93,23 @@ set(PROJECT_SOURCES
         src/kb/docassettypes.h
         src/kb/mdrender.cpp
         src/kb/mdrender.h
-        src/kb/knowledgehubwidget.cpp
-        src/kb/knowledgehubwidget.h
-        src/kb/knowledgedocwidget.cpp
-        src/kb/knowledgedocwidget.h
-        src/summary/videosummarywidget.cpp
-        src/summary/videosummarywidget.h
         src/course/courselistview.cpp
         src/course/courselistview.h
+        src/llm/pdfocr.cpp
+        src/llm/pdfocr.h
+        src/llm/literaturefinder.cpp
+        src/llm/literaturefinder.h
+        src/pdf/pdfdocstore.cpp
+        src/pdf/pdfdocstore.h
+        src/pdf/pdfparser.cpp
+        src/pdf/pdfparser.h
+        src/pdf/pagelinegroup.h
+        src/pdf/pdfaligner.cpp
+        src/pdf/pdfaligner.h
+        src/pdf/pdfviewerwindow.cpp
+        src/pdf/pdfviewerwindow.h
+        src/pdf/paperlibrarywidget.cpp
+        src/pdf/paperlibrarywidget.h
         src/subtitle/asrhelpers.cpp
         src/subtitle/asrhelpers.h
         src/subtitle/livesubtitlecontroller.cpp
@@ -128,12 +133,6 @@ set(PROJECT_SOURCES
         src/clip/clipdetector.h
         src/clip/clipwidgets.cpp
         src/clip/clipwidgets.h
-        src/silence/silencestore.cpp
-        src/silence/silencestore.h
-        src/silence/silencedetector.cpp
-        src/silence/silencedetector.h
-        src/silence/silencewidgets.cpp
-        src/silence/silencewidgets.h
         src/app/fontlibrary.cpp
         src/app/fontlibrary.h
         src/app/devroot.h
@@ -164,7 +163,7 @@ qt_add_executable(ZhiYing
 )
 
 # 各功能模块目录加入头文件搜索路径，源码内仍以文件名直接 include
-foreach(module_dir app player course subtitle clip silence fx task export llm summary kb agent)
+foreach(module_dir app player course subtitle clip fx task export llm summary kb agent pdf)
     target_include_directories(ZhiYing PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src/${module_dir})
 endforeach()
@@ -199,6 +198,19 @@ if(OpenCV_FOUND)
     message(STATUS "OpenCV: ${OpenCV_VERSION} @ ${OpenCV_DIR}")
 else()
     message(FATAL_ERROR "未找到 OpenCV（实时画质增强依赖它）。请先运行: bash tools/build_opencv.sh")
+endif()
+
+# ---- Qt PDF（讲义/论文解析与查看器，可选组件）----
+# 未装时 find_package 静默跳过：HAVE_QTPDF 不定义，PDF 功能自动降级（解析任务与
+# 查看器给出可行动提示），编译照常通过——与 OpenCV 的硬依赖不同，这里刻意降级。
+# 装法：Qt MaintenanceTool → Qt 6.8.3 → MinGW 64-bit → Additional Libraries → Qt PDF
+find_package(Qt6 COMPONENTS Pdf PdfWidgets QUIET)
+if(TARGET Qt6::Pdf AND TARGET Qt6::PdfWidgets)
+    target_compile_definitions(ZhiYing PRIVATE HAVE_QTPDF)
+    target_link_libraries(ZhiYing PRIVATE Qt6::Pdf Qt6::PdfWidgets)
+    message(STATUS "Qt PDF: 已接入（讲义/论文解析可用）")
+else()
+    message(STATUS "Qt PDF: 未安装（PDF 功能降级；在 MaintenanceTool 勾选 Qt PDF 后重新配置即启用）")
 endif()
 
 # 构建/运行后就位：opencv DLL 拷到 exe 旁（运行时加载；Windows 布局专用，
@@ -237,3 +249,7 @@ install(TARGETS ZhiYing
 if(QT_VERSION_MAJOR EQUAL 6)
     qt_finalize_executable(ZhiYing)
 endif()
+
+# ---- 子项目「知映字幕」（拖入视频 → 抓音频 → 识别 → AI 优化 → 同名 .srt）----
+# 与主构建共享 Qt 查找结果；产物落同一构建目录（tools/ 相对定位与主程序一致）
+add_subdirectory(subprojects/subtitletool)
