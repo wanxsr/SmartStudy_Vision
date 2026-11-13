@@ -6,6 +6,7 @@
 #include "livesubtitlecontroller.h"
 #include "mediautils.h"
 #include "settingsdialog.h"
+#include "subtitletranslator.h" // 自动翻译开关的可用性判定（2026-11-13 双语移植）
 #include "subtitlecache.h"
 #include "subtitlestore.h"
 #include "taskmanager.h"
@@ -42,10 +43,10 @@ SubtitleCoordinator::SubtitleCoordinator(Context ctx, TaskManager *taskMgr,
             &SubtitleCoordinator::onRecognitionComplete);
     connect(m_liveSub, &LiveSubtitleController::recognitionFailed, this,
             &SubtitleCoordinator::onRecognitionFailed);
-    // 在线校对失败 → 提示用户已回退本地 Qwen（不等于功能失败，仍会完成校对）
-    connect(m_polisher, &TextPolisher::onlineFallback, this, [this](const QString &path) {
+    // 在线校对失败 → 提示本轮余下块保留原文（不等于功能失败，冷却期满自动重试在线）
+    connect(m_polisher, &TextPolisher::onlineDown, this, [this](const QString &path) {
         emit notifyUser(
-            QStringLiteral("在线 AI 校对失败，已回退本地 Qwen（%1）")
+            QStringLiteral("在线 AI 校对失败，本轮余下块保留原文（%1）")
                 .arg(QFileInfo(path).fileName()),
             6000);
     });
@@ -53,6 +54,10 @@ SubtitleCoordinator::SubtitleCoordinator(Context ctx, TaskManager *taskMgr,
     connect(m_polisher, &TextPolisher::polished, this, &SubtitleCoordinator::onPolished);
     // 按块推进：全部块结束 = 识别+优化都完毕 → 标记“已保存”并固化
     connect(m_polisher, &TextPolisher::chunkFinished, this, &SubtitleCoordinator::onChunkFinished);
+    // 任务队列右键取消 live「优化字幕」监视行 → 停校对并清块计数（此后可重新起跑）
+    if (m_taskMgr)
+        connect(m_taskMgr, &TaskManager::livePolishCancelRequested, this,
+                &SubtitleCoordinator::cancelPolishFor);
 }
 
 // 模拟引擎运行警示：mock 是演示用假引擎（毫秒级固定演示句，非真实转写）。
@@ -148,7 +153,7 @@ void SubtitleCoordinator::persistActiveProgress(const QString &path)
 
 // ---- 校对（AI 优化字幕，仅手动触发） ----
 
-// 手动入口的可用条件：只要求本机校对引擎（1.5B 模型 + llama-server/cli）就绪。
+// 手动入口的可用条件：已配置在线 API Key（本地通道已移除）。
 // 不再读取“自动校对”设置——识别完成后不会自动跑，用户点「AI 优化字幕」即可重跑。
 bool SubtitleCoordinator::polishUsable() const
 {
@@ -165,7 +170,7 @@ void SubtitleCoordinator::polishSubtitles(const QString &path)
         return; // 已移除的课程：不再为其排队校对（防迟到完成事件复活已删数据）
     if (m_polishPendingCount.value(path, 0) > 0)
         return; // 该视频已有校对块在跑/排队，避免重复提交
-    // 全片分块后台校对：一块一次 llama-cli 调用，内部队列串行，失败那块保留原文
+    // 全片分块后台校对：一块一次在线调用，双块并行，失败那块保留原文
     const QVector<Subtitle::Cue> all = SubtitleStore::instance().cues(path);
     constexpr int kChunk = 30;
     int chunks = 0;
@@ -241,6 +246,9 @@ void SubtitleCoordinator::onChunkFinished(const QString &path, int changed)
                                     .arg(QFileInfo(path).fileName()));
     }
     persistSubtitles(path);
+    // 自动翻译（默认关，设置→通用）：文本已校对定型 → 旧译文过时，按设置自动重翻
+    if (AppSettings::translateAutoAfterRecognize() && SubtitleTranslator::available() && m_taskMgr)
+        m_taskMgr->addTasks({path}, TaskOp::Translate);
 }
 
 void SubtitleCoordinator::cancelPolishFor(const QString &path)
@@ -252,6 +260,13 @@ void SubtitleCoordinator::cancelPolishFor(const QString &path)
     m_polishPendingCount.remove(path);
     m_polishChunkTotal.remove(path);
     m_polishChangedSum.remove(path);
+    // 监视行同步收尾：块被作废后不会再有 chunkFinished 来推进/收尾它，
+    // 不置终态会永远停在“处理中”（清空已完成也够不着它）
+    if (m_taskMgr) {
+        const int lid = m_taskMgr->liveTaskId(path, TaskOp::Polish);
+        if (lid >= 0)
+            m_taskMgr->updateTask(lid, TaskState::Cancelled, QStringLiteral("已取消"));
+    }
 }
 
 void SubtitleCoordinator::shutdownPolish() const
@@ -297,6 +312,9 @@ void SubtitleCoordinator::onRecognitionComplete(const QString &path)
     // polished 保持原值（false=尚未校对），手动优化完成后由 onChunkFinished 翻转。
     SubtitleStore::instance().setComplete(path, true);
     persistSubtitles(path);
+    // 自动翻译（默认关，设置→通用）：识别完毕即自动入队「翻译字幕」（双语）
+    if (AppSettings::translateAutoAfterRecognize() && SubtitleTranslator::available() && m_taskMgr)
+        m_taskMgr->addTasks({path}, TaskOp::Translate);
     if (m_taskMgr)
         m_taskMgr->start(); // 重新调度：被字幕卡住的总结任务此时可运行
     m_failedAsrPaths.remove(path); // 之前失败过的话，这次成功即解除本会话封锁

@@ -38,6 +38,8 @@ QJsonArray cuesToJson(const QVector<Subtitle::Cue> &cues)
         o.insert(QStringLiteral("s"), cue.start);
         o.insert(QStringLiteral("e"), cue.end);
         o.insert(QStringLiteral("t"), cue.text);
+        if (!cue.translation.trimmed().isEmpty()) // tr 键按需写入；旧缓存无此键=单语
+            o.insert(QStringLiteral("tr"), cue.translation);
         o.insert(QStringLiteral("k"), QJsonArray::fromStringList(cue.keywords));
         arr.append(o);
     }
@@ -91,6 +93,7 @@ bool tryLoad(const QString &videoPath, QVector<Subtitle::Cue> *outCues, QString 
         cue.start = o.value(QStringLiteral("s")).toVariant().toLongLong();
         cue.end = o.value(QStringLiteral("e")).toVariant().toLongLong();
         cue.text = o.value(QStringLiteral("t")).toString();
+        cue.translation = o.value(QStringLiteral("tr")).toString(); // 旧缓存无 tr = 单语，容忍
         const QJsonArray ks = o.value(QStringLiteral("k")).toArray();
         QStringList kw;
         kw.reserve(ks.size());

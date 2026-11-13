@@ -248,6 +248,7 @@ void CourseListView::showContextMenu(const QPoint &pos)
     if (multi) {
         menu.addAction(QStringLiteral("批量处理（生成字幕+标签）"))->setData(QStringLiteral("batch"));
         menu.addAction(QStringLiteral("批量 AI 优化字幕"))->setData(QStringLiteral("polishMulti"));
+        menu.addAction(QStringLiteral("批量翻译字幕（双语）"))->setData(QStringLiteral("translateMulti"));
         menu.addAction(QStringLiteral("批量生成思维导图"))->setData(QStringLiteral("mindmapMulti"));
         menu.addSeparator();
         menu.addAction(QStringLiteral("移除所选"))->setData(QStringLiteral("removeMulti"));
@@ -256,13 +257,14 @@ void CourseListView::showContextMenu(const QPoint &pos)
         menu.addSeparator();
         menu.addAction(QStringLiteral("生成字幕"))->setData(QStringLiteral("subtitle"));
         menu.addAction(QStringLiteral("AI 优化字幕"))->setData(QStringLiteral("polish"));
+        menu.addAction(QStringLiteral("翻译字幕（双语）"))->setData(QStringLiteral("translate"));
         menu.addAction(QStringLiteral("检测标签"))->setData(QStringLiteral("detect"));
         menu.addAction(QStringLiteral("抽取知识点"))->setData(QStringLiteral("knowledge"));
         menu.addAction(QStringLiteral("生成知识卡片"))->setData(QStringLiteral("cards"));
-        menu.addAction(QStringLiteral("去静音分析"))->setData(QStringLiteral("silence"));
         menu.addAction(QStringLiteral("应用画质增强"))->setData(QStringLiteral("enhance"));
         menu.addAction(QStringLiteral("生成AI画质副本（增强/超分/插帧）"))
             ->setData(QStringLiteral("remaster"));
+        menu.addAction(QStringLiteral("关联讲义/论文 PDF…"))->setData(QStringLiteral("linkpdf"));
         menu.addSeparator();
         menu.addAction(QStringLiteral("移除"))->setData(QStringLiteral("remove"));
     }

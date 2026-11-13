@@ -1,5 +1,5 @@
 // ===== 批量任务管理器：顺序执行任务队列，不占用主播放器。
-//        字幕/断点/静音分别复用 asrengine / clipdetector / silencedetector 与各数据存储，
+//        字幕/断点分别复用 asrengine / clipdetector 与各数据存储，
 //        重活放入 QtConcurrent 后台线程，结果经 invokeMethod 回到 GUI 线程写存储并推进队列。
 #ifndef TASKMANAGER_H
 #define TASKMANAGER_H
@@ -7,6 +7,7 @@
 #include <QList>
 #include <QMap>
 #include <atomic>
+#include <functional>
 #include <optional>
 #include <QObject>
 #include <QVector>
@@ -17,17 +18,18 @@
 #include "clipstore.h" // 断点结构 Clip（断点检测结果挂起等云端命名）
 
 class QProcess;
-class SilenceDetector;
 class SummaryGenerator;
 class AiClipFinder;
 class KnowledgeExtractor;
 class CardGenerator;
 class FrameOcr;
 class TextPolisher;
+class SubtitleTranslator;
 class AsrEngine;
 class MindMapGenerator;
 class KeyframePicker;
 class QuizGenerator;
+class PdfParser;
 namespace Remaster {
 class Pipeline;
 }
@@ -38,12 +40,19 @@ class TaskManager : public QObject
 public:
     explicit TaskManager(QObject *parent = nullptr);
 
+    // 课程存在性回调（GUI 线程语义）：副本类产物落盘前校验——课程已被移除就
+    // 丢弃产物不写回，防迟到的完成事件把已删课程的副本重新写到磁盘
+    void setCourseContains(std::function<bool(const QString &)> fn) { m_courseContains = std::move(fn); }
+
     const QList<TaskItem> &tasks() const { return m_tasks; }
     bool isRunning() const { return m_runningId >= 0; }
     int totalCount() const;
     // 查找某视频的监视型任务 id（找不到返回 -1）。op 缺省查实时字幕行；
     // 实时 AI 优化字幕等新的监视行按 op 区分（同视频可同时有多条监视行）
     int liveTaskId(const QString &path, TaskOp op = TaskOp::Subtitle) const;
+    // 时刻↔页码对齐（公开入口）：帧 OCR 文字 × PDF 页文本匹配 → pdf_align 入库。
+    // 讲义面板「重新对齐」直接调用；解析任务完成后内部走同一实现
+    void runPdfAlignNow(const QString &videoPath, const QString &pdfPath);
     // 单条任务当前状态（找不到返回 nullopt）
     std::optional<TaskState> stateOf(int id) const
     {
@@ -90,6 +99,8 @@ signals:
                        const QString &message, const QString &resultText);
     // 监视型任务被移除（供主窗口据此停掉对应实时识别）
     void liveTaskRemoved(const QString &path);
+    // 用户取消 live「优化字幕」监视行（供协调器停 TextPolisher 并清块计数）
+    void livePolishCancelRequested(const QString &path);
     // 字幕生成中的流式片段（供主窗口把已识别部分实时叠加到当前播放画面）
     void subtitlePartial(const QString &path);
     // 内容总结的流式片段（已累积到当前的全文，供主窗口边收边显示到总结面板）
@@ -99,7 +110,6 @@ private:
     void processNext();
     void runTask(int id);
     void beginSubtitle(const TaskItem &item);
-    void beginSilence(const TaskItem &item);
     void beginClip(const TaskItem &item);
     void beginSummary(const TaskItem &item);
     void beginAiClip(const TaskItem &item);
@@ -113,8 +123,10 @@ private:
                                 const QVector<SegmentFusion::ContentSegment> &segments);
     void proceedCards(); // 卡片管线的抓帧/OCR 就绪后：组帧便签并启动云端生成
     void beginPolish(const TaskItem &item);  // 优化字幕：分块交给 TextPolisher，按块计数推进
+    void beginTranslate(const TaskItem &item); // 翻译字幕（双语）：整片分块交云端，译文写回存储
     void beginDenoise(const TaskItem &item); // 生成降噪音频副本（视频流复制，仅处理音轨）
     void beginRemaster(const TaskItem &item); // 生成AI画质副本（离线重制管线：真链增强/时域/超分/插帧）
+    void beginParsePdf(const TaskItem &item); // 解析讲义/论文 PDF：文本层+扫描页 OCR → pdf_docs
     void runPolishNext();                   // 提交下一块（GUI 线程）
     void finishTask(int id, bool ok, const QString &message,
                     const QString &resultText = QString());
@@ -144,9 +156,11 @@ private:
     bool m_cancelled = false;
     bool m_taskCancelActive = false; // 单任务取消流程中（区分于整队取消）
 
-    SilenceDetector *m_detector = nullptr;
     SummaryGenerator *m_summaryGen = nullptr; // 内容总结专用（同一时刻至多一个）
     AiClipFinder *m_clipFinder = nullptr;     // 断点云端识别/命名专用（同一时刻至多一个）
+    SubtitleTranslator *m_translator = nullptr; // 翻译字幕专用（2026-11-13 自子项目移植；同一时刻至多一个）
+    int m_translateTaskId = -1;               // 在跑翻译任务的 id（回调守卫）
+    int m_translateFailedCues = 0;            // 翻译失败保留单语的条数（完成文案如实汇报）
     KnowledgeExtractor *m_knowledgeExtractor = nullptr; // 知识点抽取专用（同一时刻至多一个）
     CardGenerator *m_cardGen = nullptr;       // 知识卡片生成专用（同一时刻至多一个）
     MindMapGenerator *m_mindMapGen = nullptr; // 思维导图生成专用（同一时刻至多一个）
@@ -162,6 +176,12 @@ private:
     TextPolisher *m_polisher = nullptr;       // 优化字幕专用（与主窗口实时校对的实例分开）
     QProcess *m_denoiseProc = nullptr;        // 降噪音频生成进程（取消/收尾用）
     Remaster::Pipeline *m_remasterPipe = nullptr; // AI画质副本管线（取消/收尾用）
+    PdfParser *m_pdfParser = nullptr;         // PDF 解析专用（同一时刻至多一个）
+    int m_pdfTaskId = -1;                     // 在跑解析任务的 id（回调守卫）
+    QString m_pdfVideoPath;                   // 在跑解析任务的关联视频（对齐/purge 守卫用）
+    QString m_pdfPath;                        // 在跑解析任务的 PDF 路径（回调守卫用）
+    bool m_pdfGlobal = false;                 // 全局文献模式（无视频绑定：跳过对齐与课程守卫）
+    std::function<bool(const QString &)> m_courseContains; // 课程存在性（副本落盘守卫）
     int m_remasterId = -1;                    // 在跑 Remaster 任务的 id（回调守卫）
     AsrEngine *m_subEngine = nullptr;       // 正在执行的批量识别引擎（cancelTask 杀进度用）
     std::atomic<bool> m_subCancelRequested{false}; // 识别任务取消已请求（引擎入口会重置自身标志，须另记）

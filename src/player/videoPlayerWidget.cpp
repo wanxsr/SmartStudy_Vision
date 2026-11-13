@@ -4,7 +4,6 @@
 #include "logger.h"
 #include "mediautils.h"
 #include "processregistry.h"
-#include "silencedetector.h"
 #include "denoisepreset.h"
 #include "remaster.h"
 #include "videoenhancer.h"
@@ -61,6 +60,16 @@
 #include <functional>
 
 namespace {
+
+// 查找已生成的 AI 画质重制副本：缓存键含"音轨降噪"位，而播放侧不知道副本生成时
+// 降噪开关的状态——两个可能路径都探测，命中哪个用哪个（任务侧按入队时刻状态入键）
+inline QString findRemasterCopy(const QString &logicalPath)
+{
+    const QString withDenoise = Remaster::remasterCachePath(logicalPath, true);
+    if (QFileInfo::exists(withDenoise))
+        return withDenoise;
+    return Remaster::remasterCachePath(logicalPath, false);
+}
 
 // 字幕折叠辅助：手动按像素宽“贪婪填满”折行，每行尽量满宽、尽量少行，
 // 不因句中标点提前断成碎片行。
@@ -141,22 +150,33 @@ inline QString markKeywords(const QString &escaped, const QStringList &keywords,
     return out;
 }
 
-// 把一条字幕折成若干 HTML 行：`<br/>` 分列、关键词着高亮色，返回(html, 最宽像素)
-inline QPair<QString, int> cueHtmlWrapped(const QString &text, const QStringList &keywords,
-                                          const QColor &hlColor, bool hlOn, int maxPx,
-                                          const QFontMetrics &fm)
+// 把一条字幕折成若干 HTML 行：`<br/>` 分列、关键词着高亮色，返回(html, 最宽像素)。
+// 双语（2026-11-13 自子项目移植）：translation 非空时追加译文行（按宽独立折行，
+// `<br/>` 拼接）——译文不做关键词着色（关键词只属原文）；有译文即双行显示，无开关。
+inline QPair<QString, int> cueHtmlWrapped(const QString &text, const QString &translation,
+                                          const QStringList &keywords, const QColor &hlColor,
+                                          bool hlOn, int maxPx, const QFontMetrics &fm)
 {
-    const QStringList lines = wrapCueLines(text, maxPx, fm);
-    QStringList parts;
-    int widest = 0;
-    for (const QString &line : lines) {
-        widest = qMax(widest, fm.horizontalAdvance(line));
-        QString esc = line.toHtmlEscaped();
-        if (hlOn)
-            esc = markKeywords(esc, keywords, hlColor); // 只给关键词本身着色
-        parts << esc;
-    }
-    return qMakePair(parts.join(QStringLiteral("<br/>")), widest + 8);
+    const auto render = [&](const QString &s, bool mark) -> QPair<QString, int> {
+        const QStringList lines = wrapCueLines(s, maxPx, fm);
+        QStringList parts;
+        int widest = 0;
+        for (const QString &line : lines) {
+            widest = qMax(widest, fm.horizontalAdvance(line));
+            QString esc = line.toHtmlEscaped();
+            if (mark && hlOn)
+                esc = markKeywords(esc, keywords, hlColor); // 只给关键词本身着色
+            parts << esc;
+        }
+        return qMakePair(parts.join(QStringLiteral("<br/>")), widest + 8);
+    };
+    const QPair<QString, int> mainLine = render(text, true);
+    const QString tr = translation.trimmed();
+    if (tr.isEmpty())
+        return mainLine;
+    const QPair<QString, int> trLine = render(tr, false);
+    return qMakePair(mainLine.first + QStringLiteral("<br/>") + trLine.first,
+                     qMax(mainLine.second, trLine.second));
 }
 
 // 给指定字号构造度量用字体
@@ -215,12 +235,6 @@ public:
         m_dur = duration;
         update();
     }
-    // 静音区间色块：让“哪里会被自动跳过/导出切掉”在进度条上一目了然
-    void setSilenceRanges(const QVector<QPair<qint64, qint64>> &ranges)
-    {
-        m_silence = ranges;
-        update();
-    }
 
 protected:
     // 滚轮不调进度：QSlider 默认 wheelEvent 会按步长拨动滑块（=拖动进度条触发跳转），
@@ -246,20 +260,6 @@ protected:
         QPainter p(this);
         p.setPen(Qt::NoPen);
         p.setRenderHint(QPainter::Antialiasing, false);
-
-        // 静音区间色块（半透明蓝灰，画在刻度槽上、断点标记之下）
-        if (!m_silence.isEmpty()) {
-            for (const auto &r : m_silence) {
-                const qint64 s = qBound<qint64>(0, r.first, m_dur);
-                const qint64 e = qBound<qint64>(0, r.second, m_dur);
-                if (e <= s)
-                    continue;
-                const int x0 = groove.left() + int(double(s) / m_dur * (groove.width() - 1));
-                const int x1 = groove.left() + int(double(e) / m_dur * (groove.width() - 1));
-                p.fillRect(QRect(x0, groove.top() - 2, qMax(2, x1 - x0), groove.height() + 4),
-                           QColor(100, 140, 255, 70));
-            }
-        }
 
         if (!m_visible || m_markers.isEmpty())
             return;
@@ -306,7 +306,6 @@ protected:
 
 private:
     QVector<ClipMarker> m_markers;
-    QVector<QPair<qint64, qint64>> m_silence; // 静音区间色块
     bool m_visible = true;
     qint64 m_dur = 0;
 };
@@ -811,7 +810,7 @@ private:
             const int maxPx = (w > 0) ? qMax(120, int(qMin(w * 0.86, double(m_fontPx) * 34)))
                                       : 760;
             const QFontMetrics fm = subFontMetrics(m_sub->font(), m_fontPx);
-            const auto hw = cueHtmlWrapped(cue.text, cue.keywords, m_hlColor,
+            const auto hw = cueHtmlWrapped(cue.text, cue.translation, cue.keywords, m_hlColor,
                                            m_hlOn && !cue.keywords.isEmpty(), maxPx, fm);
             // 舞台宽度变化（如刚进全屏时由默认尺寸定型）也要重算折行，否则字幕按旧宽度“折半”
             if (cue.start != m_activeCueStartMs || hw.first != m_lastHtml || w != m_lastWrapW) {
@@ -1066,6 +1065,12 @@ void VideoPlayerWidget::buildUi()
     m_labelBadge->setAttribute(Qt::WA_TransparentForMouseEvents, true);
     m_labelBadge->setStyleSheet(QStringLiteral("color:#E6FFB0;background:rgba(30,30,30,150);"
                                                "padding:2px 8px;border-radius:3px;font-size:12px;"));
+    // 讲义页码浮层（右上角）：pdf_align 对齐命中时显示"此刻讲到讲义第 N 页"
+    m_labelHandoutPage = new QLabel(m_stage);
+    m_labelHandoutPage->hide();
+    m_labelHandoutPage->setAttribute(Qt::WA_TransparentForMouseEvents, true);
+    m_labelHandoutPage->setStyleSheet(QStringLiteral("color:#8BC7A0;background:rgba(30,30,30,150);"
+                                                     "padding:2px 8px;border-radius:3px;font-size:12px;"));
     m_labelSubtitle->setStyleSheet(QStringLiteral("color:white;font-size:18px;font-weight:600;"
                                                   "background:transparent;"));
 
@@ -1209,9 +1214,13 @@ bool VideoPlayerWidget::openMedia(const QString &filePath)
     m_loadedPath = m_logicalPath;
     m_denoiseActiveFile.clear();
     m_restoreTarget = -1; // 换片清旧武装：续播由 m_pendingRestorePos 重新武装
-    // 换片后画面特性全变：画质 Agent 清空场景记忆、重回评估中
+    // 换片后画面特性全变：画质 Agent 清空场景记忆、重回评估中；滤镜工作线程
+    // 清静止跳帧缓存（上片收敛帧不得带进新片）
     m_enhanceAgent.clearSceneMemory();
     m_enhanceAgent.reset(QStringLiteral("打开新视频，重新评估"));
+    if (m_fxWorker)
+        m_fxWorker->resetForNewMedia();
+    m_remasterActiveFile.clear(); // 换片后重制副本活动态自然失效（副本挂在原片路径上）
     // 续播：加载完成（LoadedMedia）时由 onMediaStatusChanged 统一恢复位置并开播——
     // 与降噪换源的恢复共用同一机制，避免“LoadedMedia 时机 seek 丢失”的问题
     m_pendingRestorePos = m_resumePosMs > 5000 ? m_resumePosMs : -1;
@@ -1238,7 +1247,7 @@ bool VideoPlayerWidget::openMedia(const QString &filePath)
     //（重制版画面已含增强，实时链自动旁路；降噪副本与重制副本同时存在时重制版优先——
     //  它的画面/音轨都是重制产物。此处只查不触发生成，副本由用户在画质页/右键显式发起）
     if (m_enhanceOn) {
-        const QString rc = Remaster::remasterCachePath(m_logicalPath);
+        const QString rc = findRemasterCopy(m_logicalPath);
         if (QFileInfo::exists(rc)) {
             actual = rc;
             m_remasterActiveFile = rc;
@@ -1570,28 +1579,16 @@ void VideoPlayerWidget::onPositionChanged(qint64 ms)
         m_seekPosLabel->setText(formatMs(ms)); // 拖动中让位给目标时间预览
     if (!m_seeking && durationMs() > 0)
         m_seek->setValue(static_cast<int>(ms * kSliderMax / durationMs()));
+    // 公开位置节流回报（讲义页码浮层等外部消费；页码粒度 500ms 足够）
+    if (m_lastPosSignalMs < 0 || ms - m_lastPosSignalMs >= 500 || ms < m_lastPosSignalMs) {
+        m_lastPosSignalMs = ms;
+        emit positionMsChanged(ms);
+    }
     if (m_fullscreenStage) {
         auto *fs = static_cast<FullscreenStage *>(m_fullscreenStage);
         fs->setPosition(ms);
     }
     updateSubtitle(ms);
-
-    // 智能去静音：播放中进入静音段则自动跳到段尾
-    if (m_silenceSkip && !m_seeking && !m_silenceRanges.isEmpty()
-        && m_player->playbackState() == QMediaPlayer::PlayingState) {
-        for (const auto &range : m_silenceRanges) {
-            if (ms >= range.first && ms < range.second && ms - range.first >= 400) {
-                // 防抖：跳到段尾后若仍贴近下一段起始，避免来回跳
-                if (ms - m_lastSilenceSeekMs >= 2000) {
-                    m_lastSilenceSeekMs = ms;
-                    m_player->setPosition(range.second);
-                    m_endReached = false;
-                    m_endPaused = false;
-                }
-                break;
-            }
-        }
-    }
 }
 
 void VideoPlayerWidget::setEnhanceEnabled(bool on)
@@ -1720,6 +1717,16 @@ QString VideoPlayerWidget::enhanceAgentStatusText() const
         text += QStringLiteral("\n等价滤镜：%1").arg(chain);
     if (!m_enhanceAgentSummary.isEmpty())
         text += QStringLiteral("\n最近流转：%1").arg(m_enhanceAgentSummary);
+    const QString diag = m_enhanceAgent.diagnosis(); // 退化诊断（块效应/低清模糊引导）
+    if (!diag.isEmpty())
+        text += QStringLiteral("\n诊断：%1").arg(diag);
+    const int lvl = VideoFx::degradeLevel(); // 负载降级阶梯当前级数
+    if (lvl > 0)
+        text += QStringLiteral("\n负载降级：L%1（%2）")
+                    .arg(lvl)
+                    .arg(lvl >= 4 ? QStringLiteral("整链旁路保流畅")
+                                  : lvl >= 2 ? QStringLiteral("已降工作分辨率")
+                                             : QStringLiteral("已暂时停用降噪"));
     return text;
 }
 
@@ -1774,6 +1781,10 @@ void VideoPlayerWidget::applyDenoiseCopyIfActive(const QString &logicalPath)
     if (!m_denoiseAudioOn || logicalPath.isEmpty() || !hasMedia()
         || m_logicalPath != logicalPath)
         return;
+    // 重制副本在播时让位（重制优先是既定契约）：重制版画面/音轨都是重制产物，
+    // 降级换到"原片画面+降噪音轨"会丢掉重制画面，且重制旁路仍生效导致增强失效
+    if (!m_remasterActiveFile.isEmpty())
+        return;
     const QString cached = DenoisePreset::denoisedCachePath(logicalPath);
     if (QFileInfo::exists(cached) && m_loadedPath != cached)
         swapPlaybackTo(cached, logicalPath);
@@ -1801,7 +1812,7 @@ void VideoPlayerWidget::applyRemasterCopyIfActive(const QString &logicalPath)
     if (!m_enhanceOn || logicalPath.isEmpty() || !hasMedia()
         || m_logicalPath != logicalPath)
         return;
-    const QString cached = Remaster::remasterCachePath(logicalPath);
+    const QString cached = findRemasterCopy(logicalPath);
     if (QFileInfo::exists(cached) && m_loadedPath != cached) {
         m_remasterActiveFile = cached;
         swapPlaybackTo(cached, logicalPath);
@@ -1813,11 +1824,15 @@ void VideoPlayerWidget::removeRemasterCopy(const QString &logicalPath)
 {
     if (logicalPath.isEmpty())
         return;
-    const QString cached = Remaster::remasterCachePath(logicalPath);
-    if (cached == m_remasterActiveFile || cached == m_loadedPath)
-        return; // 在播的副本不删（文件占用也删不掉），切走/关增强后由 TEMP 清理兜底
-    QFile::remove(cached);
-    QFile::remove(cached + QStringLiteral(".part"));
+    // 音轨降噪两个键都可能存在（不同时期生成的副本），逐个检查删除
+    const QString candidates[] = {Remaster::remasterCachePath(logicalPath, true),
+                                  Remaster::remasterCachePath(logicalPath, false)};
+    for (const QString &cached : candidates) {
+        if (cached == m_remasterActiveFile || cached == m_loadedPath)
+            continue; // 在播的副本不删（文件占用也删不掉），切走/关增强后由 TEMP 清理兜底
+        QFile::remove(cached);
+        QFile::remove(cached + QStringLiteral(".part"));
+    }
 }
 
 // 降噪配置（算法/强度/模型）变更：换回原声并删除在播的旧副本。
@@ -1843,7 +1858,13 @@ void VideoPlayerWidget::swapPlaybackTo(const QString &actualFile, const QString 
     const bool wasPlaying = isPlaying();
     m_restoreTarget = -1; // 清旧武装：LoadedMedia 按 m_pendingRestorePos 重新武装
     m_loadedPath = actualFile;
-    m_denoiseActiveFile = (actualFile != logicalPath) ? actualFile : QString();
+    // 降噪副本活动态只在切到"降噪副本缓存路径"时记录——任何非原片换源都记成
+    // 降噪副本会把重制副本误标（改降噪强度时把它当旧降噪副本删掉；降噪完成时
+    // 用降噪音轨顶掉重制画面），两种副本必须分清
+    m_denoiseActiveFile = (actualFile != logicalPath
+                           && actualFile == DenoisePreset::denoisedCachePath(logicalPath))
+                              ? actualFile
+                              : QString();
     if (actualFile == logicalPath)
         m_remasterActiveFile.clear(); // 切回原片：重制副本活动态一并清除
     m_pendingRestorePos = pos;
@@ -1855,20 +1876,6 @@ void VideoPlayerWidget::swapPlaybackTo(const QString &actualFile, const QString 
     Logger::instance().info(back ? QStringLiteral("已切回原片：%1").arg(QFileInfo(logicalPath).fileName())
                                  : QStringLiteral("已切换到高画质副本：%1").arg(QFileInfo(actualFile).fileName()));
     emit statusMessage(back ? QStringLiteral("已切回原片") : QStringLiteral("已切换到高画质副本"));
-}
-
-void VideoPlayerWidget::setSilenceSkipEnabled(bool on)
-{
-    m_silenceSkip = on;
-    m_lastSilenceSeekMs = -100000;
-    Logger::instance().info(on ? QStringLiteral("智能去静音已开启") : QStringLiteral("智能去静音已关闭"));
-}
-
-void VideoPlayerWidget::setSilenceRegions(const QVector<QPair<qint64, qint64>> &ranges)
-{
-    m_silenceRanges = ranges;
-    if (m_seek)
-        static_cast<SeekBar *>(m_seek)->setSilenceRanges(ranges); // 进度条画静音色块
 }
 
 void VideoPlayerWidget::setBadgeText(const QString &text)
@@ -1887,6 +1894,18 @@ void VideoPlayerWidget::setBadgeToolTip(const QString &tip)
 {
     if (m_labelBadge)
         m_labelBadge->setToolTip(tip);
+}
+
+// 讲义页码浮层（右上角；空文本隐藏）：主窗口按 pdf_align 区间随播放位置注入
+void VideoPlayerWidget::setHandoutPageText(const QString &text)
+{
+    if (text.isEmpty()) {
+        m_labelHandoutPage->hide();
+        return;
+    }
+    m_labelHandoutPage->setText(text);
+    m_labelHandoutPage->show();
+    placeStageOverlays(m_stage);
 }
 
 void VideoPlayerWidget::setSubtitles(const QVector<Subtitle::Cue> &cues)
@@ -2059,7 +2078,7 @@ void VideoPlayerWidget::applySubtitleAt(qint64 positionMs)
         const int maxPx = (avail > 0) ? qMax(120, int(qMin(avail * 0.9, double(m_subFontPx) * 34)))
                                       : 760;
         const QFontMetrics fm = subFontMetrics(m_labelSubtitle->font(), m_subFontPx);
-        const auto hw = cueHtmlWrapped(cue.text, cue.keywords, m_highlightColor,
+        const auto hw = cueHtmlWrapped(cue.text, cue.translation, cue.keywords, m_highlightColor,
                                        m_highlightOn && !cue.keywords.isEmpty(), maxPx, fm);
         m_labelSubtitle->setTextFormat(Qt::RichText);
         m_labelSubtitle->setWordWrap(false); // 手动折行，避免 Qt 断行把行折得过碎
@@ -2134,6 +2153,13 @@ void VideoPlayerWidget::placeStageOverlays(QWidget *stage)
         m_labelBadge->adjustSize();
         m_labelBadge->move(margin, margin);
         m_labelBadge->raise();
+    }
+
+    // 讲义页码浮层贴右上角（与左上角徽章错开）
+    if (!m_labelHandoutPage->isHidden() && !m_labelHandoutPage->text().isEmpty()) {
+        m_labelHandoutPage->adjustSize();
+        m_labelHandoutPage->move(w - m_labelHandoutPage->width() - margin, margin);
+        m_labelHandoutPage->raise();
     }
 
     if (!m_labelSubtitle->isHidden() && !m_labelSubtitle->text().isEmpty()) {

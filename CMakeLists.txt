@@ -118,6 +118,8 @@ set(PROJECT_SOURCES
         src/subtitle/sensevoiceengine.h
         src/subtitle/textpolisher.cpp
         src/subtitle/textpolisher.h
+        src/subtitle/subtitletranslator.cpp
+        src/subtitle/subtitletranslator.h
         src/subtitle/asrengine.cpp
         src/subtitle/asrengine.h
         src/subtitle/subtitlestore.cpp

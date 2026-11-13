@@ -5,10 +5,7 @@
 #include "assistantdialog.h"
 #include "cardstore.h"
 #include "docexporter.h"
-#include "knowledgedocwidget.h"
-#include "knowledgehubwidget.h"
 #include "knowledgemapwidget.h"
-#include "knowledgepointspanel.h"
 #include "mindmap.h"
 #include "docassetstore.h"
 #include "mindmapstore.h"
@@ -20,23 +17,25 @@
 #include "livesubtitlecontroller.h"
 #include "logger.h"
 #include "obsidianexporter.h"
+#include "paperlibrarywidget.h"
+#include "pdfdocstore.h"
+#include "pdfviewerwindow.h"
 #include "processregistry.h"
 #include "protocollink.h"
 #include "qaagent.h"
-#include "silencedetector.h"
-#include "silencestore.h"
-#include "silencewidgets.h"
 #include "asrhelpers.h"
 #include "subtitlecache.h"
 #include "subtitleeditorwidget.h"
 #include "subtitlestore.h"
+#include "subtitletranslator.h" // 翻译字幕（双语）：available() 判定 + 入口守卫
 #include "taskmanager.h"
 #include "taskpanels.h"
 #include "exportdialog.h"
 #include "helpdialog.h"
 #include "historystore.h"
 #include "knowledgestore.h"
-#include "llamaserver.h"
+#include "documentstore.h"
+#include "knowledgelibrarywidget.h"
 #include "llmutils.h"
 #include "settingsdialog.h"
 #include "subtitlecoordinator.h"
@@ -45,7 +44,6 @@
 #include "theme.h"
 #include "videoenhancer.h"
 #include "videoPlayerWidget.h"
-#include "videosummarywidget.h"
 #include "asrengine.h"
 
 #include <QCloseEvent>
@@ -53,6 +51,8 @@
 #include <QDialog>
 #include <QScreen>
 #include <QDir>
+#include <QStandardPaths>
+#include <QStackedWidget>
 #include <QAction>
 #include <QActionGroup>
 #include <QDateTime>
@@ -97,7 +97,9 @@ namespace {
 // 答疑文本 → HTML：转义 + [时:分:秒] 链接化（与 AssistantDialog::linkifyTimestamps 同
 // 口径），且带画面的引用在其下方**就地**内嵌可点缩略图——提炼类回答呈现为
 // "一条文字 + 一张对应画面"。frames = 引用时刻ms → 缩略图路径。
-QString qaAnswerHtmlWithFrames(const QString &answer, const QHash<qint64, QString> &frames)
+// 讲义页码锚点 [页 N] 与时间戳正则互不重叠，随后统一交 LlmUtils::linkifyPageRefs。
+QString qaAnswerHtmlWithFrames(const QString &answer, const QHash<qint64, QString> &frames,
+                               const QStringList &handoutDocs)
 {
     const QString escaped = answer.toHtmlEscaped();
     QString out;
@@ -120,6 +122,7 @@ QString qaAnswerHtmlWithFrames(const QString &answer, const QHash<qint64, QStrin
         last = m.capturedEnd();
     }
     out += escaped.mid(last);
+    out = LlmUtils::linkifyPageRefs(out, handoutDocs);
     return out.replace(QLatin1Char('\n'), QStringLiteral("<br>"));
 }
 
@@ -133,6 +136,8 @@ void MainWindow::persistSummary(const QString &path, const QString &text)
     const QFileInfo fi(path);
     HistoryStore::instance().setSummaryText(path, text, fi.size(),
                                             fi.lastModified().toMSecsSinceEpoch());
+    // 双层架构：总结成稿同步 upsert 为知识文档（知识库可见；再生成=重跑总结任务）
+    DocumentStore::instance().refreshDerivedDocumentsFor(path);
 }
 
 bool MainWindow::loadCachedSummary(const QString &path, QString *out)
@@ -173,10 +178,14 @@ MainWindow::MainWindow(QWidget *parent)
     wireCourseSignals();
     wireSubtitleSignals();
     wireClipSignals();
-    wireSilenceSignals();
+    wireEnhanceSignals();
     wireTaskSignals();
     wireKnowledgeSignals();
     rebuildRecentMenu();
+
+    // 知识文档迁移：旧容器（总结/卡片/知识点/导图/关键画面/自测题）一次性收敛为
+    // documents 行（门控幂等；旧表保留为内部中间产物）。GUI 起来前跑，量小毫秒级
+    DocumentStore::instance().migrateLegacyIfNeeded();
 
     // 观看历史：播放位置节流落盘（1s），退出前再 flush 一次
     m_historySaveTimer = new QTimer(this);
@@ -217,10 +226,16 @@ void MainWindow::closeEvent(QCloseEvent *event)
         LlmUtils::cancelReply(m_assistChatReply);
         m_assistChatReply = nullptr;
     }
+    if (m_litChatReply) { // 文献点评/对比的在途流式一并中止
+        LlmUtils::cancelReply(m_litChatReply);
+        m_litChatReply = nullptr;
+    }
     if (m_agent)
         m_agent->cancel();
     if (m_assistQa)
         m_assistQa->stop();
+    if (m_litFinder)
+        m_litFinder->stop(); // 在途检索/下载中止（QSaveFile 半截自动放弃）
     // 先停节流 timer，避免销毁期间再触发访问半析构的播放器
     if (m_historySaveTimer)
         m_historySaveTimer->stop();
@@ -234,13 +249,12 @@ void MainWindow::closeEvent(QCloseEvent *event)
         m_playerWidget->shutdownPlayback();
     // 归还数据库连接给 Qt，避免退出清理阶段挂起
     HistoryStore::instance().shutdown();
-    // 杀掉校对中/待校对的 llama 进程与排队块（进程不在 ProcessRegistry 里，须显式停）
+    // 停掉校对中/待校对的排队块（本地 llama 通道已移除，此处只作废在途在线请求）
     if (m_subCoord)
         m_subCoord->shutdownPolish();
-    // 任务队列收尾：中止内容总结中/排队的 llama，标记剩余任务取消
+    // 任务队列收尾：中止内容总结中/排队的请求，标记剩余任务取消
     if (m_taskMgr)
         m_taskMgr->stopAll();
-    LlamaServer::instance().stop(); // 停常驻本地服务（下次启动再拉起）
     ProcessRegistry::killAll();
     QMainWindow::closeEvent(event);
 }
@@ -253,12 +267,48 @@ void MainWindow::showStatusMessage(const QString &message, int timeoutMs)
 void MainWindow::setupCentralLayout()
 {
     auto *central = new QWidget(this);
-    auto *rootLayout = new QHBoxLayout(central); // 水平：视频列(拉伸) + 右栏(固定贴合宽)
+    // 双层工作区（2026-11-13 用户定案）：外层=层切换条 + 层栈；
+    // 视频层页内部 = 原「水平：视频列 + 右栏」结构原样下沉（几何配合零改动）。
+    auto *outerLay = new QVBoxLayout(central);
+    outerLay->setContentsMargins(0, 0, 0, 0);
+    outerLay->setSpacing(0);
+
+    // ---- 层切换条：▶视频层 | 📄文献层（当前层高亮；Ctrl+Tab 互切）----
+    auto *switchBar = new QWidget(central);
+    auto *switchLay = new QHBoxLayout(switchBar);
+    switchLay->setContentsMargins(6, 4, 6, 4);
+    switchLay->setSpacing(6);
+    m_videoLayerBtn = new QToolButton(switchBar);
+    m_litLayerBtn = new QToolButton(switchBar);
+    for (auto *btn : std::initializer_list<QToolButton *>{ m_videoLayerBtn, m_litLayerBtn }) {
+        btn->setCheckable(true);
+        btn->setToolButtonStyle(Qt::ToolButtonTextOnly);
+        btn->setStyleSheet(QStringLiteral(
+            "QToolButton { border:1px solid #3a3a3a; border-radius:4px; padding:3px 14px;"
+            " color:#9E9E9E; background:transparent; }"
+            "QToolButton:checked { color:#E6B45A; border-color:#E6B45A;"
+            " background:rgba(230,180,90,12%); font-weight:600; }"));
+        switchLay->addWidget(btn);
+    }
+    m_videoLayerBtn->setText(QStringLiteral("▶ 视频层"));
+    m_litLayerBtn->setText(QStringLiteral("📄 文献层"));
+    m_videoLayerBtn->setChecked(true);
+    switchLay->addStretch();
+    outerLay->addWidget(switchBar);
+
+    m_layerStack = new QStackedWidget(central);
+    outerLay->addWidget(m_layerStack, 1);
+
+    auto *videoLayerPage = new QWidget(m_layerStack);
+    auto *rootLayout = new QHBoxLayout(videoLayerPage); // 水平：视频列(拉伸) + 右栏(固定贴合宽)
     rootLayout->setContentsMargins(0, 0, 0, 0);
     rootLayout->setSpacing(0);
 
     // 批量任务管理器：跨面板共享同一队列（GUI 线程调度，重活走后台线程）
     m_taskMgr = new TaskManager(this);
+    // 课程存在性回调：副本类产物（降噪/AI画质）完成落盘前校验，课程已被移除
+    // 就丢弃产物不写回（防迟到的完成事件把已删课程的副本重新写到磁盘）
+    m_taskMgr->setCourseContains([this](const QString &p) { return m_courseList->hasPath(p); });
 
     // 实时字幕控制器：B 站式"边看边出"——锚定播放头滚动识别，跳转即重锚
     m_liveSub = new LiveSubtitleController(this);
@@ -304,7 +354,7 @@ void MainWindow::setupCentralLayout()
     // 主区域：视频列（左，占满剩余宽度）+ 右侧面板标签区（右，固定自适应宽度）。
     // 右栏宽度恒等于标签贴合宽（panelFittedWidth 自动贴合内容），切换只做显示/隐藏——
     // 面板大小不因切换/窗口变化而改变，切换过程不出现黑条（旧分割器+宽度动画的顽疾）。
-    // 右栏标签顺序：课程/断点/静音/任务；知识中心独立成窗（工具栏「知识」弹出）；启动默认展开。
+    // 右栏标签顺序：课程/断点/任务；知识中心独立成窗（工具栏「知识」弹出）；启动默认展开。
     m_verticalSplit = new QSplitter(Qt::Vertical, central);
     m_verticalSplit->setChildrenCollapsible(false);
     rootLayout->addWidget(m_verticalSplit, 1);
@@ -332,7 +382,7 @@ void MainWindow::setupCentralLayout()
     m_rightTabs = new QTabWidget(central);
     m_rightTabs->setObjectName(QStringLiteral("rightPanel"));
 
-    // ---- 四页签（原形式）：课程 | 标签 | 静音 | 任务 ----
+    // ---- 三页签（原形式）：课程 | 标签 | 任务 ----
     QWidget *coursePage = new QWidget(m_rightTabs);
     auto *courseLay = new QVBoxLayout(coursePage);
     courseLay->setContentsMargins(4, 4, 4, 4);
@@ -342,21 +392,11 @@ void MainWindow::setupCentralLayout()
 
     m_clipMgr = new ClipManagerWidget(m_rightTabs);
     m_rightTabs->addTab(m_clipMgr, QStringLiteral("标签"));
-    m_silencePanel = new SilencePanelWidget(m_rightTabs);
-    m_rightTabs->addTab(m_silencePanel, QStringLiteral("静音"));
     m_taskQueuePanel = new TaskQueuePanel(m_taskMgr, m_rightTabs);
     m_rightTabs->addTab(m_taskQueuePanel, QStringLiteral("任务"));
 
-    // 知识内容区（AI 助手窗口右侧的常驻内容）：启动挂主窗口下隐藏，
-    // 首次 openAssistant 时装入助手右侧（子视图指针即刻可用）
-    m_hub = new KnowledgeHubWidget(this);
-    m_hub->hide();
-    m_summaryWidget = m_hub->summaryWidget();
-    m_docWidget = m_hub->docWidget();
-
-    // 知识点高级编辑面板：批量增删改入口（挂主窗口下隐藏，showPointsEditor 弹出）
-    m_pointsPanel = new KnowledgePointsPanel(this);
-    m_pointsPanel->hide();
+    // 知识区（双层架构 2026-11-13）：旧 hub（总览/知识文档/讲义页签）与卡片/知识点
+    // 面板整体移除——知识产物收敛为 documents 表，经知识库窗口与助手右侧实例展示。
 
     // ---- 右栏弹出/收回切换按钮：浮层细条，展开时紧贴面板左缘，收起时贴窗口右缘；
     // 与视频可视区等高（底边截止在进度条顶线）。展开态低调半透明，收起态显性化。
@@ -384,12 +424,50 @@ void MainWindow::setupCentralLayout()
     // "内框到竖条的距离"会变化（用户反馈；内距取 4px 与断点页一致）。从外部统一强设（页 widget 与
     // 其 layout 双设，无论 Qt 取哪个口径都一致）。知识中心已搬独立窗口，不在此列。
     const QMargins kPageMargins(4, 4, 4, 4);
-    for (QWidget *page : std::initializer_list<QWidget *>{
-             m_clipMgr, m_silencePanel, m_taskQueuePanel}) {
+    for (QWidget *page : std::initializer_list<QWidget *>{ m_clipMgr, m_taskQueuePanel }) {
         page->setContentsMargins(kPageMargins);
         if (page->layout())
             page->layout()->setContentsMargins(kPageMargins);
     }
+
+    // ---- 层栈装配：层0=视频层（原中央结构整页下沉）｜层1=文献层 ----
+    m_layerStack->addWidget(videoLayerPage);
+    m_paperLibrary = new PaperLibraryWidget(m_layerStack);
+    m_layerStack->addWidget(m_paperLibrary);
+    connect(m_videoLayerBtn, &QToolButton::clicked, this, [this] { switchWorkLayer(false); });
+    connect(m_litLayerBtn, &QToolButton::clicked, this, [this] { switchWorkLayer(true); });
+    connect(m_paperLibrary, &PaperLibraryWidget::seekRequested, this,
+            [this](qint64 ms) { m_playerWidget->seekToMs(ms); });
+    connect(m_paperLibrary, &PaperLibraryWidget::addPapersRequested, this, [this] {
+        // 全局添加：文件对话框 → 全局解析入队（path=arg=PDF，无视频绑定）
+        const QStringList files = QFileDialog::getOpenFileNames(
+            this, QStringLiteral("导入文献 PDF"), QString(),
+            QStringLiteral("PDF 文件 (*.pdf);;所有文件 (*)"));
+        if (files.isEmpty())
+            return;
+        int added = 0;
+        for (const QString &pdf : files)
+            added += enqueueTasks({ pdf }, TaskOp::ParsePdf, pdf, false,
+                                  QFileInfo(pdf).fileName());
+        showStatusMessage(added > 0 ? QStringLiteral("已导入 %1 份文献并加入解析队列").arg(added)
+                                    : QStringLiteral("文献已在解析队列中或已解析"),
+                          6000);
+    });
+    connect(m_paperLibrary, &PaperLibraryWidget::webSearchRequested, this,
+            [this] { openAssistant(); });
+    connect(m_paperLibrary, &PaperLibraryWidget::removePaperRequested, this,
+            [this](const QString &pdf) {
+                if (QMessageBox::question(
+                        this, QStringLiteral("移除文献"),
+                        QStringLiteral("从文献库移除「%1」并删除其解析数据？\n（文献文件本身不会被删除）")
+                            .arg(QFileInfo(pdf).fileName()),
+                        QMessageBox::Yes | QMessageBox::No,
+                        QMessageBox::No) != QMessageBox::Yes)
+                    return;
+                PdfDocStore::instance().removePdf(pdf);
+                Logger::instance().info(QStringLiteral("文献已从库中移除：%1").arg(pdf));
+            });
+    switchWorkLayer(false);
 
     setCentralWidget(central);
 
@@ -607,11 +685,15 @@ void MainWindow::buildMenus()
     // 字幕校对改为手动入口：识别完成后不再自动跑本地 1.5B 模型
     registerAction(QStringLiteral("tool.polish"),
                    toolMenu->addAction(QStringLiteral("AI 优化字幕（重新校对当前视频）")));
+    // 翻译字幕（双语，2026-11-13 自子项目移植）：入队 Translate 任务，译文回填字幕存储
+    registerAction(QStringLiteral("tool.translate"),
+                   toolMenu->addAction(QStringLiteral("翻译字幕（双语）")));
     registerAction(QStringLiteral("tool.detect"), toolMenu->addAction(QStringLiteral("检测标签")));
-    registerAction(QStringLiteral("tool.silence"), toolMenu->addAction(QStringLiteral("静音分析")));
     // 注：原「知识中心」菜单项已删——知识五视图并入「AI 助手」窗口（2026-10-07 用户定案取代）
     registerAction(QStringLiteral("tool.assistant"),
                    toolMenu->addAction(QStringLiteral("知识助手")));
+    registerAction(QStringLiteral("tool.library"),
+                   toolMenu->addAction(QStringLiteral("知识库")));
     // 右栏显示/隐藏：与右缘细条同一条管线（toggleRightPanel）；勾选态由其双向同步。
     // 收起后细条是唯一常驻入口——历史多次"找不到按钮"，菜单+快捷键是兜底入口
     auto *panelAct = toolMenu->addAction(QStringLiteral("显示/隐藏右侧栏"));
@@ -630,8 +712,6 @@ void MainWindow::buildMenus()
                    settingsMenu->addAction(QStringLiteral("模型与处理参数")));
     registerAction(QStringLiteral("settings.subtitle"),
                    settingsMenu->addAction(QStringLiteral("字幕样式")));
-    registerAction(QStringLiteral("settings.silence"),
-                   settingsMenu->addAction(QStringLiteral("静音检测")));
     registerAction(QStringLiteral("settings.denoise"),
                    settingsMenu->addAction(QStringLiteral("降噪")));
     registerAction(QStringLiteral("settings.enhance"),
@@ -652,7 +732,7 @@ void MainWindow::buildMenus()
             this, QStringLiteral("关于 知映"),
             QStringLiteral("<h3>知映 Knowledge Mapping</h3>"
                            "<p>版本 0.1（开发中）</p>"
-                           "<p>智能学习视频分析与复习工具：字幕生成 · 标签导航 · 画质增强 · 静音跳过</p>"
+                           "<p>智能学习视频分析与复习工具：字幕生成 · 标签导航 · 画质增强 · 知识助手</p>"
                            "<p>使用 Qt 6 + FFmpeg。</p>"));
     });
     registerAction(QStringLiteral("help.about"), aboutAct);
@@ -660,74 +740,113 @@ void MainWindow::buildMenus()
 
 void MainWindow::buildToolBar()
 {
-    auto *toolBar = addToolBar(QStringLiteral("主工具栏"));
-    toolBar->setObjectName(QStringLiteral("mainToolBar"));
-    toolBar->setMovable(false);
+    // 双层工具栏（类 Web：工具项随层切换整体替换，位置稳定不跳）：
+    //   ▶视频层工具栏 = 视频域专属（打开/画质/降噪/标签/导出）
+    //   📄文献层工具栏 = 文献域专属（添加PDF/联网检索/速读笔记/翻译本页）
+    // 公共区（知识助手/知识库）两条都带——跨层能力。
+    auto makeBar = [this](const QString &title, const QString &objectName) {
+        auto *bar = addToolBar(title);
+        bar->setObjectName(objectName);
+        bar->setMovable(false);
+        return bar;
+    };
+    m_videoToolBar = makeBar(QStringLiteral("视频工具栏"), QStringLiteral("videoToolBar"));
+    m_litToolBar = makeBar(QStringLiteral("文献工具栏"), QStringLiteral("litToolBar"));
 
-    // 导入区域（打开与批量导入合一的入口）
-    auto *openBtn = new QToolButton(toolBar);
+    auto textButton = [this](QToolBar *bar, const QString &text, const QString &tip,
+                             std::function<void()> onClick) {
+        auto *btn = new QToolButton(bar);
+        btn->setText(text);
+        btn->setToolTip(tip);
+        btn->setMinimumSize(80, 30);
+        btn->setToolButtonStyle(Qt::ToolButtonTextOnly);
+        connect(btn, &QToolButton::clicked, this, onClick);
+        bar->addWidget(btn);
+        return btn;
+    };
+
+    // ---- ▶ 视频层工具栏 ----
+    auto *openBtn = new QToolButton(m_videoToolBar);
     openBtn->setMinimumSize(90, 30);
     openBtn->setDefaultAction(action(QStringLiteral("file.open")));
-    toolBar->addWidget(openBtn);
+    m_videoToolBar->addWidget(openBtn);
+    m_videoToolBar->addSeparator();
 
-    toolBar->addSeparator();
-
-    // 处理开关（后续模块接真实逻辑；目前记录状态）
-    auto addToggle = [this, toolBar](const QString &name, const QString &text) {
+    auto addToggle = [this](const QString &name, const QString &text) {
         auto *act = new QAction(text, this);
         act->setObjectName(name);
         act->setCheckable(true);
         registerAction(name, act);
-        auto *btn = new QToolButton(toolBar);
-        btn->setDefaultAction(act);
-        btn->setToolButtonStyle(Qt::ToolButtonTextOnly);
-        toolBar->addWidget(btn);
         connect(act, &QAction::toggled, this, [text](bool on) {
-            Logger::instance().info(QStringLiteral("%1 开关：%2").arg(text, on ? QStringLiteral("ON") : QStringLiteral("OFF")));
+            Logger::instance().info(QStringLiteral("%1 开关：%2")
+                                        .arg(text, on ? QStringLiteral("ON")
+                                                      : QStringLiteral("OFF")));
         });
+        // 工具栏按钮在 buildToolBar 尾部统一挂（m_videoToolBar 可见性切换不影响 action）
         return act;
     };
-    addToggle(QStringLiteral("toggle.enhance"), QStringLiteral("画质增强"));
-    addToggle(QStringLiteral("toggle.denoise"), QStringLiteral("降噪"));
+    QAction *enhanceAct = addToggle(QStringLiteral("toggle.enhance"), QStringLiteral("画质增强"));
+    QAction *denoiseAct = addToggle(QStringLiteral("toggle.denoise"), QStringLiteral("降噪"));
+    for (QAction *act : { enhanceAct, denoiseAct }) {
+        auto *btn = new QToolButton(m_videoToolBar);
+        btn->setDefaultAction(act);
+        btn->setToolButtonStyle(Qt::ToolButtonTextOnly);
+        m_videoToolBar->addWidget(btn);
+    }
 
-    // 静音分析（用户定案：提为工具栏一级入口，放降噪旁边）
-    auto *silenceBtn = new QToolButton(toolBar);
-    silenceBtn->setText(QStringLiteral("静音分析"));
-    silenceBtn->setToolTip(QStringLiteral("分析当前视频的静音段（结果进右栏「静音」页，可开启自动跳过）"));
-    silenceBtn->setMinimumSize(80, 30);
-    silenceBtn->setToolButtonStyle(Qt::ToolButtonTextOnly);
-    silenceBtn->setDefaultAction(action(QStringLiteral("tool.silence")));
-    toolBar->addWidget(silenceBtn);
-
-    // 添加标签（手动断点独立入口；B 键与全屏加标记同走 addManualClip）
-    auto *addTagBtn = new QToolButton(toolBar);
+    auto *addTagBtn = new QToolButton(m_videoToolBar);
     addTagBtn->setText(QStringLiteral("添加标签"));
     addTagBtn->setToolTip(QStringLiteral("在当前播放时刻添加一个标签（快捷键 B），可写一句话说明"
                                          "为什么记它；进度条上出现同色标记"));
     addTagBtn->setMinimumSize(80, 30);
     addTagBtn->setToolButtonStyle(Qt::ToolButtonTextOnly);
     connect(addTagBtn, &QToolButton::clicked, this, &MainWindow::addManualClip);
-    toolBar->addWidget(addTagBtn);
+    m_videoToolBar->addWidget(addTagBtn);
+    m_videoToolBar->addSeparator();
 
-    toolBar->addSeparator();
-
-    // 知识助手合并单窗：左对话 + 右知识五视图（2026-10-17 用户定案，永远合并）
-    auto *aiBtn = new QToolButton(toolBar);
-    aiBtn->setText(QStringLiteral("知识助手"));
-    aiBtn->setToolTip(QStringLiteral("知识助手：左侧对话生成总结/卡片/导图、答疑、跳转；"
-                                     "右侧知识内容（总览/知识文档）"));
-    aiBtn->setMinimumSize(80, 30);
-    aiBtn->setToolButtonStyle(Qt::ToolButtonTextOnly);
-    toolBar->addWidget(aiBtn);
-    connect(aiBtn, &QToolButton::clicked, this, &MainWindow::openAssistant);
-
-    toolBar->addSeparator();
-
-    auto *exportBtn = new QToolButton(toolBar);
-    exportBtn->setText(QStringLiteral("导出"));
+    auto *exportBtn = new QToolButton(m_videoToolBar);
+    exportBtn->setText(QStringLiteral("导出视频"));
     exportBtn->setMinimumSize(80, 30);
     exportBtn->setDefaultAction(action(QStringLiteral("file.export")));
-    toolBar->addWidget(exportBtn);
+    m_videoToolBar->addWidget(exportBtn);
+
+    // ---- 📄 文献层工具栏 ----
+    textButton(m_litToolBar, QStringLiteral("添加 PDF"),
+               QStringLiteral("导入文献到全局文献库（自动解析入库）"),
+               [this] { emit m_paperLibrary->addPapersRequested(); });
+    textButton(m_litToolBar, QStringLiteral("🌐 联网检索"),
+               QStringLiteral("打开 AI 助手检索 arXiv / Semantic Scholar 文献"),
+               [this] { emit m_paperLibrary->webSearchRequested(); });
+    m_litToolBar->addSeparator();
+    textButton(m_litToolBar, QStringLiteral("速读笔记"),
+               QStringLiteral("对当前打开的文献生成结构化速读笔记（背景/方法/结果/结论）"),
+               [this] { dispatchPaperSummarize(); });
+    textButton(m_litToolBar, QStringLiteral("翻译本页"),
+               QStringLiteral("把当前阅读页翻译成中文，生成原文/译文对照文档"),
+               [this] { dispatchPaperTranslate(); });
+    m_litToolBar->addSeparator();
+
+    // ---- 公共区（两栏都带）：知识助手 / 知识库 ----
+    for (QToolBar *bar : { m_videoToolBar, m_litToolBar }) {
+        auto *aiBtn = new QToolButton(bar);
+        aiBtn->setText(QStringLiteral("知识助手"));
+        aiBtn->setToolTip(QStringLiteral("知识助手：对话（随所在层自动取材）+ 知识库"));
+        aiBtn->setMinimumSize(80, 30);
+        aiBtn->setToolButtonStyle(Qt::ToolButtonTextOnly);
+        connect(aiBtn, &QToolButton::clicked, this, &MainWindow::openAssistant);
+        bar->addWidget(aiBtn);
+
+        auto *libBtn = new QToolButton(bar);
+        libBtn->setText(QStringLiteral("知识库"));
+        libBtn->setToolTip(QStringLiteral("知识库：全部知识文档的列表与阅读"));
+        libBtn->setMinimumSize(80, 30);
+        libBtn->setToolButtonStyle(Qt::ToolButtonTextOnly);
+        connect(libBtn, &QToolButton::clicked, this, &MainWindow::openKnowledgeLibrary);
+        bar->addWidget(libBtn);
+    }
+
+    // 默认显视频层工具栏；层切换（switchWorkLayer）负责整体替换
+    m_litToolBar->hide();
 }
 
 void MainWindow::buildStatusBar()
@@ -781,8 +900,6 @@ void MainWindow::wireActions()
             [this]() { openSettings(SettingsDialog::PageGeneral); });
     connect(action(QStringLiteral("settings.subtitle")), &QAction::triggered, this,
             [this]() { openSettings(SettingsDialog::PageSubtitle); });
-    connect(action(QStringLiteral("settings.silence")), &QAction::triggered, this,
-            [this]() { openSettings(SettingsDialog::PageSilence); });
     connect(action(QStringLiteral("settings.denoise")), &QAction::triggered, this,
             [this]() { openSettings(SettingsDialog::PageDenoise); });
     connect(action(QStringLiteral("settings.enhance")), &QAction::triggered, this,
@@ -996,6 +1113,15 @@ void MainWindow::wireSubtitleSignals()
         }
         optimizeSubtitles({path});
     });
+    // 字幕面板上的「翻译字幕」：当前/面板所示视频入队 Translate 任务（双语）
+    connect(m_subtitleEditor, &SubtitleEditorWidget::translateRequested, this, [this]() {
+        const QString path = m_subtitleEditor->videoPath();
+        if (path.isEmpty()) {
+            statusBar()->showMessage(QStringLiteral("请先打开一个视频再翻译字幕"), 4000);
+            return;
+        }
+        translateSubtitles({path});
+    });
     // 关键词高亮：填了关键词即自动只给关键词着色（无开关），颜色取「设置→字体」的关键词颜色
 
     // 字幕面板开关：播放器控制栏「字幕面板」按钮（全屏左边）展开/收起字幕编辑器
@@ -1015,6 +1141,15 @@ void MainWindow::wireSubtitleSignals()
             return;
         }
         optimizeSubtitles({path});
+    });
+    // 工具菜单：翻译字幕（双语）——入队 Translate 任务（可反复重跑）
+    connect(action(QStringLiteral("tool.translate")), &QAction::triggered, this, [this]() {
+        const QString path = m_playerWidget->currentFilePath();
+        if (path.isEmpty()) {
+            statusBar()->showMessage(QStringLiteral("请先打开一个视频再翻译字幕"), 4000);
+            return;
+        }
+        translateSubtitles({path});
     });
 
     // 实时字幕：已识别片段写入存储后立即叠加到当前画面（B 站式边看边出），
@@ -1053,59 +1188,32 @@ void MainWindow::wireSubtitleSignals()
                     return;
                 // 换视频作废在途的对话嵌帧抓帧（旧帧不再补进新对话上下文）
                 ++m_assistFrameGen;
-                // 视频绑定统一走 hub（转发 总览/卡片/知识点 三个子视图；知识点面板
-                // 依赖此绑定，否则「新增知识点」永远禁用）
-                m_hub->setVideo(path, dur);
-                // 磁盘已有该视频的总结 → 直接回填，避免重复生成
-                QString cachedSummary;
-                if (loadCachedSummary(path, &cachedSummary))
-                    m_summaryWidget->presentResult(cachedSummary);
+                // 讲义对齐缓存重建（页码浮层数据源）+ 查看器/文献层回跳上下文跟随换片
+                refreshHandoutAlign();
+                if (m_pdfViewer && !m_pdfViewer->pdfPath().isEmpty())
+                    m_pdfViewer->setVideoContext(
+                        path, PdfDocStore::instance().alignFor(path, m_pdfViewer->pdfPath()));
+                if (m_paperLibrary && !m_paperLibrary->openPdfPath().isEmpty())
+                    m_paperLibrary->setAlignContext(
+                        path, m_paperLibrary->openPdfPath(),
+                        PdfDocStore::instance().alignFor(path, m_paperLibrary->openPdfPath()));
                 // 字幕决策（装载缓存/续接识别/补优化/无动作）全部在协调器内
                 m_subCoord->handleMediaLoaded(path, dur, m_pendingResumePos);
-                // 知识文档页跟随当前播放视频（导图弹窗实例同步）
+                // 知识地图弹窗实例跟随当前播放视频
                 if (m_mapDialogView)
                     m_mapDialogView->setCurrentVideo(path);
-                // 知识点高级编辑面板绑定当前播放视频（双击出处跳转/新增条目用）
-                m_pointsPanel->setVideo(path, dur);
                 // AI 助手对话窗顶部视频状态行跟随
                 updateAssistantVideoHeader();
             });
-
-    // 总览时间戳 → 播放器跳转（总览只显示当前播放视频，直接 seek）。
-    // 生成入口已收敛到 AI 助手对话（面板不放控件，用户定案）。
-    connect(m_summaryWidget, &VideoSummaryWidget::seekRequested, this,
-            [this](qint64 ms) { m_playerWidget->seekToMs(ms); });
 
     // 应用已保存的字幕文字颜色/字号/高亮色
     applySubtitleSettings();
     applyEnhanceSettings();
 }
 
-void MainWindow::wireSilenceSignals()
+void MainWindow::wireEnhanceSignals()
 {
-    connect(m_playerWidget, &VideoPlayerWidget::mediaLoaded, this,
-            [this](const QString &path, qint64) { syncSilenceFor(path); });
-
-    connect(m_silencePanel, &SilencePanelWidget::analyzeRequested, this,
-            [this](const QString &path) { startSilenceDetection(path); });
-    connect(m_silencePanel, &SilencePanelWidget::autoSkipToggled, this,
-            &MainWindow::onSilenceSkipToggle);
-    connect(m_silencePanel, &SilencePanelWidget::jumpRequested, this, &MainWindow::handleClipJump);
-    connect(m_silencePanel, &SilencePanelWidget::clearRequested, this, [this]() {
-        const QString path = m_playerWidget->currentFilePath();
-        if (!path.isEmpty()) {
-            SilenceStore::instance().clearRanges(path);
-            m_silencePanel->setAutoSkip(false);
-        }
-    });
-
-    connect(&SilenceStore::instance(), &SilenceStore::silenceChanged, this,
-            [this](const QString &path) {
-                if (path == m_playerWidget->currentFilePath())
-                    updatePlayerSilenceRegions(path);
-            });
-
-    // 增强/降噪/去静音/断点 开关（工具栏唯一入口，菜单不再重复放“画质增强”）
+    // 增强/降噪开关（工具栏唯一入口）
     connect(action(QStringLiteral("toggle.enhance")), &QAction::toggled, this, [this](bool on) {
         m_playerWidget->setEnhanceEnabled(on);
         updateStatusBadge();
@@ -1136,16 +1244,6 @@ void MainWindow::wireSilenceSignals()
                 Logger::instance().info(QStringLiteral("已加入队列生成降噪音频：%1")
                                             .arg(QFileInfo(path).fileName()));
             });
-    // 「智能去静音」工具栏开关已删除：自动跳过静音统一由「静音分析」页的开关控制
-    // 工具菜单：静音分析（对当前视频）
-    connect(action(QStringLiteral("tool.silence")), &QAction::triggered, this, [this]() {
-        const QString p = m_playerWidget->currentFilePath();
-        if (p.isEmpty()) {
-            statusBar()->showMessage(QStringLiteral("请先打开一个视频再分析静音"), 4000);
-            return;
-        }
-        startSilenceDetection(p);
-    });
 
     updateStatusBadge();
 }
@@ -1163,72 +1261,37 @@ void MainWindow::wireTaskSignals()
         if (running)
             showStatusMessage(QStringLiteral("批量任务执行中…可在任务队列取消"), 5000);
     });
-    // 队列结构变化（移除任务/清空）→ 若当前视频已无排队/进行中的总结任务则恢复按钮
-    connect(m_taskMgr, &TaskManager::tasksChanged, this, [this]() {
-        if (!m_summaryWidget)
-            return;
-        bool active = false;
-        for (const TaskItem &t : m_taskMgr->tasks())
-            if (t.op == TaskOp::Summary && t.path == m_summaryWidget->videoPath()
-                && (t.state == TaskState::Queued || t.state == TaskState::Running)) {
-                active = true;
-                break;
-            }
-        if (!active)
-            m_summaryWidget->setGenerating(false, QString());
-    });
-    // 总结任务进度变化 → 同步内容总结面板的状态文字/按钮（排队中→等待字幕→生成中）
-    connect(m_taskMgr, &TaskManager::taskChanged, this, [this](int id) {
-        if (!m_summaryWidget)
-            return;
-        for (const TaskItem &t : m_taskMgr->tasks()) {
-            if (t.id != id)
-                continue;
-            if (t.op == TaskOp::Summary && t.path == m_summaryWidget->videoPath()) {
-                if (t.state == TaskState::Queued || t.state == TaskState::Running)
-                    m_summaryWidget->setGenerating(true, t.info);
-                else
-                    m_summaryWidget->setGenerating(false, QString());
-            }
-            break;
-        }
-    });
-    // 总结流式增量 → 边收边显示（切走了的视频不打扰面板；面板自身再做节流与滚动保持）
-    connect(m_taskMgr, &TaskManager::summaryPartial, this,
-            [this](const QString &path, const QString &markdown) {
-                if (m_summaryWidget && path == m_summaryWidget->videoPath())
-                    m_summaryWidget->presentPartial(markdown);
-            });
+    // 总结流式增量在对话可见性之外的落点已收敛为知识文档（persistSummary 钩子 upsert）；
+    // 面板态的状态同步（排队/生成中）随总览面板移除而不再需要。
 }
 
-// 知识内容（AI 助手窗口右侧）：知识文档页 + 知识点高级编辑弹窗 ↔ 播放器/队列/导出。
-// （原卡片面板的生成/导出/答疑入口已收敛：生成走文档页按钮与对话，答疑在助手对话列，
-//   卡片/知识点数据照常由云端任务写入各 Store，文档页经 changed 信号自动刷新。）
+// 知识内容（双层架构）：知识库（documents）+ 文献层 ↔ 播放器/队列/导出。
 void MainWindow::wireKnowledgeSignals()
 {
-    // ---- 知识文档页 ----
-    // 文档内 [MM:SS] 时间戳点击 → 播放器跳转
-    connect(m_docWidget, &KnowledgeDocWidget::seekRequested, this,
-            [this](qint64 ms) { m_playerWidget->seekToMs(ms); });
-    // 文档内 zhiying:// 链接（导出同款协议）→ 复用协议跳转解析（支持跨视频）
-    connect(m_docWidget, &KnowledgeDocWidget::linkActivated, this,
-            [this](const QString &url) { openJumpUrl(url); });
-    // 「生成/更新文档」→ 检查缺失材料按需入队（enqueueKnowledgeDoc）
-    connect(m_docWidget, &KnowledgeDocWidget::generateRequested, this,
-            &MainWindow::enqueueKnowledgeDoc);
-    connect(m_docWidget, &KnowledgeDocWidget::mindMapRequested, this, &MainWindow::showMapDialog);
-    connect(m_docWidget, &KnowledgeDocWidget::advancedEditRequested, this,
-            &MainWindow::showPointsEditor);
-    // 「导出 .md」= 整合文档（单文件 Markdown）；「笔记库」= Markdown 笔记库增量同步
-    connect(m_docWidget, &KnowledgeDocWidget::exportDocRequested, this,
-            [this](const QString &path) { exportMergedDocument(path); });
-    connect(m_docWidget, &KnowledgeDocWidget::exportObsidianRequested, this,
-            [this](const QString &path) { exportCardsToObsidian(path); });
+    // ---- 讲义/论文对齐联动（对齐变化 → 页码浮层缓存与查看器/文献层回跳上下文跟随）----
+    connect(&PdfDocStore::instance(), &PdfDocStore::changed, this, [this](const QString &video) {
+        if (video == m_playerWidget->currentFilePath()) {
+            refreshHandoutAlign();
+            if (m_pdfViewer && !m_pdfViewer->pdfPath().isEmpty())
+                m_pdfViewer->setVideoContext(
+                    video, PdfDocStore::instance().alignFor(video, m_pdfViewer->pdfPath()));
+            if (m_paperLibrary && !m_paperLibrary->openPdfPath().isEmpty())
+                m_paperLibrary->setAlignContext(
+                    video, m_paperLibrary->openPdfPath(),
+                    PdfDocStore::instance().alignFor(video, m_paperLibrary->openPdfPath()));
+        }
+    });
 
-    // ---- 知识点高级编辑弹窗 ----
-    // 双击出处时间/右键「跳转到该出处」→ 播放器 seek（面板只绑定当前播放视频）
-    connect(m_pointsPanel, &KnowledgePointsPanel::seekRequested, this,
-            [this](qint64 ms) { m_playerWidget->seekToMs(ms); });
+    // ---- 播放位置 → 讲义页码浮层（500ms 节流信号；命中对齐区间显示"📄 第 N 页"）----
+    connect(m_playerWidget, &VideoPlayerWidget::positionMsChanged, this, [this](qint64 ms) {
+        for (const PdfAlignRange &r : m_activeAlign) {
+            if (ms >= r.startMs && ms <= r.endMs) {
+                m_playerWidget->setHandoutPageText(QStringLiteral("📄 第 %1 页").arg(r.page));
+                return;
+            }
+        }
+        m_playerWidget->setHandoutPageText(QString());
+    });
 
     refreshKnowledgeMap(); // 启动先铺一次（导图弹窗懒创建，此处空跑无害）
 }
@@ -1239,11 +1302,13 @@ bool MainWindow::hasActiveTaskFor(const QString &path) const
         return false;
     for (const TaskItem &t : m_taskMgr->tasks()) {
         // 实时字幕监视行、内容总结、AI 自动断点、知识点抽取、知识卡片、思维导图（只读型
-        // 操作）、降噪音频、AI画质副本（生成期间必须能切回该视频看效果）不参与播放互斥
+        // 操作）、降噪音频、AI画质副本（生成期间必须能切回该视频看效果）、优化字幕
+        // （只改字幕文本，当前片直跑路径本就是边播边校）不参与播放互斥
         if (t.live || t.op == TaskOp::Summary || t.op == TaskOp::AiClip
             || t.op == TaskOp::Knowledge || t.op == TaskOp::Cards || t.op == TaskOp::Denoise
             || t.op == TaskOp::MindMap || t.op == TaskOp::Keyframes
-            || t.op == TaskOp::Quiz || t.op == TaskOp::Remaster)
+            || t.op == TaskOp::Quiz || t.op == TaskOp::Remaster || t.op == TaskOp::Polish
+            || t.op == TaskOp::Translate)
             continue;
         if (t.path == path
             && (t.state == TaskState::Queued || t.state == TaskState::Running))
@@ -1350,26 +1415,33 @@ void MainWindow::onBatchTaskCompleted(int id, const QString &path, TaskOp op, bo
                                     .arg(name, message));
         return;
     }
-    if (op == TaskOp::Summary) {
-        // 内容总结结果回填（可能已切走视频：path 对上才渲染，否则仅恢复按钮）
-        const bool isTarget = path == m_summaryWidget->videoPath();
+    if (op == TaskOp::ParsePdf) {
+        // 讲义解析完成：状态栏提示 + 日志（讲义面板由 PdfDocStore::pdfChanged 自动刷新，
+        // 对齐已在任务内自动跑过；页码浮层缓存随之重建）
         if (ok) {
-            persistSummary(path, resultText); // 总结成稿落库，下次打开直接回填
-            if (isTarget)
-                m_summaryWidget->presentResult(resultText);
-            else
-                m_summaryWidget->setGenerating(false, QString());
-            if (m_docWidget && path == m_docWidget->videoPath())
-                m_docWidget->refresh(); // 总结是知识文档第一节，成稿后同步刷新
+            showStatusMessage(QStringLiteral("讲义解析完成：%1").arg(message), 5000);
+            refreshHandoutAlign();
+            if (m_pdfViewer && !m_pdfViewer->pdfPath().isEmpty()
+                && path == m_playerWidget->currentFilePath())
+                m_pdfViewer->setVideoContext(
+                    path, PdfDocStore::instance().alignFor(path, m_pdfViewer->pdfPath()));
+        } else {
+            showStatusMessage(QStringLiteral("讲义解析失败：%1").arg(message), 8000);
+        }
+        Logger::instance().info(QStringLiteral("解析 PDF%1：%2 — %3")
+                                    .arg(ok ? QStringLiteral("完成") : QStringLiteral("失败"))
+                                    .arg(name, message));
+        return;
+    }
+    if (op == TaskOp::Summary) {
+        // 内容总结成稿：persistSummary 钩子已同步 upsert 知识文档（知识库自动刷新）
+        if (ok) {
+            persistSummary(path, resultText);
             // 知识地图自动链①：总结成稿 → 若未配 Key 则跳过；静默入队「抽取知识点」
             // （其完成后再接②「生成思维导图」）。Knowledge 可重跑（整批替换语义）：
             // 总结重生成后旧知识点过时，重跑即刷新
             if (aiClipAvailable() && m_courseList->hasPath(path))
                 enqueueTasks({path}, TaskOp::Knowledge, QString(), true);
-        } else if (isTarget) {
-            m_summaryWidget->presentError(message);
-        } else {
-            m_summaryWidget->setGenerating(false, QString());
         }
         Logger::instance().info(
             QStringLiteral("内容总结%1：%2 — %3").arg(ok ? "完成" : "失败").arg(name).arg(message));
@@ -1379,14 +1451,9 @@ void MainWindow::onBatchTaskCompleted(int id, const QString &path, TaskOp op, bo
         Logger::instance().warn(
             QStringLiteral("批量%1失败：%2 — %3").arg(taskOpName(op)).arg(name).arg(message));
         showStatusMessage(QStringLiteral("批量%1失败：%2").arg(taskOpName(op)).arg(name), 5000);
-        // 静音分析失败/被取消：撤回“完成后自动开启跳过”的挂起状态
-        if (op == TaskOp::Silence && m_autoSkipPending) {
-            m_autoSkipPending = false;
-            revertSmartSilenceToggle();
-        }
         return;
     }
-    // 字幕/断点/静音写的是各自的存储；若是当前播放的视频，字幕还需手动同步到视图
+    // 字幕/断点写的是各自的存储；若是当前播放的视频，字幕还需手动同步到视图
     const bool isCurrent = path == m_playerWidget->currentFilePath();
     if (op == TaskOp::Subtitle && isCurrent)
         syncSubtitlesFor(path);
@@ -1410,6 +1477,10 @@ void MainWindow::onBatchTaskCompleted(int id, const QString &path, TaskOp op, bo
             persistSubtitles(path);
         else
             SubtitleStore::instance().removeCues(path);
+        // 自动翻译（默认关）：批量识别完成即按设置入队翻译（双语）
+        if (AppSettings::translateAutoAfterRecognize() && m_courseList->hasPath(path)
+            && SubtitleTranslator::available())
+            enqueueTasks({path}, TaskOp::Translate, QString(), true);
     }
     // 队列优化任务完成 = 识别+优化都完毕 → 标记“已保存/已校对”并固化成稿
     if (ok && op == TaskOp::Polish) {
@@ -1419,7 +1490,25 @@ void MainWindow::onBatchTaskCompleted(int id, const QString &path, TaskOp op, bo
         persistSubtitles(path);
         if (path == m_playerWidget->currentFilePath())
             syncSubtitlesFor(path); // 校对文本已写回存储，同步当前画面/编辑器
+        // 自动翻译（默认关）：文本已校对定型 → 旧译文过时，按设置自动重翻
+        if (AppSettings::translateAutoAfterRecognize() && m_courseList->hasPath(path)
+            && SubtitleTranslator::available())
+            enqueueTasks({path}, TaskOp::Translate, QString(), true);
     }
+    // 翻译任务完成：译文已在任务收尾写回存储 → 固化成稿（含 tr）+ 同步画面/编辑器
+    if (ok && op == TaskOp::Translate) {
+        if (m_courseList->hasPath(path))
+            persistSubtitles(path);
+        if (path == m_playerWidget->currentFilePath())
+            syncSubtitlesFor(path);
+        Logger::instance().info(
+            QStringLiteral("翻译字幕完成：%1 — %2").arg(name, message));
+    }
+    // 双层架构：知识类任务产物（卡片/知识点/导图/关键画面/自测题）完成即刷新对应
+    // 知识文档（DocumentStore 按 store 内当前状态组装 upsert；知识库自动收到 changed）
+    if (ok && (op == TaskOp::Cards || op == TaskOp::Knowledge || op == TaskOp::MindMap
+               || op == TaskOp::Keyframes || op == TaskOp::Quiz))
+        DocumentStore::instance().refreshDerivedDocumentsFor(path);
     // 知识卡片生成完成：开着"自动导出"则直接同步到 Obsidian（手动导出经面板按钮）
     if (ok && op == TaskOp::Cards && AppSettings::autoExportCards())
         exportCardsToObsidian(path);
@@ -1436,23 +1525,6 @@ void MainWindow::onBatchTaskCompleted(int id, const QString &path, TaskOp op, bo
         }
         if (!mindMapQueued)
             enqueueTasks({path}, TaskOp::MindMap, QString(), true);
-    }
-    // 静音分析完成：联动“因开启自动去静音而触发的分析”，结果就绪后自动启用跳过
-    if (ok && op == TaskOp::Silence && m_autoSkipPending) {
-        m_autoSkipPending = false;
-        const QVector<SilenceRange> rs = SilenceStore::instance().ranges(path);
-        if (isCurrent && !rs.isEmpty()) {
-            m_playerWidget->setSilenceSkipEnabled(true);
-            updatePlayerSilenceRegions(path);
-            showStatusMessage(QStringLiteral("静音分析完成，已自动开启跳过：%1 段").arg(rs.size()),
-                              6000);
-        } else {
-            // 未检出静音，或完成前已切换视频：退回关闭
-            revertSmartSilenceToggle();
-            showStatusMessage(rs.isEmpty() ? QStringLiteral("未检测到明显静音段，自动去静音未开启")
-                                           : QStringLiteral("当前播放的视频已变化，自动去静音未开启"),
-                              5000);
-        }
     }
     Logger::instance().info(
         QStringLiteral("批量%1完成：%2 — %3").arg(taskOpName(op)).arg(name).arg(message));
@@ -1533,7 +1605,7 @@ void MainWindow::openSettings(SettingsDialog::Page page)
     dlg.setEnhancePreviewSourceProvider([this]() { return m_playerWidget->lastRawFrame(); });
     dlg.setAgentOptionsProvider([this]() { return m_playerWidget->enhanceAgentOptions(); });
     connect(&dlg, &SettingsDialog::settingsApplied, this, [this, &dlg]() {
-        // 新设置(字幕颜色/字号、静音阈值、画质增强各段等)立即生效
+        // 新设置(字幕颜色/字号、画质增强各段等)立即生效
         applySubtitleSettings();
         // 用户动过画质滑杆 → 本次保存携带微调偏移（AI 冻结基调+偏移）；记录各段触摸标记
         m_pendingEnhanceOffsets = dlg.userTouchedStages();
@@ -1590,101 +1662,6 @@ void MainWindow::openHelp()
     dlg.exec();
 }
 
-void MainWindow::syncSilenceFor(const QString &path)
-{
-    m_silencePanel->setVideoPath(path);
-    updatePlayerSilenceRegions(path);
-}
-
-void MainWindow::updatePlayerSilenceRegions(const QString &path)
-{
-    if (path != m_playerWidget->currentFilePath())
-        return;
-    QVector<QPair<qint64, qint64>> regions;
-    const QVector<SilenceRange> ranges = SilenceStore::instance().ranges(path);
-    regions.reserve(ranges.size());
-    for (const SilenceRange &r : ranges)
-        regions << qMakePair(r.start, r.end);
-    m_playerWidget->setSilenceRegions(regions);
-}
-
-void MainWindow::startSilenceDetection(const QString &path)
-{
-    if (path.isEmpty()) {
-        showStatusMessage(QStringLiteral("请先打开一个视频再分析静音"));
-        return;
-    }
-    const QString ff = MediaUtils::findFfmpeg();
-    if (ff.isEmpty()) {
-        showStatusMessage(QStringLiteral("未找到 ffmpeg，请在设置中配置 ffmpeg 路径"), 6000);
-        Logger::instance().error(QStringLiteral("静音分析需要 ffmpeg，但未找到"));
-        return;
-    }
-    // 一律走任务队列（同一时刻至多一个任务，可拖拽调优先级、可单独取消）
-    if (m_taskMgr) {
-        enqueueTasks({path}, TaskOp::Silence, QString(), false, QFileInfo(path).fileName());
-        Logger::instance().info(QStringLiteral("静音分析入队：%1")
-                                    .arg(QFileInfo(path).fileName()));
-    }
-}
-
-void MainWindow::onSilenceSkipToggle(bool on)
-{
-    const QString path = m_playerWidget->currentFilePath();
-    if (!on) {
-        m_autoSkipPending = false;
-        m_playerWidget->setSilenceSkipEnabled(false);
-        updateStatusBadge();
-        return;
-    }
-    if (path.isEmpty()) {
-        showStatusMessage(QStringLiteral("请先打开一个视频再开启自动去静音"), 5000);
-        revertSmartSilenceToggle();
-        updateStatusBadge();
-        return;
-    }
-    // 已有分析结果：直接启用自动跳过
-    if (SilenceStore::instance().hasRanges(path)) {
-        m_autoSkipPending = false;
-        m_playerWidget->setSilenceSkipEnabled(true);
-        updatePlayerSilenceRegions(path);
-        Logger::instance().info(QStringLiteral("已开启智能去静音：%1").arg(QFileInfo(path).fileName()));
-        updateStatusBadge();
-        return;
-    }
-    // 没有结果：自动分析当前视频，完成后再开启（保持开关为开）
-    if (MediaUtils::findFfmpeg().isEmpty()) {
-        showStatusMessage(QStringLiteral("未找到 ffmpeg，请在设置中配置后再开启自动去静音"), 6000);
-        revertSmartSilenceToggle();
-        updateStatusBadge();
-        return;
-    }
-    // 已有静音分析任务排队/执行中：复用它结束后的结果
-    if (m_taskMgr) {
-        bool pending = false;
-        for (const TaskItem &t : m_taskMgr->tasks()) {
-            if (t.path == path && t.op == TaskOp::Silence
-                && (t.state == TaskState::Queued || t.state == TaskState::Running)) {
-                pending = true;
-                break;
-            }
-        }
-        if (pending) {
-            m_autoSkipPending = true;
-            showStatusMessage(QStringLiteral("静音分析进行中，完成后将自动开启跳过"), 5000);
-            updateStatusBadge();
-            return;
-        }
-    }
-    m_autoSkipPending = true;
-    startSilenceDetection(path);
-    updateStatusBadge();
-}
-
-void MainWindow::revertSmartSilenceToggle()
-{
-    m_silencePanel->setAutoSkip(false);
-}
 
 void MainWindow::updateStatusBadge()
 {
@@ -1746,6 +1723,8 @@ void MainWindow::wireClipSignals()
             &MainWindow::onSceneClipCandidate);
 
     // 菜单/工具栏
+    connect(action(QStringLiteral("tool.library")), &QAction::triggered, this,
+            &MainWindow::openKnowledgeLibrary);
     connect(action(QStringLiteral("tool.detect")), &QAction::triggered, this,
             [this]() { detectClipKeywords(QString()); });
     connect(action(QStringLiteral("play.prevClip")), &QAction::triggered, this,
@@ -2265,6 +2244,33 @@ void MainWindow::onSubtitleToggleRequested(bool enabled)
     }
 }
 
+// 手动「翻译字幕」（双语）入口（工具菜单 / 字幕面板按钮 / 课程列表右键）。
+// 一律入队 TaskOp::Translate（可反复重跑）；译文由任务收尾按条写回字幕存储，
+// 完成后经 onBatchTaskCompleted 固化成稿并同步画面。设置→通用 可开「识别完成后自动翻译」。
+void MainWindow::translateSubtitles(const QStringList &paths)
+{
+    if (!m_taskMgr) {
+        statusBar()->showMessage(QStringLiteral("任务队列不可用"), 4000);
+        return;
+    }
+    if (paths.isEmpty()) {
+        statusBar()->showMessage(QStringLiteral("请先选择要翻译字幕的视频"), 4000);
+        return;
+    }
+    if (!SubtitleTranslator::available()) {
+        statusBar()->showMessage(
+            QStringLiteral("翻译不可用：请先在 设置→在线 API 填入 API Key（GLM-4-Flash 免费注册即得）"),
+            8000);
+        return;
+    }
+    const int added = enqueueTasks(paths, TaskOp::Translate);
+    if (added > 0)
+        statusBar()->showMessage(
+            QStringLiteral("已加入 %1 个翻译字幕任务（进度见底部任务队列）").arg(added), 5000);
+    else
+        statusBar()->showMessage(QStringLiteral("翻译任务已在队列中，等待执行"), 4000);
+}
+
 // 手动「AI 优化字幕」入口（工具菜单 / 课程列表右键）。
 // 识别完成后不再自动校对，用户在这里显式触发：
 //   · 当前播放视频 → 直接交给协调器（画面里可见“AI 优化字幕（n/N 块）”监视行）；
@@ -2386,9 +2392,15 @@ void MainWindow::purgeVideoData(const QString &path)
 
     m_courseList->removePath(path); // 课程列表项本身
 
+    // 双层架构：该视频的知识文档（总结/卡片/问答笔记…source_path=此视频）随课程
+    // 移除一并清除（文献层全局解析页保留——文献是独立资产，见 PdfDocStore 语义）
+    for (const KnowledgeDocument &d : DocumentStore::instance().allDocuments())
+        if (d.sourcePath == path)
+            DocumentStore::instance().removeDocument(d.id);
+
     // 实时识别（队列里未完成的实时行会随之移除）与队列任务：
     // 排队的直接移除；总结/AI 类运行中的会停掉对应 LLM 进程；
-    // 批量字幕/断点/静音运行中不可移除，其完成回调里的归属守卫会丢弃结果。
+    // 批量字幕/断点运行中不可移除，其完成回调里的归属守卫会丢弃结果。
     if (m_taskMgr) {
         QList<int> ids;
         for (const TaskItem &t : m_taskMgr->tasks())
@@ -2409,10 +2421,10 @@ void MainWindow::purgeVideoData(const QString &path)
     KnowledgeStore::instance().removeFor(path);   // 该视频抽出的知识点（跨视频检索索引）
     MindMapStore::instance().removeFor(path);     // 该视频的 AI 思维导图缓存
     DocAssetStore::instance().removeFor(path);    // 关键画面记录 + 自测题
+    PdfDocStore::instance().removeForVideo(path); // 讲义关联+对齐（不再被引用的 PDF 解析页随之清除）
     ObsidianExport::purgeFiles(path); // 该视频导出到 Obsidian 的笔记与总览（须在删卡片前读导出清单）
     CardStore::instance().removeFor(path);        // 该视频的知识卡片+导出清单+OCR 缓存
     QDir(FrameGrabber::thumbDirFor(path)).removeRecursively(); // 断点帧缩略图缓存（磁盘）
-    SilenceStore::instance().clearRanges(path);
     HistoryStore::instance().removeRecord(path); // 观看历史（续播位置/播放次数）
     AsrHelpers::removeCachedWav(path);           // 整片识别用的音频缓存
     m_playerWidget->removeDenoiseCopy(path);     // 音频降噪副本
@@ -2427,13 +2439,7 @@ void MainWindow::purgeVideoData(const QString &path)
     }
 
     // 正在展示该视频的面板跟着清空（只清真的在显示它的：删视频 B 不得清掉
-    // 正在看视频 A 的面板——此前 doc/points 两处无守卫，删 B 面板 A 被清空）
-    if (m_summaryWidget->videoPath() == path)
-        m_summaryWidget->setVideo(QString(), 0);
-    if (m_docWidget->videoPath() == path)
-        m_docWidget->setVideo(QString());
-    if (m_pointsPanel->videoPath() == path)
-        m_pointsPanel->setVideo(QString(), 0);
+    // 正在看视频 A 的面板）
     if (m_subtitleEditor->videoPath() == path)
         m_subtitleEditor->setVideo(QString());
 
@@ -2441,12 +2447,131 @@ void MainWindow::purgeVideoData(const QString &path)
     if (path == m_playerWidget->currentFilePath()) {
         m_playerWidget->clearSubtitles();
         m_playerWidget->setClipMarkers({});
-        m_playerWidget->setSilenceSkipEnabled(false);
-        m_silencePanel->setAutoSkip(false);
+        m_playerWidget->setHandoutPageText(QString()); // 讲义页码浮层（关联已清）
         updateStatusBadge();
+        refreshHandoutAlign(); // 对齐缓存随之清空（无关联 → 空表）
     }
-    Logger::instance().info(QStringLiteral("已清理视频相关数据（字幕/断点/静音/历史/缓存）：%1")
+    Logger::instance().info(QStringLiteral("已清理视频相关数据（字幕/断点/历史/缓存）：%1")
                                 .arg(name));
+}
+
+// ---- 讲义/论文（PDF 解析入库 + 对齐 + 查看器 + 页码锚点闭环）----
+
+// 「关联讲义/论文 PDF…」：选文件（可多选）→ 写关联 → 每份入队「解析 PDF」任务。
+// 解析完成的进度/结果全在任务队列；讲义面板经 PdfDocStore 信号自动刷新。
+void MainWindow::linkHandoutPdf(const QString &videoPath)
+{
+    if (videoPath.isEmpty())
+        return;
+    const QStringList files = QFileDialog::getOpenFileNames(
+        this, QStringLiteral("选择讲义/论文 PDF"),
+        QFileInfo(videoPath).absolutePath(),
+        QStringLiteral("PDF 文件 (*.pdf);;所有文件 (*)"));
+    if (files.isEmpty())
+        return;
+    int added = 0;
+    for (const QString &pdf : files) {
+        PdfDocStore::instance().link(videoPath, pdf);
+        added += enqueueTasks({ videoPath }, TaskOp::ParsePdf, pdf, true,
+                              QFileInfo(pdf).fileName());
+    }
+    showStatusMessage(added > 0
+                          ? QStringLiteral("已关联 %1 份 PDF 并加入解析队列").arg(added)
+                          : QStringLiteral("PDF 已关联（解析任务已在队列中或已完成）"),
+                      6000);
+    Logger::instance().info(QStringLiteral("关联讲义/论文：%1 ← %2 份 PDF")
+                                .arg(QFileInfo(videoPath).fileName())
+                                .arg(files.size()));
+}
+
+// 答疑成稿统一链接化：时间戳 + 讲义页码 [页 N]（候选表=当前播放视频关联的讲义）。
+// 页码锚点实现收敛在 LlmUtils::linkifyPageRefs 一处；各成稿路径（回执/闲聊/答疑嵌帧）共用
+QString MainWindow::linkifyAnswer(const QString &plain) const
+{
+    const QString video = m_playerWidget->currentFilePath();
+    const QStringList docs =
+        video.isEmpty() ? QStringList() : PdfDocStore::instance().pdfsForVideo(video);
+    return AssistantDialog::linkifyAll(plain, docs);
+}
+
+// 页码锚点被点（docList=候选 PDF 表 '|' 分隔）：单份直接开；多份挑页 N 有文字的那份，
+// 仍歧义则弹选择菜单。定位后把该 PDF 的对齐区间喂给查看器（回跳 chip 用）。
+void MainWindow::openPdfPageAt(const QString &docList, int page)
+{
+    const QStringList docs = docList.split(QLatin1Char('|'), Qt::SkipEmptyParts);
+    if (docs.isEmpty() || page <= 0)
+        return;
+    QString target;
+    QStringList existing;
+    for (const QString &d : docs) {
+        if (!QFileInfo::exists(d))
+            continue;
+        existing << d;
+        if (target.isEmpty()) {
+            for (const PdfPageText &p : PdfDocStore::instance().pagesFor(d)) {
+                if (p.page == page && !p.text.trimmed().isEmpty()) {
+                    target = d; // 页 N 有文字的那份优先（答案引用来源的可能性最大）
+                    break;
+                }
+            }
+        }
+    }
+    if (existing.isEmpty()) {
+        showStatusMessage(QStringLiteral("PDF 文件已不存在（可能被移动/删除）"), 5000);
+        return;
+    }
+    if (target.isEmpty())
+        target = existing.first();
+    if (existing.size() > 1 && !PdfDocStore::instance().pagesFor(target).isEmpty()) {
+        // 页 N 有文字的唯一性检查：多份都存在时弹菜单让用户挑
+        QStringList withPage;
+        for (const QString &d : existing) {
+            for (const PdfPageText &p : PdfDocStore::instance().pagesFor(d))
+                if (p.page == page) {
+                    withPage << d;
+                    break;
+                }
+        }
+        if (withPage.size() > 1) {
+            QMenu menu(this);
+            for (const QString &d : withPage)
+                menu.addAction(QFileInfo(d).fileName())->setData(d);
+            if (QAction *chosen = menu.exec(QCursor::pos()))
+                target = chosen->data().toString();
+        }
+    }
+    if (!m_pdfViewer)
+        m_pdfViewer = new PdfViewerWindow; // 无 parent：任务栏独立按钮（同 AssistantDialog 约定）
+    m_pdfViewer->setAttribute(Qt::WA_DeleteOnClose);
+    if (!m_pdfViewer->property("zhi_wired").toBool()) {
+        connect(m_pdfViewer, &PdfViewerWindow::seekRequested, this,
+                [this](qint64 ms) { m_playerWidget->seekToMs(ms); });
+        connect(m_pdfViewer, &QObject::destroyed, this, [this] { m_pdfViewer.clear(); });
+        m_pdfViewer->setProperty("zhi_wired", true);
+    }
+    const QString video = m_playerWidget->currentFilePath();
+    m_pdfViewer->setVideoContext(video, PdfDocStore::instance().alignFor(video, target));
+    m_pdfViewer->openPdf(target, page);
+}
+
+// 当前视频的讲义对齐区间缓存重建（positionMsChanged 每 tick 查内存不查库）：
+// 多份 PDF 的区间按关联顺序合并，页码浮层取第一份命中的页
+void MainWindow::refreshHandoutAlign()
+{
+    m_activeAlign.clear();
+    const QString video = m_playerWidget->currentFilePath();
+    if (video.isEmpty())
+        return;
+    for (const QString &pdf : PdfDocStore::instance().pdfsForVideo(video)) {
+        for (const PdfAlignRange &r : PdfDocStore::instance().alignFor(video, pdf)) {
+            PdfAlignRange merged = r;
+            // 多份 PDF 同一时刻命中时保持先关联者：跳过与前段重叠的区间
+            if (!m_activeAlign.isEmpty()
+                && r.startMs < m_activeAlign.last().endMs)
+                continue;
+            m_activeAlign.append(merged);
+        }
+    }
 }
 
 void MainWindow::handleCourseAction(const QString &path, const QString &op)
@@ -2459,7 +2584,7 @@ void MainWindow::handleCourseAction(const QString &path, const QString &op)
         const auto ans = QMessageBox::question(
             this, QStringLiteral("移除课程"),
             QStringLiteral("将从课程列表移除「%1」，并清除其全部相关数据：\n"
-                           "字幕成稿、标签、静音分析、观看历史、最近播放及各类缓存。\n\n"
+                           "字幕成稿、标签、观看历史、最近播放及各类缓存。\n\n"
                            "该操作不可恢复，是否继续？")
                 .arg(name),
             QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
@@ -2475,7 +2600,7 @@ void MainWindow::handleCourseAction(const QString &path, const QString &op)
         const auto ans = QMessageBox::question(
             this, QStringLiteral("批量移除课程"),
             QStringLiteral("将移除所选 %1 个视频，并清除它们的全部相关数据\n"
-                           "（字幕成稿、标签、静音分析、观看历史及各类缓存）。\n\n"
+                           "（字幕成稿、标签、观看历史及各类缓存）。\n\n"
                            "该操作不可恢复，是否继续？")
                 .arg(sel.size()),
             QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
@@ -2502,8 +2627,16 @@ void MainWindow::handleCourseAction(const QString &path, const QString &op)
     } else if (op == QStringLiteral("polishMulti")) {
         const QStringList sel = m_courseList->selectedPaths();
         optimizeSubtitles(sel.isEmpty() ? QStringList{path} : sel);
+    } else if (op == QStringLiteral("translate")) {
+        translateSubtitles({path});
+    } else if (op == QStringLiteral("translateMulti")) {
+        const QStringList sel = m_courseList->selectedPaths();
+        translateSubtitles(sel.isEmpty() ? QStringList{path} : sel);
     } else if (op == QStringLiteral("detect")) {
         runClipKeywords(path, QString());
+    } else if (op == QStringLiteral("linkpdf")) {
+        // 关联讲义/论文 PDF：选文件 → pdf_links 关联 → 入队解析（进度在任务队列）
+        linkHandoutPdf(path);
     } else if (op == QStringLiteral("knowledge")) {
         enqueueKnowledge(path);
     } else if (op == QStringLiteral("cards")) {
@@ -2546,8 +2679,6 @@ void MainWindow::handleCourseAction(const QString &path, const QString &op)
         if (!skipped.isEmpty())
             msg += QStringLiteral("；%1 个视频没有可用材料已跳过").arg(skipped.size());
         showStatusMessage(msg, 6000);
-    } else if (op == QStringLiteral("silence")) {
-        startSilenceDetection(path);
     } else if (op == QStringLiteral("enhance")) {
         if (auto *act = action(QStringLiteral("toggle.enhance")))
             act->setChecked(true);
@@ -2611,17 +2742,23 @@ void MainWindow::rebuildRecentMenu()
 void MainWindow::openAssistant()
 {
     if (!m_assistant) {
-        // 提问+知识合并单窗：构造后立即把知识五视图挂进右侧（无独立知识窗口形态）。
-        // 无 parent：任务栏独立显示、最小化进任务栏（不再缩到屏幕左下角），可与主
-        // 窗口并行使用；生命周期仍随主窗口（destroyed 时一并删除，closeEvent 先关它）
+        // 提问+知识合并单窗：构造后立即把知识库挂进右侧（双层架构：助手右侧=知识库
+        // 文档列表+阅读）。无 parent：任务栏独立显示、最小化进任务栏，可与主窗口并行。
         m_assistant = new AssistantDialog;
         connect(this, &QObject::destroyed, m_assistant, &QObject::deleteLater);
-        if (m_hub)
-            m_assistant->attachKnowledge(m_hub);
+        m_assistLibrary = new KnowledgeLibraryWidget;
+        m_assistant->attachKnowledge(m_assistLibrary);
+        wireKnowledgeLibrary(m_assistLibrary);
         connect(m_assistant, &AssistantDialog::userSubmitted, this,
                 &MainWindow::handleAssistantUtterance);
         connect(m_assistant, &AssistantDialog::seekRequested, this,
                 [this](qint64 ms) { m_playerWidget->seekToMs(ms); });
+        // 讲义页码锚点被点 → 打开/复用 PDF 查看器定位该页（多份关联时内部消歧）
+        connect(m_assistant, &AssistantDialog::openPdfPageRequested, this,
+                &MainWindow::openPdfPageAt);
+        // 文献「📥 入库」链接被点 → 下载 PDF 挂讲义并入队解析（闭环见 ensureLitFinder）
+        connect(m_assistant, &AssistantDialog::downloadPaperRequested, this,
+                &MainWindow::handlePaperDownload);
         // 助手专用答疑器：与卡片面板的 m_qaAgent 分开（各自的流式/成卡互不串扰），
         // 答案照常落成答疑卡入 CardStore（与面板答疑同库同权）
         m_assistQa = new QaAgent(this);
@@ -2650,7 +2787,7 @@ void MainWindow::openAssistant()
                 m_assistant->setBusy(false, QString());
             }
         });
-        // 「停止」：中止在途请求（意图解析/答疑/闲聊流式），代次守卫丢弃迟到回调
+        // 「停止」：中止在途请求（意图解析/答疑/闲聊流式/文献检索），代次守卫丢弃迟到回调
         connect(m_assistant, &AssistantDialog::stopRequested, this, [this] {
             ++m_assistChatGen;
             ++m_assistFrameGen; // 在途画面截取一并作废
@@ -2658,10 +2795,16 @@ void MainWindow::openAssistant()
                 LlmUtils::cancelReply(m_assistChatReply);
                 m_assistChatReply = nullptr;
             }
+            if (m_litChatReply) { // 文献点评/对比的在途流式一并中止
+                LlmUtils::cancelReply(m_litChatReply);
+                m_litChatReply = nullptr;
+            }
             if (m_agent && m_agent->busy())
                 m_agent->cancel();
             if (m_assistQa && m_assistQa->busy())
                 m_assistQa->stop();
+            if (m_litFinder && m_litFinder->busy())
+                m_litFinder->stop(); // 迟到的检索/对比回调随代次作废
             m_assistant->setBusy(false, QString());
             m_assistant->finishStopped(); // 关闭流式气泡（防 ▌ 残留）+ 系统提示
         });
@@ -2677,6 +2820,8 @@ void MainWindow::openAssistant()
                 m_agent->cancel();
             if (m_assistQa && m_assistQa->busy())
                 m_assistQa->stop();
+            if (m_litFinder && m_litFinder->busy())
+                m_litFinder->stop(); // 旧对话的文献检索/下载一并作废（结果别插进新会话）
             if (m_agent)
                 m_agent->resetHistory();
             m_assistant->clearConversation();
@@ -2728,11 +2873,17 @@ AgentContext MainWindow::collectAgentContext() const
     QString sum;
     c.hasSummary = HistoryStore::instance().summaryTextFor(path, &sum, nullptr, nullptr)
                    && !sum.trimmed().isEmpty();
-    c.cardCount = CardStore::instance().countFor(path);
-    c.pointCount = KnowledgeStore::instance().countFor(path);
     c.clipCount = ClipStore::instance().clips(path).size();
-    MindMap::Node root;
-    c.hasMindMap = MindMapStore::instance().get(path, &root);
+    c.literatureCount = PdfDocStore::instance().pdfsForVideo(path).size();
+    c.hasKnowledgeDoc = !DocumentStore::instance()
+                             .documentsByType(QStringLiteral("video_notes"))
+                             .isEmpty();
+    // 双层上下文：活动层 + 文献层当前打开文献（Agent 取材路由的硬约束）
+    c.activeLayer = (m_layerStack && m_layerStack->currentIndex() == 1)
+                        ? QStringLiteral("literature")
+                        : QStringLiteral("video");
+    c.openPaperPath = m_paperLibrary ? m_paperLibrary->openPdfPath() : QString();
+    c.openPaperPage = m_paperLibrary ? m_paperLibrary->currentPage() : 0;
     return c;
 }
 
@@ -2749,14 +2900,14 @@ void MainWindow::updateAssistantVideoHeader()
                         : c.subtitlesComplete ? QStringLiteral("字幕已保存")
                                               : QStringLiteral("字幕识别未完整");
     m_assistant->setVideoInfo(
-        QStringLiteral("当前视频：%1 · 时长 %2 · %3 · 卡片 %4 · 知识点 %5 · 标签 %6%7")
+        QStringLiteral("当前视频：%1 · 时长 %2 · %3 · 标签 %4 · 文献 %5%6%7")
             .arg(c.videoName.toHtmlEscaped(), clipHms(c.durationMs), sub,
-                 QString::number(c.cardCount), QString::number(c.pointCount),
-                 QString::number(c.clipCount),
-                 c.hasSummary ? QStringLiteral(" · 有总结") : QString()));
+                 QString::number(c.clipCount), QString::number(c.literatureCount),
+                 c.hasSummary ? QStringLiteral(" · 有总结") : QString(),
+                 c.hasKnowledgeDoc ? QStringLiteral(" · 有知识文档") : QString()));
 }
 
-// 队列任务完成 → 对话窗系统消息。针对知识类+字幕任务（降噪/断点/静音等
+// 队列任务完成 → 对话窗系统消息。针对知识类+字幕任务（降噪/断点等
 // 与对话上下文无关的类型不刷屏）；窗口未创建则什么都不做。
 void MainWindow::assistantTaskNote(const QString &path, TaskOp op, bool ok, const QString &message)
 {
@@ -2808,39 +2959,170 @@ void MainWindow::assistantTaskNote(const QString &path, TaskOp op, bool ok, cons
 void MainWindow::writeQaCard(const QString &path, const QString &question, const QString &answer,
                              qint64 startMs)
 {
-    // 迟到的答疑不得给已移除的视频复活卡片（与 persistSubtitles 的守卫同语义：
-    // 提问在途时视频被删，完成事件不允许重写其数据）
+    Q_UNUSED(startMs);
+    // 双层架构：答疑成稿落「问答笔记」文档（追加式聚合，一篇/视频）——原 Qa 卡废止
     if (!m_courseList->hasPath(path)) {
-        Logger::instance().info(QStringLiteral("答疑卡跳过：视频已不在课程列表：%1")
+        Logger::instance().info(QStringLiteral("答疑记录跳过：视频已不在课程列表：%1")
                                     .arg(QFileInfo(path).fileName()));
         return;
     }
-    KnowledgeCard qa;
-    qa.path = path;
-    qa.type = KnowledgeCard::Qa;
-    qa.subType = QStringLiteral("question");
-    qa.title = question.left(60);
-    qa.summary = answer;
-    qa.startMs = startMs;
-    if (CardStore::instance().addCard(&qa) < 0)
-        Logger::instance().warn(QStringLiteral("答疑卡写入失败"));
+    const QString title = QStringLiteral("《%1》· 问答笔记").arg(QFileInfo(path).fileName());
+    // 追加：读旧正文拼新节（同键 upsert 会整篇替换，这里需要累积语义）
+    QString old;
+    for (const KnowledgeDocument &d : DocumentStore::instance().documentsByType(
+             QStringLiteral("qa_note"))) {
+        if (d.sourcePath == path) {
+            old = d.bodyMd;
+            break;
+        }
+    }
+    const QString section = QStringLiteral("### %1\n\n%2\n\n").arg(question, answer.trimmed());
+    if (DocumentStore::instance()
+            .upsertDocument(title, QStringLiteral("qa_note"), path,
+                            old.isEmpty()
+                                ? QStringLiteral("## 问答记录\n\n") + section
+                                : old + section,
+                            QStringLiteral("{}"))
+        <= 0)
+        Logger::instance().warn(QStringLiteral("问答笔记写入失败"));
+}
+
+// 文献检索/对比成稿入知识库（双层架构）：literature/comparison 文档，正文=LLM 成稿
+//（含对比表 Markdown，知识库渲染端同源支持）。无当前视频（或已移除课程）时跳过：
+// 文献文档按视频归档（source_path），无挂靠点会在列表里无处安放
+void MainWindow::writeLiteratureCard(const QString &question, const QString &answer)
+{
+    const QString path = m_playerWidget->currentFilePath();
+    if (path.isEmpty() || !m_courseList->hasPath(path)) {
+        Logger::instance().info(QStringLiteral("文献文档跳过：无课程视频挂靠（结果仅在对话中）"));
+        return;
+    }
+    if (DocumentStore::instance()
+            .upsertDocument(question.left(80), QStringLiteral("literature"), path, answer,
+                            QStringLiteral("{}"))
+        <= 0)
+        Logger::instance().warn(QStringLiteral("文献文档写入失败"));
+    else
+        Logger::instance().info(QStringLiteral("文献文档已入知识库：%1").arg(question.left(30)));
+}
+
+// 层切换（类 Web）：栈页 + 切换钮 + 工具栏整体替换 + 联动上下文刷新。
+// buildToolBar 在本函数之后执行——工具栏判空防御首次调用。
+void MainWindow::switchWorkLayer(bool literature)
+{
+    if (m_layerStack)
+        m_layerStack->setCurrentIndex(literature ? 1 : 0);
+    m_videoLayerBtn->setChecked(!literature);
+    m_litLayerBtn->setChecked(literature);
+    // 工具栏整体替换（QMainWindow 布局自动回收隐藏栏的空间）
+    if (m_videoToolBar)
+        m_videoToolBar->setVisible(!literature);
+    if (m_litToolBar)
+        m_litToolBar->setVisible(literature);
+    // 右栏弹出条只属于视频层；文献层全宽使用
+    if (m_panelToggle)
+        m_panelToggle->setVisible(!literature);
+    if (literature && m_paperLibrary) {
+        // 联动上下文：当前视频 + 内嵌阅读器打开文献的对齐区间（chip 回跳）
+        const QString video = m_playerWidget->currentFilePath();
+        const QString pdf = m_paperLibrary->openPdfPath();
+        m_paperLibrary->setAlignContext(video, pdf,
+                                        pdf.isEmpty()
+                                            ? QVector<PdfAlignRange>()
+                                            : PdfDocStore::instance().alignFor(video, pdf));
+    }
+}
+
+// ---- 知识库（📚）：文档列表+阅读（跨层锚点），独立窗与助手右侧两实例并存 ----
+
+// 库实例信号统一接线：seek / zhiying:// / 文献页码 / 再生成编排
+void MainWindow::wireKnowledgeLibrary(KnowledgeLibraryWidget *w)
+{
+    connect(w, &KnowledgeLibraryWidget::seekRequested, this,
+            [this](qint64 ms) { m_playerWidget->seekToMs(ms); });
+    connect(w, &KnowledgeLibraryWidget::openJumpUrlRequested, this,
+            [this](const QString &url) { openJumpUrl(url); });
+    connect(w, &KnowledgeLibraryWidget::openPdfPageRequested, this,
+            [this](const QString &pdfPath, int page) { openPdfPageAt(pdfPath, page); });
+    connect(w, &KnowledgeLibraryWidget::regenerateRequested, this,
+            &MainWindow::handleLibraryRegenerate);
+}
+
+void MainWindow::openKnowledgeLibrary()
+{
+    if (!m_libraryWindow) {
+        m_libraryWindow = new QDialog(this, Qt::Window);
+        m_libraryWindow->setWindowTitle(QStringLiteral("知识库"));
+        m_libraryWindow->resize(960, 640);
+        m_libraryWinPanel = new KnowledgeLibraryWidget(m_libraryWindow);
+        auto *lay = new QVBoxLayout(m_libraryWindow);
+        lay->setContentsMargins(0, 0, 0, 0);
+        lay->addWidget(m_libraryWinPanel);
+        wireKnowledgeLibrary(m_libraryWinPanel);
+        const QByteArray geo = QSettings().value(QStringLiteral("knowledgeLibrary/geometry")).toByteArray();
+        if (!geo.isEmpty())
+            m_libraryWindow->restoreGeometry(geo);
+        connect(m_libraryWindow, &QDialog::finished, this, [this](int) {
+            QSettings().setValue(QStringLiteral("knowledgeLibrary/geometry"),
+                                 m_libraryWindow->saveGeometry());
+        });
+    }
+    m_libraryWindow->show();
+    m_libraryWindow->raise();
+    m_libraryWindow->activateWindow();
+}
+
+// 知识库「再生成」：按文档类型映射回对应任务（队列可取消；文档刷新由任务完成回调统一做）
+void MainWindow::handleLibraryRegenerate(const QString &type, const QString &sourcePath)
+{
+    if (sourcePath.isEmpty()) {
+        showStatusMessage(QStringLiteral("该文档无来源挂靠，无法再生成"), 5000);
+        return;
+    }
+    if (!m_courseList->hasPath(sourcePath)) {
+        showStatusMessage(QStringLiteral("来源视频已不在课程列表，无法再生成"), 5000);
+        return;
+    }
+    bool known = true;
+    TaskOp op = TaskOp::Summary;
+    if (type == QLatin1String("summary"))
+        op = TaskOp::Summary;
+    else if (type == QLatin1String("quiz"))
+        op = TaskOp::Quiz;
+    else if (type == QLatin1String("mindmap"))
+        op = TaskOp::MindMap;
+    else if (type == QLatin1String("keyframes"))
+        op = TaskOp::Keyframes;
+    else if (type == QLatin1String("card"))
+        op = TaskOp::Cards;
+    else if (type == QLatin1String("point_index"))
+        op = TaskOp::Knowledge;
+    else
+        known = false;
+    if (!known) {
+        showStatusMessage(QStringLiteral("该类型文档由对话生成，请重新向助手提问"), 5000);
+        return;
+    }
+    enqueueTasks({ sourcePath }, op);
 }
 
 QString MainWindow::assistantCapabilityHtml() const
 {
     QString html = QStringLiteral(
-        "我可以帮你：<br>"
-        "· <b>生成内容</b>：内容总结 / 知识点 / 知识卡片 / 思维导图 / 一键生成知识文档<br>"
-        "· <b>维护</b>：新增/删除/改名知识点、删卡片（如「删掉第三张卡片」）<br>"
-        "· <b>答疑</b>：就视频内容提问，回答带可点击的时间引用<br>"
+        "我是你的 AI 知识助手，可以帮你：<br>"
+        "· <b>生成文档</b>：内容总结 / 知识卡片 / 知识点 / 思维导图 / 自测题 / 关键画面"
+        "（全部自动存入知识库）<br>"
+        "· <b>答疑</b>：就视频与文献内容提问，回答带可点击的时间/页码引用<br>"
+        "· <b>文献</b>：联网查文献（如「查一下 transformer 相关论文」）、对比论文哪个更精良、"
+        "结果可一键下载 PDF 入文献层<br>"
         "· <b>检索与跳转</b>：搜索字幕（如「搜一下 二叉树」）、跳转播放（如「跳到 12:30」）<br>"
-        "· <b>整理</b>：AI 自动标签（可指定关注点）、打开总览/知识文档/思维导图");
+        "· <b>整理</b>：AI 自动标签（可指定关注点）、打开知识库/思维导图");
     if (aiClipAvailable())
         html += QStringLiteral("<br><br>试试直接说，例如：「帮我生成这节课的复习导图」");
     else
         html += QStringLiteral(
             "<br><br>生成与答疑类功能需要在线 API Key（设置 → 在线 API，GLM-4-Flash-250414 免费注册即得）；"
-            "跳转/搜索/打开知识中心等指令离线可用。");
+            "跳转/搜索/打开知识库等指令离线可用。");
     return html;
 }
 
@@ -2852,9 +3134,8 @@ void MainWindow::dispatchAssistantCommand(const AgentCommand &cmd)
         return;
     const QString action = cmd.action;
     const auto reply = [this, &cmd](const QString &fallback) {
-        // 优先用模型给的回执；纯文本按时间戳链接化（跳转/搜索结果里可能带 [HH:MM:SS]）
-        m_assistant->finishAgentMessage(
-            true, cmd.reply.isEmpty() ? fallback : AssistantDialog::linkifyTimestamps(cmd.reply));
+        // 优先用模型给的回执；纯文本统一链接化（时间戳 + 讲义页码）
+        m_assistant->finishAgentMessage(true, cmd.reply.isEmpty() ? fallback : linkifyAnswer(cmd.reply));
         m_assistant->setBusy(false, QString());
     };
     const auto fail = [this](const QString &msg) {
@@ -2965,11 +3246,26 @@ void MainWindow::dispatchAssistantCommand(const AgentCommand &cmd)
                   .arg(kw.toHtmlEscaped(), wordLines.join(QStringLiteral("<br>"))));
         return;
     }
+    if (action == QLatin1String("find_papers")) {
+        dispatchFindPapers(cmd);
+        return;
+    }
+    if (action == QLatin1String("compare_papers")) {
+        dispatchComparePapers(cmd);
+        return;
+    }
+    if (action == QLatin1String("paper_summarize")) {
+        dispatchPaperSummarize();
+        return;
+    }
+    if (action == QLatin1String("paper_translate")) {
+        dispatchPaperTranslate();
+        return;
+    }
     if (action == QLatin1String("terms_graph")) {
-        // 术语网已下线（2026-10-07 用户定案）：优雅回执并引导到知识文档
-        openAssistant(); // 知识视图在助手右侧：先确保窗口可见再切页
-        m_hub->showSubView(1);
-        reply(QStringLiteral("术语网已下线：知识点与出处都在「知识文档」页里，已为你切过去。"));
+        // 术语网已下线（2026-10-07 用户定案）：优雅回执并引导到知识库
+        openKnowledgeLibrary();
+        reply(QStringLiteral("术语网已下线：知识点与出处都在知识库文档里，已为你打开知识库。"));
         return;
     }
     if (action == QLatin1String("open_knowledge")) {
@@ -2978,20 +3274,16 @@ void MainWindow::dispatchAssistantCommand(const AgentCommand &cmd)
             reply(QStringLiteral("已打开思维导图。"));
             return;
         }
-        // summary / doc / cards / points / graph 全部归到 总览/知识文档 两页；
-        // 知识视图在助手右侧 → 先确保窗口可见再切页
-        openAssistant();
-        const bool toSummary = cmd.view == QLatin1String("summary");
-        m_hub->showSubView(toSummary ? 0 : 1);
-        reply(QStringLiteral("已切到「%1」页。").arg(toSummary ? QStringLiteral("总览")
-                                                              : QStringLiteral("知识文档")));
+        // summary / doc / cards / points / graph → 打开知识库（文档统一展示面）
+        openKnowledgeLibrary();
+        reply(QStringLiteral("已打开知识库。"));
         return;
     }
     if (action == QLatin1String("generate_doc")) {
         // 无 Key/材料齐全/缺标签等"未入队"情形如实回进对话，不虚承诺"完成后自动更新"
         const QString outcome = enqueueKnowledgeDoc(path);
         reply(outcome.isEmpty()
-                  ? QStringLiteral("正在检查缺失的知识材料并按需生成，完成后「知识文档」页自动更新。")
+                  ? QStringLiteral("正在检查缺失的知识材料并按需生成，完成后知识库自动更新。")
                   : outcome);
         return;
     }
@@ -3030,13 +3322,7 @@ void MainWindow::dispatchAssistantCommand(const AgentCommand &cmd)
         reply(QStringLiteral("正在截取标签画面并由 AI 挑选复习要点，完成后进知识文档「关键画面」节。"));
         return;
     }
-    if (action == QLatin1String("maintain")) {
-        executeAssistantMaintain(cmd);
-        updateAssistantVideoHeader(); // 维护改了卡片/知识点计数：即时刷新助手顶部状态行
-        return;
-    }
-
-    // ---- 答疑（QaAgent 流式作答，答案落成答疑卡）----
+    // ---- 答疑（QaAgent 流式作答，答案落成问答笔记文档）----
     if (action == QLatin1String("ask")) {
         if (m_assistQa->busy()) {
             // 上一条还在流式作答：只提示，不 reply()——reply 会关掉正在流的气泡并清 busy，
@@ -3049,7 +3335,7 @@ void MainWindow::dispatchAssistantCommand(const AgentCommand &cmd)
                                 "离线时可以试试指令：「生成总结」「搜一下 关键词」「跳到 12:30」。"));
             return;
         }
-        m_assistAskedMs = m_playerWidget->positionMs(); // 答疑卡时间戳
+        m_assistAskedMs = m_playerWidget->positionMs(); // 答疑记录时间戳
         m_assistant->beginAgentMessage();
         m_assistant->setBusy(true, QStringLiteral("正在检索字幕与知识库并作答…"));
         m_assistQa->askAsync(path, cmd.question.isEmpty() ? m_assistLastUtterance : cmd.question,
@@ -3082,7 +3368,7 @@ void MainWindow::dispatchAssistantCommand(const AgentCommand &cmd)
                 if (gen != m_assistChatGen || !m_assistant)
                     return;
                 m_assistChatReply = nullptr;
-                m_assistant->finishAgentMessage(true, AssistantDialog::linkifyTimestamps(full));
+                m_assistant->finishAgentMessage(true, linkifyAnswer(full));
                 m_assistant->setBusy(false, QString());
                 // 回答引用了时间点 → 自动嵌对应画面帧（按提问时的视频，切走即不嵌）
                 attachAnswerFrames(chatVideo, full);
@@ -3117,8 +3403,7 @@ void MainWindow::dispatchAssistantCommand(const AgentCommand &cmd)
     }
     // 剩余动作全部是云端生成：未配 Key 直接在对话里说明
     static const QSet<QString> kCloudGen = {
-        QStringLiteral("summary"),   QStringLiteral("knowledge_points"), QStringLiteral("cards"),
-        QStringLiteral("mindmap"),   QStringLiteral("ai_clips"),
+        QStringLiteral("summary"),   QStringLiteral("mindmap"),  QStringLiteral("ai_clips"),
         QStringLiteral("quiz"),      QStringLiteral("keyframes")
     };
     if (!kCloudGen.contains(action)) {
@@ -3172,11 +3457,6 @@ void MainWindow::dispatchAssistantCommand(const AgentCommand &cmd)
                 arg = QStringLiteral("frames");
                 break;
             }
-    } else if (action == QLatin1String("knowledge_points")) {
-        op = TaskOp::Knowledge;
-    } else if (action == QLatin1String("cards")) {
-        op = TaskOp::Cards;
-        arg = AppSettings::cardsWithFrames() ? QStringLiteral("frames") : QString();
     } else if (action == QLatin1String("mindmap")) {
         op = TaskOp::MindMap;
     } else { // ai_clips
@@ -3185,7 +3465,7 @@ void MainWindow::dispatchAssistantCommand(const AgentCommand &cmd)
     }
     const int added = enqueueTasks({path}, op, arg, false, QFileInfo(path).fileName());
     if (added > 0)
-        reply(QStringLiteral("已加入「%1」任务，完成后知识文档自动更新。")
+        reply(QStringLiteral("已加入「%1」任务，完成后知识库自动更新。")
                   .arg(taskOpName(op)));
     else
         reply(QStringLiteral("「%1」已在任务队列中，正在等待执行。").arg(taskOpName(op)));
@@ -3276,151 +3556,624 @@ QString MainWindow::enqueueKnowledgeDoc(const QString &path)
 }
 
 // 「高级编辑」：知识点管理表弹窗（非模态；批量增删改。日常维护走对话 maintain 指令）。
-void MainWindow::showPointsEditor()
-{
-    if (!m_pointsWindow) {
-        m_pointsWindow = new QDialog(this, Qt::Window);
-        m_pointsWindow->setWindowTitle(QStringLiteral("知识点管理 — 知映"));
-        m_pointsWindow->resize(720, 560);
-        const QByteArray geo =
-            QSettings().value(QStringLiteral("knowledge/pointsWindowGeometry")).toByteArray();
-        if (!geo.isEmpty())
-            m_pointsWindow->restoreGeometry(geo);
-        auto *lay = new QVBoxLayout(m_pointsWindow);
-        lay->setContentsMargins(0, 0, 0, 0);
-        lay->addWidget(m_pointsPanel); // addWidget 自动改挂父级（原挂主窗口下隐藏）
-        m_pointsPanel->show();
-        connect(m_pointsWindow, &QDialog::finished, this, [this](int) {
-            QSettings().setValue(QStringLiteral("knowledge/pointsWindowGeometry"),
-                                 m_pointsWindow->saveGeometry());
-        });
-    }
-    m_pointsPanel->setVideo(m_playerWidget->currentFilePath(), m_playerWidget->durationMs());
-    if (!m_pointsWindow->isVisible())
-        m_pointsWindow->show();
-    else
-        m_pointsWindow->raise();
-    m_pointsWindow->activateWindow();
-}
-
-// 对话式知识维护（maintain 指令）：直接写 KnowledgeStore/CardStore，文档自动刷新。
 // 仅云端路径可用（离线规则不解析维护语句）；找不到目标时回执说明，绝不猜。
-void MainWindow::executeAssistantMaintain(const AgentCommand &cmd)
-{
-    const QString path = m_playerWidget->currentFilePath();
-    const auto &p = cmd.params;
-    const QString target = p.value(QStringLiteral("target")).toString().trimmed().toLower();
-    const QString op = p.value(QStringLiteral("op")).toString().trimmed().toLower();
-    const auto reply = [this, &cmd](const QString &msg) {
-        m_assistant->finishAgentMessage(
-            true, cmd.reply.isEmpty() ? msg : AssistantDialog::linkifyTimestamps(cmd.reply));
-        m_assistant->setBusy(false, QString());
-    };
-    const auto fail = [this](const QString &msg) {
-        m_assistant->finishAgentMessage(false, msg);
-        m_assistant->setBusy(false, QString());
-    };
+// ---- 文献检索与对比（AI 助手工具层）：S2/arXiv 取元数据 → LLM 依材料点评/对比 ----
+// ---- → 结果卡片附「📥 入库」链接（下载 PDF 挂讲义，复用讲义解析链路） ----
 
-    if (target == QLatin1String("point")) {
-        if (op == QLatin1String("add")) {
-            KnowledgePoint pt;
-            pt.path = path;
-            pt.term = p.value(QStringLiteral("term")).toString().trimmed();
-            pt.snippet = p.value(QStringLiteral("snippet")).toString().trimmed();
-            const qint64 t = AgentRules::parseTimeTextMs(
-                p.value(QStringLiteral("time")).toString());
-            pt.startMs = t >= 0 ? t : 0;
-            pt.source = QStringLiteral("manual");
-            const QString aliasText = p.value(QStringLiteral("aliases")).toString();
-            for (const QString &a : aliasText.split(QRegularExpression(QStringLiteral("[/、,，;；]")),
-                                                    Qt::SkipEmptyParts))
-                pt.aliases << a.trimmed();
-            if (pt.term.isEmpty()) {
-                fail(QStringLiteral("请告诉我要新增的知识点名称，例如：「新增知识点：递归，出处 21:05」。"));
-                return;
-            }
-            if (KnowledgeStore::instance().addPoint(&pt) < 0) {
-                reply(QStringLiteral("知识点「%1」已存在，没有重复添加。").arg(pt.term.toHtmlEscaped()));
-                return;
-            }
-            reply(QStringLiteral("已新增知识点「%1」%2。")
-                      .arg(pt.term.toHtmlEscaped(),
-                           pt.startMs > 0 ? QStringLiteral("（出处 %1）").arg(clipHms(pt.startMs))
-                                          : QString()));
-            return;
-        }
-        // delete / rename / 改出处：先按术语名（不区分大小写）找到条目
-        const QString term = p.value(QStringLiteral("term")).toString().trimmed();
-        const QVector<KnowledgePoint> points = KnowledgeStore::instance().pointsFor(path);
-        const KnowledgePoint *hit = nullptr;
-        for (const KnowledgePoint &pt : points) {
-            if (pt.term.compare(term, Qt::CaseInsensitive) == 0) {
-                hit = &pt;
-                break;
-            }
-        }
-        if (!hit) {
-            reply(QStringLiteral("没有找到名为「%1」的知识点；可在「高级编辑」表里查看现有条目。")
-                      .arg(term.toHtmlEscaped()));
-            return;
-        }
-        if (op == QLatin1String("delete")) {
-            KnowledgeStore::instance().removePoint(hit->id);
-            reply(QStringLiteral("已删除知识点「%1」。").arg(hit->term.toHtmlEscaped()));
-            return;
-        }
-        if (op == QLatin1String("rename")) {
-            KnowledgePoint updated = *hit;
-            updated.term = p.value(QStringLiteral("newTerm")).toString().trimmed();
-            if (updated.term.isEmpty()) {
-                fail(QStringLiteral("请告诉我要改成什么名字，例如：「把知识点'二叉树'改名为'二叉搜索树'」。"));
-                return;
-            }
-            if (!KnowledgeStore::instance().updatePoint(updated)) {
-                fail(QStringLiteral("改名失败：该视频已有同名的知识点。"));
-                return;
-            }
-            reply(QStringLiteral("已把知识点「%1」改名为「%2」。")
-                      .arg(hit->term.toHtmlEscaped(), updated.term.toHtmlEscaped()));
-            return;
-        }
-        fail(QStringLiteral("暂不支持的知识点维护操作。"));
-        return;
-    }
-    if (target == QLatin1String("card")) {
-        if (op == QLatin1String("delete")) {
-            const QVector<KnowledgeCard> cards = CardStore::instance().cardsFor(path);
-            int idx = p.value(QStringLiteral("cardIndex")).toInt(); // 1 起序号
-            const QString title = p.value(QStringLiteral("cardTitle")).toString().trimmed();
-            const KnowledgeCard *hit = nullptr;
-            for (const KnowledgeCard &c : cards) {
-                if (idx > 0 && c.type != KnowledgeCard::Overview
-                    && --idx == 0) { // 序号按文档里的展示顺序（非总览卡）
-                    hit = &c;
-                    break;
-                }
-            }
-            if (!hit && !title.isEmpty()) {
-                for (const KnowledgeCard &c : cards) {
-                    if (c.title.contains(title, Qt::CaseInsensitive)) {
-                        hit = &c;
-                        break;
-                    }
-                }
-            }
-            if (!hit) {
-                reply(QStringLiteral("没有找到对应的卡片（可按「第 N 张」或标题关键词告诉我）。"));
-                return;
-            }
-            CardStore::instance().removeCard(hit->id);
-            reply(QStringLiteral("已删除卡片「%1」。").arg(hit->title.toHtmlEscaped()));
-            return;
-        }
-        fail(QStringLiteral("卡片的增改请用「生成/更新文档」重新生成（整批替换语义）。"));
-        return;
-    }
-    fail(QStringLiteral("暂不支持的维护对象（目前支持知识点与卡片）。"));
+// 单篇文献卡片（检索回答尾部；idx 对应 m_litResults 下标，入库链接经 paperdl:// 送回）
+QString MainWindow::paperCardHtml(int idx) const
+{
+    if (idx < 0 || idx >= m_litResults.size())
+        return QString();
+    const PaperInfo &p = m_litResults.at(idx);
+    const QStringList &as = p.authors;
+    QString authorText = as.isEmpty()
+                             ? QStringLiteral("作者未知")
+                             : (as.size() <= 3 ? as.join(QStringLiteral("、"))
+                                               : as.mid(0, 3).join(QStringLiteral("、"))
+                                                     + QStringLiteral(" 等"));
+    // 元数据行：年份/venue/被引数（-1=该源无此数据，如实显示）
+    QString meta;
+    if (p.year > 0)
+        meta += QString::number(p.year);
+    if (!p.venue.isEmpty())
+        meta += (meta.isEmpty() ? QString() : QStringLiteral(" · ")) + p.venue;
+    if (p.citationCount >= 0)
+        meta += (meta.isEmpty() ? QStringLiteral("被引 ") : QStringLiteral(" · 被引 "))
+                + QString::number(p.citationCount);
+    if (p.source == QLatin1String("arxiv"))
+        meta += (meta.isEmpty() ? QString() : QStringLiteral(" · "))
+                + QStringLiteral("预印本（无引用数据）");
+
+    QString html = QStringLiteral(
+                       "<div style=\"margin:4px 0; padding:5px 8px; background:#2b2b2b;"
+                       " border:1px solid #3a3a3a; border-radius:4px;\">"
+                       "<b>%1. %2</b><br>"
+                       "<span style=\"color:#9E9E9E;\">%3%4</span><br>")
+                       .arg(QString::number(idx + 1), p.title.toHtmlEscaped(),
+                            authorText.toHtmlEscaped(),
+                            meta.isEmpty() ? QString()
+                                           : QStringLiteral("<br><span style=\"color:#9E9E9E;\">")
+                                                 + meta.toHtmlEscaped() + QStringLiteral("</span>"));
+    if (!p.pdfUrl.isEmpty())
+        html += QStringLiteral("<a href=\"paperdl://%1\" style=\"color:#8BC7A0;\">📥 入库"
+                               "（下载 PDF 挂到当前视频讲义）</a>")
+                    .arg(idx);
+    html += QStringLiteral("</div>");
+    return html;
 }
+
+QString MainWindow::papersMaterialHtml() const
+{
+    QString html;
+    for (int i = 0; i < m_litResults.size(); ++i)
+        html += paperCardHtml(i);
+    return html;
+}
+
+// LLM 对比回答里的 Markdown 管道表格 → <table>（对话窗已带 table 样式）。
+// 只认以 | 开头的连续行：首行为表头、第二行若为分隔符则跳过；其余行文原样保留
+static QString mdTableToHtml(const QString &text)
+{
+    static const QRegularExpression tableLine(
+        QStringLiteral("^\\s*\\|.*\\|\\s*$"));
+    QStringList outLines;
+    QStringList rows;      // 当前连续表格块
+    bool first = true;
+    const auto flush = [&rows, &outLines, &first]() {
+        if (!rows.isEmpty()) {
+            QString html = QStringLiteral("<table>");
+            for (const QString &row : rows) {
+                if (QRegularExpression(QStringLiteral("^\\s*\\|[\\s:\\-|]+\\|\\s*$")).match(row).hasMatch())
+                    continue; // 表头分隔行（|---|---|）
+                html += QStringLiteral("<tr>");
+                for (const QString &cell : row.split(QLatin1Char('|'), Qt::SkipEmptyParts)) {
+                    const QString c = cell.trimmed().toHtmlEscaped();
+                    html += first ? QStringLiteral("<th>%1</th>").arg(c)
+                                  : QStringLiteral("<td>%1</td>").arg(c);
+                }
+                html += QStringLiteral("</tr>");
+                first = false;
+            }
+            html += QStringLiteral("</table>");
+            outLines << html;
+            rows.clear();
+        }
+    };
+    for (const QString &line : text.split(QLatin1Char('\n'))) {
+        if (tableLine.match(line).hasMatch()) {
+            rows << line;
+        } else {
+            flush();
+            first = true;
+            outLines << line;
+        }
+    }
+    flush();
+    return outLines.join(QLatin1Char('\n'));
+}
+
+// 懒建文献检索组件 + 全部信号一次性接线（lambda 版 connect 不能用 UniqueConnection
+// 去重——重复 connect 会叠加回调，故集中在此，dispatch/handle 只发命令不接线）
+void MainWindow::ensureLitFinder()
+{
+    if (m_litFinder)
+        return;
+    m_litFinder = new LiteratureFinder(this);
+    // 统一失败收尾：检索/对比失败 → 对话窗错误气泡（下载失败另有更轻的系统提示）
+    connect(m_litFinder, &LiteratureFinder::failed, this, [this](const QString &reason) {
+        if (m_assistant && m_assistant->isBusy()) {
+            m_assistant->finishAgentMessage(false, reason.toHtmlEscaped());
+            m_assistant->setBusy(false, QString());
+        } else {
+            showStatusMessage(reason, 6000);
+        }
+    });
+    // 检索完成 → 组材料喂 LLM 流式点评（迟到防污染：stopRequested/newChat 已停 finder，
+    // 迟到回调不再触发；流式失败闭包带 isBusy 守卫防串台）
+    connect(m_litFinder, &LiteratureFinder::searchFinished, this,
+            [this](const QString &query, const QVector<PaperInfo> papers, const QString &source) {
+                if (!m_assistant)
+                    return;
+                m_litResults = papers;
+                if (papers.isEmpty()) {
+                    m_assistant->finishAgentMessage(false, QStringLiteral("没有检索到相关文献"));
+                    m_assistant->setBusy(false, QString());
+                    return;
+                }
+                // 组检索材料（每篇：标题/作者/年/venue/被引/摘要截断）——LLM 只准依据材料
+                QString material = QStringLiteral("检索源：%1，共 %2 篇：\n\n")
+                                       .arg(source == QLatin1String("s2")
+                                                ? QStringLiteral("Semantic Scholar")
+                                                : QStringLiteral("arXiv（预印本元数据，无引用数）"),
+                                            QString::number(papers.size()));
+                for (int i = 0; i < papers.size(); ++i) {
+                    const PaperInfo &p = papers.at(i);
+                    material += QStringLiteral(
+                                    "[论文%1] 标题：%2\n作者：%3\n年份：%4｜发表：%5｜被引：%6"
+                                    "｜高影响力引用：%7\n摘要：%8\n\n")
+                                    .arg(QString::number(i + 1), p.title,
+                                         p.authors.isEmpty()
+                                             ? QStringLiteral("未知")
+                                             : p.authors.join(QStringLiteral("、")),
+                                         p.year > 0 ? QString::number(p.year)
+                                                    : QStringLiteral("未知"),
+                                         p.venue.isEmpty() ? QStringLiteral("未记录") : p.venue,
+                                         p.citationCount >= 0 ? QString::number(p.citationCount)
+                                                              : QStringLiteral("无数据"),
+                                         p.influentialCount >= 0
+                                             ? QString::number(p.influentialCount)
+                                             : QStringLiteral("无数据"),
+                                         p.abstract.left(400));
+                }
+                m_assistant->setBusy(true, QStringLiteral("正在筛选与点评…"));
+                LlmUtils::ChatParams params;
+                params.maxNewTokens = 2048;
+                params.temperature = 0.3;
+                const QString prompt = QStringLiteral(
+                    "你是学术文献助手。以下是用户检索到的文献材料（含被引数等指标）。"
+                    "请只依据材料回答：面向网课学习者推荐最值得读的 3~5 篇，逐条说明理由"
+                    "（结合被引数、发表 venue、年份与摘要内容，用 [论文N] 编号引用）；"
+                    "禁止编造材料之外的文献或数据；材料不足时如实说明；控制在 600 字内。\n\n"
+                    "%1\n检索主题：%2")
+                    .arg(material, query);
+                m_litChatReply = LlmUtils::postChat(
+                    prompt, params,
+                    [this, query](const QString &full) {
+                        m_litChatReply = nullptr;
+                        if (!m_assistant)
+                            return;
+                        m_assistant->finishAgentMessage(true, linkifyAnswer(full)
+                                                                     + QStringLiteral("<br>")
+                                                                     + papersMaterialHtml());
+                        m_assistant->setBusy(false, QString());
+                        // 成稿持久化：入文献卡（知识文档组稿/Obsidian 导出链自动接上）
+                        writeLiteratureCard(QStringLiteral("文献检索：%1").arg(query), full);
+                    },
+                    [this](const QString &err) {
+                        m_litChatReply = nullptr;
+                        if (!m_assistant)
+                            return;
+                        m_assistant->finishAgentMessage(
+                            false, QStringLiteral("文献点评失败：%1").arg(err.toHtmlEscaped()));
+                        m_assistant->setBusy(false, QString());
+                    },
+                    [this](const QString &soFar) {
+                        if (m_assistant)
+                            m_assistant->appendAgentDelta(soFar);
+                    });
+            });
+    // 单篇匹配完成 → 对比两步状态机（A → B → 组材料喂 LLM 出对比表）
+    connect(m_litFinder, &LiteratureFinder::lookupFinished, this,
+            [this](const QString &title, const PaperInfo &paper, const QString &reason) {
+                if (!m_assistant)
+                    return;
+                if (!reason.isEmpty()) {
+                    m_assistant->finishAgentMessage(
+                        false, QStringLiteral("《%1》：%2").arg(title.toHtmlEscaped(), reason));
+                    m_assistant->setBusy(false, QString());
+                    return;
+                }
+                m_comparePapers.append(paper);
+                if (m_comparePapers.size() < 2) {
+                    m_litFinder->lookupAsync(m_litCompareB); // A 就绪 → 查 B
+                    return;
+                }
+                m_litResults = m_comparePapers; // 对比结果同样可入库（卡片两枚）
+                auto describe = [](const PaperInfo &p, const QString &tag) {
+                    return QStringLiteral(
+                               "[%1] 标题：%2\n作者：%3\n年份：%4｜发表：%5｜被引：%6"
+                               "｜高影响力引用：%7\n摘要：%8\n")
+                        .arg(tag, p.title,
+                             p.authors.isEmpty() ? QStringLiteral("未知")
+                                                 : p.authors.join(QStringLiteral("、")),
+                             p.year > 0 ? QString::number(p.year) : QStringLiteral("未知"),
+                             p.venue.isEmpty() ? QStringLiteral("未记录") : p.venue,
+                             p.citationCount >= 0 ? QString::number(p.citationCount)
+                                                  : QStringLiteral("无数据"),
+                             p.influentialCount >= 0 ? QString::number(p.influentialCount)
+                                                     : QStringLiteral("无数据"),
+                             p.abstract.left(400));
+                };
+                const QString material =
+                    QStringLiteral("文献A：\n%1\n\n文献B：\n%2")
+                        .arg(describe(m_comparePapers.at(0), QStringLiteral("A")),
+                             describe(m_comparePapers.at(1), QStringLiteral("B")));
+                m_assistant->setBusy(true, QStringLiteral("正在对比分析…"));
+                LlmUtils::ChatParams params;
+                params.maxNewTokens = 2048;
+                params.temperature = 0.3;
+                const QString prompt = QStringLiteral(
+                    "你是学术文献评审助手。以下是从 Semantic Scholar 取到的两篇论文元数据。"
+                    "请只依据材料对比两篇论文哪个更精良：\n"
+                    "1. 先输出一张 Markdown 管道表格（列：维度/文献A/文献B；行：被引数、年份、"
+                    "发表venue、核心方法与贡献、适用场景）——表格各格只准用材料内数据；\n"
+                    "2. 表格后给一行结论（「结论：文献A/B 更精良，因为…」引用具体数字）；\n"
+                    "3. 除表格与结论外不要输出其它内容；材料不足的格子如实写「材料未提供」。\n\n%1")
+                    .arg(material);
+                m_litChatReply = LlmUtils::postChat(
+                    prompt, params,
+                    [this](const QString &full) {
+                        m_litChatReply = nullptr;
+                        if (!m_assistant)
+                            return;
+                        // 表格行转 HTML（对话窗已带 table 样式）+ 结果卡片（可入库）
+                        m_assistant->finishAgentMessage(true, linkifyAnswer(mdTableToHtml(full))
+                                                                     + QStringLiteral("<br>")
+                                                                     + papersMaterialHtml());
+                        m_assistant->setBusy(false, QString());
+                        // 对比成稿持久化：入文献卡（Markdown 表格原样存，知识文档渲染走 mdrender）
+                        writeLiteratureCard(
+                            QStringLiteral("文献对比：%1 vs %2").arg(m_litResults.value(0).title,
+                                                                    m_litResults.value(1).title),
+                            full);
+                    },
+                    [this](const QString &err) {
+                        m_litChatReply = nullptr;
+                        if (!m_assistant)
+                            return;
+                        m_assistant->finishAgentMessage(
+                            false, QStringLiteral("文献对比失败：%1").arg(err.toHtmlEscaped()));
+                        m_assistant->setBusy(false, QString());
+                    },
+                    [this](const QString &soFar) {
+                        if (m_assistant)
+                            m_assistant->appendAgentDelta(soFar);
+                    });
+            });
+    // 下载完成 → 入库闭环（与 linkHandoutPdf 同管线：link + 解析任务）
+    connect(m_litFinder, &LiteratureFinder::downloadFinished, this,
+            [this](const QString &pdfPath, const QString &title) {
+                const QString video = m_playerWidget->currentFilePath();
+                if (!m_assistant)
+                    return;
+                if (!video.isEmpty()) {
+                    PdfDocStore::instance().link(video, pdfPath);
+                    enqueueTasks({ video }, TaskOp::ParsePdf, pdfPath, false,
+                                 QFileInfo(pdfPath).fileName());
+                    m_assistant->appendSystemMessage(
+                        QStringLiteral("《%1》已入库讲义，解析任务进行中——完成后即可就文献内容提问"
+                                       "（答案带页码引用）。")
+                            .arg(title.toHtmlEscaped()));
+                    Logger::instance().info(QStringLiteral("文献入库：%1 ← %2")
+                                                .arg(QFileInfo(video).fileName(), pdfPath));
+                } else {
+                    m_assistant->appendSystemMessage(
+                        QStringLiteral("《%1》已下载到 %2（当前无打开的视频，未挂讲义；"
+                                       "打开视频后可在讲义页手动关联）")
+                            .arg(title.toHtmlEscaped(), pdfPath.toHtmlEscaped()));
+                }
+            });
+    connect(m_litFinder, &LiteratureFinder::downloadProgress, this, [this](int pct) {
+        showStatusMessage(QStringLiteral("文献下载中… %1%").arg(pct), 1500);
+    });
+}
+
+// 查文献：检索 → 材料喂 LLM 流式点评（推荐+理由）→ 回答尾部附结果卡片（可入库）
+void MainWindow::dispatchFindPapers(const AgentCommand &cmd)
+{
+    const QString query = cmd.keyword.trimmed();
+    const auto replyText = [this](const QString &t) {
+        if (m_assistant) {
+            m_assistant->finishAgentMessage(true, t);
+            m_assistant->setBusy(false, QString());
+        }
+    };
+    if (query.isEmpty()) {
+        replyText(QStringLiteral("请告诉我要检索的主题或论文标题（如「查一下 transformer 相关论文」）。"));
+        return;
+    }
+    if (!aiClipAvailable()) {
+        replyText(QStringLiteral("文献点评需要在线 API Key（设置 → 在线 API）；检索本身免费，"
+                                 "配 Key 后即可让 AI 帮你筛选与点评。"));
+        return;
+    }
+    if (m_litFinder && m_litFinder->busy()) {
+        replyText(QStringLiteral("已有文献任务在跑，请稍候。"));
+        return;
+    }
+    if (m_litChatReply) { // 上一次点评流式未完：作废
+        ++m_litChatGen;
+        LlmUtils::cancelReply(m_litChatReply);
+        m_litChatReply = nullptr;
+    }
+    ensureLitFinder();
+    m_litQuery = query;
+    ++m_litChatGen;
+    m_assistant->setBusy(true, QStringLiteral("正在检索文献…"));
+    m_litFinder->searchAsync(query, 10);
+}
+
+// 对比文献：两篇逐一 S2 精确匹配 → 材料喂 LLM（Markdown 管道表格）→ 表转 HTML
+void MainWindow::dispatchComparePapers(const AgentCommand &cmd)
+{
+    const QString a = cmd.keyword.trimmed();
+    const QString b = cmd.question.trimmed();
+    const auto replyText = [this](const QString &t) {
+        if (m_assistant) {
+            m_assistant->finishAgentMessage(true, t);
+            m_assistant->setBusy(false, QString());
+        }
+    };
+    if (a.isEmpty() || b.isEmpty()) {
+        replyText(QStringLiteral("请给出要对比的两篇论文，例如「对比 Attention Is All You Need 和 BERT "
+                                 "哪个更精良」。"));
+        return;
+    }
+    if (!aiClipAvailable()) {
+        replyText(QStringLiteral("文献对比需要在线 API Key（设置 → 在线 API）。"));
+        return;
+    }
+    if (m_litFinder && m_litFinder->busy()) {
+        replyText(QStringLiteral("已有文献任务在跑，请稍候。"));
+        return;
+    }
+    if (m_litChatReply) {
+        ++m_litChatGen;
+        LlmUtils::cancelReply(m_litChatReply);
+        m_litChatReply = nullptr;
+    }
+    ensureLitFinder();
+    m_litCompareB = b;
+    m_comparePapers.clear();
+    ++m_litChatGen;
+    m_assistant->setBusy(true, QStringLiteral("正在查找文献元数据…"));
+    m_litFinder->lookupAsync(a);
+}
+
+// 「📥 入库」：下载文献 PDF → 挂当前视频讲义 → 入队解析（结果经 ensureLitFinder 的接线回流）
+void MainWindow::handlePaperDownload(int idx)
+{
+    if (idx < 0 || idx >= m_litResults.size()) {
+        if (m_assistant)
+            m_assistant->appendSystemMessage(
+                QStringLiteral("该文献已不在本次检索结果中，请重新检索后再入库。"));
+        return;
+    }
+    const PaperInfo p = m_litResults.at(idx);
+    if (m_litFinder && m_litFinder->busy()) {
+        if (m_assistant)
+            m_assistant->appendSystemMessage(QStringLiteral("已有文献下载在跑，请稍候。"));
+        return;
+    }
+    ensureLitFinder();
+    if (m_assistant)
+        m_assistant->appendSystemMessage(QStringLiteral("正在下载《%1》的 PDF…")
+                                             .arg(p.title.toHtmlEscaped()));
+    const QString papersDir = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation)
+                              + QStringLiteral("/papers");
+    m_litFinder->downloadPdfAsync(p, papersDir);
+}
+
+// ---- 文献层 Agent（L2-L4）：面向「当前打开文献」的深读/速读/翻译 ----
+//      材料硬约束=该文献页文本（绝不取视频转写）——与视频层严格分域
+
+// 文献层上下文守卫：返回打开的文献路径；未打开时给对话提示并返回空
+QString MainWindow::requireOpenPaper()
+{
+    const QString pdf = m_paperLibrary ? m_paperLibrary->openPdfPath() : QString();
+    if (pdf.isEmpty()) {
+        if (m_assistant)
+            m_assistant->appendSystemMessage(
+                QStringLiteral("请先在文献层双击打开一篇文献，我再针对它工作。"));
+        return QString();
+    }
+    return pdf;
+}
+
+// 组当前文献的页材料（预算内逐页拼 [第N页] 段）
+QString MainWindow::paperPagesMaterial(const QString &pdfPath, int budget) const
+{
+    QString material;
+    for (const PdfPageText &p : PdfDocStore::instance().pagesFor(pdfPath)) {
+        if (p.text.trimmed().isEmpty())
+            continue;
+        const QString block = QStringLiteral("[第%1页]\n%2\n\n").arg(p.page).arg(p.text);
+        if (material.size() + block.size() > budget)
+            break;
+        material += block;
+    }
+    return material;
+}
+
+// 文献层流式公共尾：成稿 → 落 documents（type 专属）→ 对话收尾
+void MainWindow::finishPaperDoc(const QString &pdfPath, const QString &type,
+                                const QString &title, const QString &body)
+{
+    if (DocumentStore::instance().upsertDocument(title.left(80), type, pdfPath, body,
+                                                 QStringLiteral("{}"))
+        > 0)
+        Logger::instance().info(QStringLiteral("文献文档已入知识库：%1").arg(title.left(40)));
+    if (m_assistant) {
+        m_assistant->finishAgentMessage(true,
+                                        AssistantDialog::linkifyAll(body, { pdfPath }));
+        m_assistant->setBusy(false, QString());
+        m_assistant->appendSystemMessage(
+            QStringLiteral("✅ 已存入知识库：《%1》").arg(title.toHtmlEscaped()));
+    }
+}
+
+// L2 文献层深读问答：材料=当前打开文献页文本，回答带 [第N页] 页锚点
+void MainWindow::dispatchPaperAsk(const QString &question)
+{
+    const QString pdf = requireOpenPaper();
+    if (pdf.isEmpty())
+        return;
+    if (!aiClipAvailable()) {
+        if (m_assistant) {
+            m_assistant->appendSystemMessage(QStringLiteral("文献深读需要在线 API Key（设置 → 在线 API）。"));
+        }
+        return;
+    }
+    if (m_litChatReply) {
+        ++m_litChatGen;
+        LlmUtils::cancelReply(m_litChatReply);
+        m_litChatReply = nullptr;
+    }
+    const QString material = paperPagesMaterial(pdf, 9000);
+    if (material.trimmed().isEmpty()) {
+        if (m_assistant)
+            m_assistant->appendSystemMessage(
+                QStringLiteral("这篇文献还没有可检索的文本（解析为空或纯扫描件）。"));
+        return;
+    }
+    const QString name = QFileInfo(pdf).completeBaseName();
+    ++m_litChatGen;
+    const int gen = m_litChatGen;
+    m_assistant->beginAgentMessage();
+    m_assistant->setBusy(true, QStringLiteral("正在精读《%1》…").arg(name));
+    LlmUtils::ChatParams params;
+    params.maxNewTokens = 2048;
+    params.temperature = 0.3;
+    const QString prompt = QStringLiteral(
+        "你是学术文献深读助手。以下是文献《%1》的全文材料（按页分段）。"
+        "请只依据材料回答用户问题：每条结论句末标注 [第N页] 页码（照抄材料页号）；"
+        "材料里没有的不要编造；材料不足时如实说明；控制在 600 字内。\n\n%2\n\n用户问题：%3")
+        .arg(name, material, question);
+    m_litChatReply = LlmUtils::postChat(
+        prompt, params,
+        [this, gen, pdf](const QString &full) {
+            m_litChatReply = nullptr;
+            if (gen != m_litChatGen || !m_assistant)
+                return;
+            // 页锚点链接化（候选表=本篇文献），对话可点开 PDF 定位
+            m_assistant->finishAgentMessage(true,
+                                            AssistantDialog::linkifyAll(full, { pdf }));
+            m_assistant->setBusy(false, QString());
+        },
+        [this, gen](const QString &err) {
+            m_litChatReply = nullptr;
+            if (gen != m_litChatGen || !m_assistant)
+                return;
+            m_assistant->finishAgentMessage(
+                false, QStringLiteral("深读失败：%1").arg(err.toHtmlEscaped()));
+            m_assistant->setBusy(false, QString());
+        });
+}
+
+// L3 速读笔记：全文材料 → 结构化笔记（背景/方法/结果/结论/一句话点评）→ 落知识库
+void MainWindow::dispatchPaperSummarize()
+{
+    const QString pdf = requireOpenPaper();
+    if (pdf.isEmpty())
+        return;
+    if (!aiClipAvailable()) {
+        showStatusMessage(QStringLiteral("速读笔记需要在线 API Key（设置 → 在线 API）"), 5000);
+        return;
+    }
+    if (m_litFinder && m_litFinder->busy()) {
+        showStatusMessage(QStringLiteral("已有文献任务在跑，请稍候。"), 4000);
+        return;
+    }
+    ensureLitFinder();
+    const QString name = QFileInfo(pdf).completeBaseName();
+    const int gen = ++m_litChatGen;
+    m_assistant->beginAgentMessage();
+    m_assistant->setBusy(true, QStringLiteral("正在速读《%1》…").arg(name));
+    LlmUtils::ChatParams params;
+    params.maxNewTokens = 2048;
+    params.temperature = 0.3;
+    const QString material = paperPagesMaterial(pdf, 12000);
+    const QString prompt = QStringLiteral(
+        "你是学术速读助手。以下是一篇论文的全文材料。请只依据材料输出一篇结构化速读笔记，"
+        "Markdown 格式，小节固定为：## 背景 / ## 方法 / ## 结果 / ## 结论 / ## 一句话点评。"
+        "各小节 2~4 句；只准使用材料内信息，材料不足的小节如实写「材料未提供」。\n\n%1")
+        .arg(material);
+    m_litChatReply = LlmUtils::postChat(
+        prompt, params,
+        [this, gen, pdf, name](const QString &full) {
+            m_litChatReply = nullptr;
+            if (gen != m_litChatGen || !m_assistant)
+                return;
+            finishPaperDoc(pdf, QStringLiteral("paper_notes"),
+                           QStringLiteral("《%1》· 速读笔记").arg(name), full);
+        },
+        [this, gen](const QString &err) {
+            m_litChatReply = nullptr;
+            if (gen != m_litChatGen || !m_assistant)
+                return;
+            m_assistant->finishAgentMessage(
+                false, QStringLiteral("速读失败：%1").arg(err.toHtmlEscaped()));
+            m_assistant->setBusy(false, QString());
+        },
+        [this, gen](const QString &soFar) {
+            if (gen == m_litChatGen && m_assistant)
+                m_assistant->appendAgentDelta(soFar);
+        });
+}
+
+// L4 对照翻译：当前阅读页 → 原文/译文逐段对照文档（术语一致、公式引用保留）
+void MainWindow::dispatchPaperTranslate()
+{
+    const QString pdf = m_paperLibrary ? m_paperLibrary->openPdfPath() : QString();
+    if (pdf.isEmpty()) {
+        showStatusMessage(QStringLiteral("请先在文献层打开一篇文献"), 5000);
+        return;
+    }
+    if (!aiClipAvailable()) {
+        showStatusMessage(QStringLiteral("翻译需要在线 API Key（设置 → 在线 API）"), 5000);
+        return;
+    }
+    if (m_litFinder && m_litFinder->busy()) {
+        showStatusMessage(QStringLiteral("已有文献任务在跑，请稍候。"), 4000);
+        return;
+    }
+    if (m_litChatReply) {
+        ++m_litChatGen;
+        LlmUtils::cancelReply(m_litChatReply);
+        m_litChatReply = nullptr;
+    }
+    const int page = m_paperLibrary->currentPage();
+    // 当前页文本（从解析页里取；扫描页无文本则如实报）
+    QString pageText;
+    for (const PdfPageText &p : PdfDocStore::instance().pagesFor(pdf))
+        if (p.page == page && !p.text.trimmed().isEmpty())
+            pageText = p.text;
+    if (pageText.trimmed().isEmpty()) {
+        showStatusMessage(QStringLiteral("第 %1 页没有可翻译的文本（可能为扫描页，视觉识别后重试）")
+                              .arg(page),
+                          6000);
+        return;
+    }
+    ensureLitFinder();
+    const QString name = QFileInfo(pdf).completeBaseName();
+    const int gen = ++m_litChatGen;
+    m_assistant->beginAgentMessage();
+    m_assistant->setBusy(true, QStringLiteral("正在翻译第 %1 页…").arg(page));
+    LlmUtils::ChatParams params;
+    params.maxNewTokens = 3072;
+    params.temperature = 0.2;
+    const QString prompt = QStringLiteral(
+        "你是学术翻译。把下面这页论文文本翻译成中文：\n"
+        "1. 逐段输出：每个英文原文段落后紧跟其中文翻译段落（译文以「译文：」开头）；\n"
+        "2. 专业术语首次出现时括号保留英文原词；公式、引用标记 [N]、变量名原样保留；\n"
+        "3. 不增译、不漏段、不总结；只输出译文内容，不要解释。\n\n%1")
+        .arg(pageText.left(8000));
+    m_litChatReply = LlmUtils::postChat(
+        prompt, params,
+        [this, gen, pdf, page, name, pageText](const QString &full) {
+            m_litChatReply = nullptr;
+            if (gen != m_litChatGen || !m_assistant)
+                return;
+            const QString body = QStringLiteral("## 原文（第 %1 页）\n\n%2\n\n## 中文翻译\n\n%3")
+                                     .arg(QString::number(page), pageText, full);
+            finishPaperDoc(pdf, QStringLiteral("translate"),
+                           QStringLiteral("《%1》· 翻译(第%2页)").arg(name).arg(page), body);
+        },
+        [this, gen](const QString &err) {
+            m_litChatReply = nullptr;
+            if (gen != m_litChatGen || !m_assistant)
+                return;
+            m_assistant->finishAgentMessage(
+                false, QStringLiteral("翻译失败：%1").arg(err.toHtmlEscaped()));
+            m_assistant->setBusy(false, QString());
+        },
+        [this, gen](const QString &soFar) {
+            if (gen == m_litChatGen && m_assistant)
+                m_assistant->appendAgentDelta(soFar);
+        });
+}
+
 
 // 画面抓取进对话（frame 指令与回答自动嵌帧共用）：
 // announce=true → 抓完作为一条完整回答（截图指令）；false → 附着在上一条回答下方
@@ -3532,8 +4285,11 @@ void MainWindow::finishQaAnswerWithFrames(const QString &video, const QString &a
 {
     if (!m_assistant)
         return;
-    const auto finishPlain = [this, &answer]() {
-        m_assistant->finishAgentMessage(true, AssistantDialog::linkifyTimestamps(answer));
+    // 讲义候选表按提问时的视频取（嵌帧回调可能晚于用户切走，currentFilePath 已不可靠）
+    const QStringList handoutDocs =
+        video.isEmpty() ? QStringList() : PdfDocStore::instance().pdfsForVideo(video);
+    const auto finishPlain = [this, &answer, &handoutDocs]() {
+        m_assistant->finishAgentMessage(true, AssistantDialog::linkifyAll(answer, handoutDocs));
         m_assistant->setBusy(false, QString());
     };
     if (video.isEmpty() || video != m_playerWidget->currentFilePath()
@@ -3567,7 +4323,7 @@ void MainWindow::finishQaAnswerWithFrames(const QString &video, const QString &a
     const qint64 durMs = m_playerWidget->durationMs();
     // QPointer 守卫：退出期 MainWindow 析构后 self 变空，池线程不再触碰成员
     QPointer<MainWindow> self = this;
-    QtConcurrent::run([self, gen, video, ff, msList, dir, durMs, answer]() {
+    QtConcurrent::run([self, gen, video, ff, msList, dir, durMs, answer, handoutDocs]() {
         QHash<qint64, QString> frames; // 引用时刻ms → 缩略图路径（失败的帧静默跳过）
         for (qint64 t : msList) {
             if (!self || gen != self->m_assistFrameGen)
@@ -3585,10 +4341,11 @@ void MainWindow::finishQaAnswerWithFrames(const QString &video, const QString &a
             return;
         QMetaObject::invokeMethod(
             self,
-            [self, gen, answer, frames]() {
+            [self, gen, answer, frames, handoutDocs]() {
                 if (gen != self->m_assistFrameGen || !self->m_assistant)
                     return;
-                self->m_assistant->finishAgentMessage(true, qaAnswerHtmlWithFrames(answer, frames));
+                self->m_assistant->finishAgentMessage(
+                    true, qaAnswerHtmlWithFrames(answer, frames, handoutDocs));
                 self->m_assistant->setBusy(false, QString());
             },
             Qt::QueuedConnection);

@@ -30,6 +30,7 @@
 #include "subtitlestore.h"
 #include "quizgenerator.h"
 #include "summarygenerator.h"
+#include "subtitletranslator.h"
 #include "textpolisher.h"
 
 #include <QElapsedTimer>
@@ -48,7 +49,7 @@ namespace {
 bool needsCompleteSubtitles(TaskOp op)
 {
     return op == TaskOp::Summary || op == TaskOp::Polish || op == TaskOp::Knowledge
-           || op == TaskOp::Cards || op == TaskOp::Quiz;
+           || op == TaskOp::Cards || op == TaskOp::Quiz || op == TaskOp::Translate;
 }
 
 // 断点处抓帧（【已上移共享】：实现见 src/kb/framegrabber.cpp，内容总结与知识卡片共用）。
@@ -220,6 +221,8 @@ void TaskManager::stopAll()
         m_frameOcr->stop();
     if (m_polisher)
         m_polisher->stop(); // 队列优化任务的 llama 进程不在 ProcessRegistry，须显式停
+    if (m_translator)
+        m_translator->stop(); // 作废在途翻译请求与排队块
     if (m_denoiseProc) {
         m_denoiseProc->kill();
         m_denoiseProc->deleteLater();
@@ -422,6 +425,9 @@ void TaskManager::runTask(int id)
         break;
     case TaskOp::Polish:
         beginPolish(item);
+        return;
+    case TaskOp::Translate:
+        beginTranslate(item);
         break;
     case TaskOp::Denoise:
         beginDenoise(item);
@@ -1409,6 +1415,86 @@ void TaskManager::runPolishNext()
         m_polisher->polishAsync(m_tasks.at(pidx).path, chunk);
 }
 
+// ---- 翻译字幕（双语，2026-11-13 自子项目移植）----
+// 读整片已识别字幕交 SubtitleTranslator 云端分块翻译（档位感知：免费 45 条/块+2 并发 /
+// 收费 90+6），译文按条写回 SubtitleStore（Cue.translation），完成后由主窗口固化成稿。
+// 目标语言取 设置→通用；内容已是目标语言则短路完成（输出单语）。
+void TaskManager::beginTranslate(const TaskItem &item)
+{
+    const int id = item.id;
+    const QString path = item.path;
+    const QVector<Subtitle::Cue> cues = SubtitleStore::instance().cues(path);
+    if (cues.isEmpty()) {
+        finishTask(id, false, QStringLiteral("没有可翻译的字幕（先识别字幕）"));
+        return;
+    }
+    if (!SubtitleTranslator::available()) {
+        finishTask(id, false,
+                   QStringLiteral("翻译不可用（未配置在线 API Key，见 设置→在线 API）"));
+        return;
+    }
+    const QString target = AppSettings::translateTargetLang();
+    const QString src = SubtitleTranslator::guessSourceLang(cues);
+    if (!src.isEmpty() && src == target) {
+        // 内容已是目标语言：诚实短路而非假装翻译一遍
+        finishTask(id, true, QStringLiteral("内容已是%1，无需翻译（保持单语）")
+                                  .arg(SubtitleTranslator::targetLangName(target)));
+        return;
+    }
+    if (!m_translator) {
+        m_translator = new SubtitleTranslator(this);
+        // 回调一律过双守卫（在跑且是本任务）：取消/清队后的迟到信号不得写库
+        connect(m_translator, &SubtitleTranslator::chunkProgress, this,
+                [this](const QString &, int done, int total) {
+                    if (m_translateTaskId >= 0 && m_translateTaskId == m_runningId)
+                        setStatus(m_runningId, TaskState::Running,
+                                  QStringLiteral("翻译字幕（块 %1/%2）…").arg(done).arg(total));
+                });
+        connect(m_translator, &SubtitleTranslator::chunkFailed, this,
+                [this](const QString &, int start, int count, const QString &reason) {
+                    Q_UNUSED(start);
+                    Q_UNUSED(reason);
+                    if (m_translateTaskId >= 0 && m_translateTaskId == m_runningId)
+                        m_translateFailedCues += count; // 该段保留原声单语，完成文案如实汇报
+                });
+        connect(m_translator, &SubtitleTranslator::finished, this,
+                [this](const QString &p, const QVector<QString> &translations,
+                       int translatedCount) {
+                    Q_UNUSED(translatedCount);
+                    if (m_translateTaskId < 0 || m_translateTaskId != m_runningId)
+                        return; // 已取消：stop 已作废在途，迟到的 finished 直接丢弃
+                    const int id = m_translateTaskId;
+                    m_translateTaskId = -1;
+                    // 译文按下标写回存储（空=该条保留原声单语，绝不漂移）
+                    SubtitleStore &store = SubtitleStore::instance();
+                    QVector<Subtitle::Cue> cues = store.cues(p);
+                    int applied = 0;
+                    for (int i = 0; i < cues.size() && i < translations.size(); ++i) {
+                        if (!translations.at(i).trimmed().isEmpty()) {
+                            cues[i].translation = translations.at(i);
+                            ++applied;
+                        }
+                    }
+                    store.setCues(p, cues); // cuesChanged → 画面/编辑器即时刷新
+                    const bool ok = applied > 0;
+                    finishTask(id, ok,
+                               ok ? QStringLiteral("双语字幕就绪：%1/%2 条译文%3")
+                                       .arg(applied)
+                                       .arg(cues.size())
+                                       .arg(m_translateFailedCues > 0
+                                                ? QStringLiteral("（%1 条翻译失败保留单语）")
+                                                      .arg(m_translateFailedCues)
+                                                : QString())
+                                  : QStringLiteral("翻译失败：未获得任何译文（检查网络/API Key）"));
+                    m_translateFailedCues = 0;
+                });
+    }
+    m_translateTaskId = id;
+    m_translateFailedCues = 0;
+    setStatus(id, TaskState::Running, QStringLiteral("翻译字幕…"));
+    m_translator->translateAsync(path, cues, target);
+}
+
 // ---- 单任务取消：杀进度 ----
 
 void TaskManager::cancelTask(int id)
@@ -1446,6 +1532,14 @@ void TaskManager::cancelTask(int id)
     case TaskOp::Summary:
         if (m_summaryGen)
             m_summaryGen->stop();
+        finishCancelled(id, QStringLiteral("用户取消"));
+        return;
+    case TaskOp::Translate:
+        // stop 作废在途请求与排队块，finished 不再发；已写库的部分译文丢弃（未写）
+        if (m_translator)
+            m_translator->stop();
+        m_translateTaskId = -1;
+        m_translateFailedCues = 0;
         finishCancelled(id, QStringLiteral("用户取消"));
         return;
     case TaskOp::AiClip:

@@ -13,12 +13,13 @@
 
 namespace Subtitle {
 
-// 一条字幕：时间轴毫秒 + 文本 + 关键词
+// 一条字幕：时间轴毫秒 + 文本 + 译文（双语第二行）+ 关键词
 struct Cue
 {
     qint64 start = 0;
     qint64 end = 0;
     QString text;
+    QString translation; // 译文（2026-11-13 自子项目移植双语功能；空 = 无译文/单语）
     QStringList keywords;
 
     bool isValid() const { return start >= 0 && end > start && !text.trimmed().isEmpty(); }
@@ -46,8 +47,12 @@ inline std::optional<Cue> mergeBoundaryCues(const Cue &prev, const Cue &first)
 {
     if (prev.start >= first.start)
         return std::nullopt; // prev 须确在本窗之前
-    if (prev.end <= first.start + 200)
-        return std::nullopt; // prev 未跨过本窗起点：只是相邻两句（句尾+0.8s 垫尾不算）
+    // prev.end 带 0.8s 起步的读秒垫尾（末 token+0.8+0.04*字数）：短停顿的真实口语
+    // 重复（“第一小题…(0.4s)…第一小题很重要”）的 prev.end 也会盖过 first.start，
+    // 阈值须高于垫尾量级——只有明显越过垫尾（重叠段音频确有几百 ms）才算跨界重复
+    // 转写，否则会把用户真实重复说的话删掉
+    if (prev.end <= first.start + 900)
+        return std::nullopt;
     const QString &a = prev.text;
     const QString &b = first.text;
     if (a.isEmpty() || b.isEmpty())
@@ -148,9 +153,13 @@ inline QByteArray toSrt(const QVector<Cue> &cues)
     QString out;
     for (int i = 0; i < cues.size(); ++i) {
         const Cue &c = cues.at(i);
+        // 双语：有译文时正文两行（原声行 + 译文行，SRT 原生多行）——子项目同款合并口径
+        QString body = c.text;
+        if (!c.translation.trimmed().isEmpty())
+            body += QLatin1Char('\n') + c.translation.trimmed();
         out += QStringLiteral("%1\n%2 --> %3\n%4\n\n")
                    .arg(i + 1)
-                   .arg(msToSrtTime(c.start), msToSrtTime(c.end), c.text);
+                   .arg(msToSrtTime(c.start), msToSrtTime(c.end), body);
     }
     return out.toUtf8();
 }

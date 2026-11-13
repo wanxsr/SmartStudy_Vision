@@ -11,7 +11,6 @@ enum class TaskOp
 {
     Subtitle, // 生成字幕
     Clip,     // 段落断点检测
-    Silence, // 静音分析
     // Summary 为"汇总型"任务（内容总结）：读取该视频已识别字幕交给云端大模型，
     // 只对当前视频触发；若该视频字幕识别未完整（队列/live 字幕任务进行中）则排队等待
     Summary, // 内容总结
@@ -49,7 +48,17 @@ enum class TaskOp
     // 可选 RIFE 插帧 / Real-ESRGAN 超分）生成临时目录的高画质副本，完成后播放器
     // 无缝换源。产物按配置指纹缓存（同 Denoise 副本语义）。只读源文件，
     // 不参与"队列任务阻塞播放"互斥（生成期间要能切回该视频）
-    Remaster // 生成AI画质副本
+    Remaster, // 生成AI画质副本
+    // ParsePdf 为"处理型"任务（解析讲义/论文 PDF）：文本层逐页抽取 + 扫描页视觉 OCR
+    // 兜底，逐页文本入 pdf_docs 表（供 AI 问答第三材料源与时刻↔页码对齐）。
+    // 任务行 path=视频路径（purge/课程守卫复用）、arg=PDF 绝对路径。只读型，
+    // 不参与播放互斥
+    ParsePdf, // 解析 PDF（讲义/论文）
+    // Translate 为"汇总型"任务（翻译字幕/双语，2026-11-13 自子项目移植）：读该视频
+    // 已识别字幕整片分块交云端大模型翻译，译文按条写回字幕存储（Cue.translation，
+    // 空串=该条保留原声单语）。等字幕识别完整才可执行（needsCompleteSubtitles）。
+    // 只读原文型，不参与播放互斥
+    Translate // 翻译字幕（双语）
 };
 
 inline QString taskOpName(TaskOp op)
@@ -59,8 +68,6 @@ inline QString taskOpName(TaskOp op)
         return QStringLiteral("识别字幕");
     case TaskOp::Clip:
         return QStringLiteral("检测标签");
-    case TaskOp::Silence:
-        return QStringLiteral("分析静音");
     case TaskOp::Summary:
         return QStringLiteral("内容总结");
     case TaskOp::AiClip:
@@ -81,6 +88,10 @@ inline QString taskOpName(TaskOp op)
         return QStringLiteral("生成自测题");
     case TaskOp::Remaster:
         return QStringLiteral("生成AI画质副本");
+    case TaskOp::ParsePdf:
+        return QStringLiteral("解析 PDF");
+    case TaskOp::Translate:
+        return QStringLiteral("翻译字幕");
     }
     return QString();
 }
@@ -88,7 +99,7 @@ inline QString taskOpName(TaskOp op)
 // 该任务是否是有意义的"批量工作"（决定互斥/总数/自动执行参与）
 inline bool isBatchOp(TaskOp op)
 {
-    return op == TaskOp::Subtitle || op == TaskOp::Clip || op == TaskOp::Silence
+    return op == TaskOp::Subtitle || op == TaskOp::Clip
            || op == TaskOp::Polish || op == TaskOp::Denoise || op == TaskOp::Remaster;
 }
 
@@ -108,12 +119,16 @@ inline bool isBatchOp(TaskOp op)
 //  · 生成AI画质副本：幂等的缓存生成（配置指纹命中则秒完成，同降噪副本），且
 //    设置一变缓存键即变必须允许重跑，挡住会让画质页的「生成副本」按钮失效。
 //  · 优化字幕：改为手动触发后，用户改完字幕常想重新校对；已完成也须允许再入队。
+//  · 解析 PDF：幂等的缓存生成（PDF 未变则秒完成，同降噪副本语义）；PDF 文件被
+//    重新导出后（size/mtime 变）旧解析作废，必须允许重新入队解析。
+//  · 翻译字幕：改完文本/换目标语言后须可重翻（重跑=整片译文重算替换），已完成也放行。
 inline bool repeatableAfterDone(TaskOp op)
 {
     return op == TaskOp::Clip || op == TaskOp::AiClip || op == TaskOp::Summary
            || op == TaskOp::Polish || op == TaskOp::Denoise || op == TaskOp::Cards
            || op == TaskOp::Knowledge || op == TaskOp::MindMap || op == TaskOp::Keyframes
-           || op == TaskOp::Quiz || op == TaskOp::Remaster;
+           || op == TaskOp::Quiz || op == TaskOp::Remaster || op == TaskOp::ParsePdf
+           || op == TaskOp::Translate;
 }
 
 // addTasks 的入队结果：added 为实际入队条数；pending/completed 为被跳过的原因计数

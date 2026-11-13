@@ -151,18 +151,6 @@ QColor clipMarkerColor()
     return v.isValid() ? v.value<QColor>() : Theme::colorGold();
 }
 
-double silenceNoiseDb()
-{
-    QSettings s;
-    return s.value(QStringLiteral("silence/noiseDb"), -35.0).toDouble();
-}
-
-double silenceMinSeconds()
-{
-    QSettings s;
-    return s.value(QStringLiteral("silence/minSeconds"), 0.6).toDouble();
-}
-
 QString asrEngine()
 {
     QSettings s;
@@ -212,22 +200,27 @@ bool autoRecognizeSubtitles()
     return s.value(QStringLiteral("subtitle/autoRecognize"), true).toBool();
 }
 
+QString translateTargetLang()
+{
+    QSettings s;
+    const QString lang =
+        s.value(QStringLiteral("translate/targetLang"), QStringLiteral("zh")).toString().trimmed();
+    static const QStringList kAllowed = {QStringLiteral("zh"), QStringLiteral("en"),
+                                         QStringLiteral("ja"), QStringLiteral("ko")};
+    return kAllowed.contains(lang, Qt::CaseInsensitive) ? lang.toLower()
+                                                        : QStringLiteral("zh");
+}
+
+bool translateAutoAfterRecognize()
+{
+    QSettings s;
+    return s.value(QStringLiteral("translate/autoAfterRecognize"), false).toBool();
+}
+
 int seekStepSeconds()
 {
     QSettings s;
     return qBound(5, s.value(QStringLiteral("playback/seekStepSec"), 10).toInt(), 30);
-}
-
-QString llamaCliPath()
-{
-    QSettings s;
-    return s.value(QStringLiteral("llm/cli")).toString().trimmed();
-}
-
-QString polishModelPath()
-{
-    QSettings s;
-    return s.value(QStringLiteral("llm/polishModel")).toString().trimmed();
 }
 
 QString llmApiBase()
@@ -262,6 +255,18 @@ QString llmApiVisionModel()
 {
     QSettings s;
     return s.value(QStringLiteral("llm/apiVisionModel")).toString().trimmed();
+}
+
+QString visionApiBase()
+{
+    QSettings s;
+    return s.value(QStringLiteral("llm/visionApiBase")).toString().trimmed();
+}
+
+QString visionApiKey()
+{
+    QSettings s;
+    return s.value(QStringLiteral("llm/visionApiKey")).toString().trimmed();
 }
 
 QString denoiseMode()
@@ -378,7 +383,6 @@ SettingsDialog::SettingsDialog(const QList<ShortcutRow> &shortcuts, QWidget *par
     };
     addPage(makeGeneralPage(), QStringLiteral("通用/引擎"));
     addPage(makeSubtitlePage(), QStringLiteral("字体"));
-    addPage(makeSilencePage(), QStringLiteral("静音检测"));
     addPage(makeDenoisePage(), QStringLiteral("降噪"));
     addPage(makeEnhancePage(), QStringLiteral("画质"));
     addPage(makeApiPage(), QStringLiteral("在线 API"));
@@ -489,7 +493,7 @@ QWidget *SettingsDialog::makeGeneralPage()
 #endif
     addBrowseRow(m_ffmpeg, QStringLiteral("ffmpeg 路径"), ffmpegFilter, w);
     form->addRow(QStringLiteral(""),
-                 wrappedLabel(QStringLiteral("用于静音分析、字幕时长探测与视频导出。"), w));
+                 wrappedLabel(QStringLiteral("用于字幕时长探测与视频导出。"), w));
 
     // ---- 语音识别引擎：SenseVoice（本地）为主，模拟引擎供流程体验 ----
     m_engineCombo = new QComboBox(w);
@@ -543,37 +547,31 @@ QWidget *SettingsDialog::makeGeneralPage()
     m_asrLang->setCurrentIndex(langIdx < 0 ? 0 : langIdx);
     form->addRow(QStringLiteral("识别语言"), m_asrLang);
 
-    // ---- 本地校对引擎：字幕校对优先在线 API，未配置/失败时回退本地 Qwen(1.5B) ----
-    form->addRow(QStringLiteral(""),
-                 new QLabel(QStringLiteral("本地校对模型（在线不可用时回退）"), w));
-    m_llamaCli = new QLineEdit(AppSettings::llamaCliPath(), w);
-#ifdef Q_OS_WIN
-    m_llamaCli->setPlaceholderText(
-        QStringLiteral("llama-cli.exe；留空自动在程序目录 tools/llama 查找"));
-    const QString llamaFilter = QStringLiteral("llama-cli (llama-cli.exe);;所有文件 (*)");
-#else
-    m_llamaCli->setPlaceholderText(
-        QStringLiteral("llama-cli；留空自动在程序目录 tools/llama 查找"));
-    const QString llamaFilter = QStringLiteral("llama-cli (llama-cli);;所有文件 (*)");
-#endif
-    addBrowseRow(m_llamaCli, QStringLiteral("llama-cli"), llamaFilter, w);
+    // ---- 字幕翻译（2026-11-13 自子项目移植）：目标语言 + 自动翻译开关 ----
+    m_translateLang = new QComboBox(w);
+    m_translateLang->addItem(QStringLiteral("简体中文"), QStringLiteral("zh"));
+    m_translateLang->addItem(QStringLiteral("English"), QStringLiteral("en"));
+    m_translateLang->addItem(QStringLiteral("日本語"), QStringLiteral("ja"));
+    m_translateLang->addItem(QStringLiteral("한국어"), QStringLiteral("ko"));
+    const int trIdx = m_translateLang->findData(AppSettings::translateTargetLang());
+    m_translateLang->setCurrentIndex(trIdx < 0 ? 0 : trIdx);
+    form->addRow(QStringLiteral("字幕翻译目标语言"), m_translateLang);
+    m_autoTranslateChk = new QCheckBox(QStringLiteral("识别完成后自动翻译（双语字幕）"), w);
+    m_autoTranslateChk->setChecked(AppSettings::translateAutoAfterRecognize());
+    m_autoTranslateChk->setToolTip(QStringLiteral(
+        "开启后：字幕识别（含 AI 校对）完成即自动入队「翻译字幕」任务；默认关，"
+        "手动入口在字幕面板「翻译字幕」按钮 / 工具菜单 / 课程列表右键。仅走云端（需 API Key）"));
+    form->addRow(QStringLiteral(""), m_autoTranslateChk);
 
-    m_polishModel = new QComboBox(w);
-    makeComboShrinkable(m_polishModel);
-    populateModelCombo(m_polishModel, AppSettings::polishModelPath(),
-                       LlmUtils::availableGgufModels(),
-                       QStringLiteral("自动（推荐 1.5B）"));
-    form->addRow(QStringLiteral("校对模型"), m_polishModel);
-
+    // ---- 说明（识别本地离线；校对/总结等文本后处理统一走「在线 API」云端） ----
     auto *tip = new QLabel(
         QStringLiteral("SenseVoice：中文最准最快（约 17 倍实时）；模型可在下拉里选，"
                        "新下载的模型放到 tools/sherpa 后会自动出现在列表里。\n"
-                       "字幕校对（手动触发）：配置了「在线 API」Key 时优先走在线大模型；"
-                       "未配置或在线请求失败时回退本地 Qwen（llama-cli / llama-server + GGUF，"
-                       "自动发现 tools/llama 下的 *.gguf）。识别完成后不会自动执行，"
-                       "点「工具 → AI 优化字幕」、字幕面板「AI 校对字幕」或课程列表右键即可校对。\n"
-                       "内容总结 / AI 自动标签同样走「在线 API」页的云端免费大模型（需填 Key）。\n"
-                       "留空的路径项将自动在程序目录 tools/ 下查找。"),
+                       "字幕校对（手动触发）：仅走「在线 API」页的云端大模型（需填 Key，"
+                       "免费）。识别完成后不会自动执行，点「工具 → AI 优化字幕」、"
+                       "字幕面板「AI 校对字幕」或课程列表右键即可校对。\n"
+                       "内容总结 / AI 自动标签同样走「在线 API」页的云端免费大模型。\n"
+                       "语音识别全流程本地离线，不依赖任何云端服务。"),
         w);
     tip->setWordWrap(true);
     form->addRow(QStringLiteral(""), tip);
@@ -756,67 +754,6 @@ void SettingsDialog::updateFontPreview()
     m_fontPreview->setTextFormat(Qt::RichText);
     m_fontPreview->setText(QStringLiteral("字幕预览示例：今天讲<span style=\"color:%1;\">二叉树</span>的遍历 123")
                                .arg(m_keywordColor.name()));
-}
-
-QWidget *SettingsDialog::makeSilencePage()
-{
-    auto *w = new QWidget(this);
-    auto *form = new QFormLayout(w);
-    form->setContentsMargins(16, 16, 16, 16);
-
-    auto *noise = new QSpinBox(w);
-    noise->setRange(-60, -20);
-    noise->setSingleStep(5);
-    noise->setSuffix(QStringLiteral(" dB"));
-    noise->setValue(qRound(AppSettings::silenceNoiseDb()));
-    auto *minSec = new QDoubleSpinBox(w);
-    minSec->setRange(0.1, 2.0);
-    minSec->setSingleStep(0.1);
-    minSec->setSuffix(QStringLiteral(" 秒"));
-    minSec->setValue(AppSettings::silenceMinSeconds());
-
-    // 灵敏度档位：把 dB 门限翻译成人话（档位只改门限值，仍是同一个旋钮）
-    m_sensCombo = new QComboBox(w);
-    m_sensCombo->addItems({QStringLiteral("高（细碎停顿也检出）"),
-                           QStringLiteral("中（默认）"),
-                           QStringLiteral("低（只切明显长静音）")});
-    makeComboShrinkable(m_sensCombo);
-    const int db = qRound(AppSettings::silenceNoiseDb());
-    m_sensCombo->setCurrentIndex(db <= -45 ? 0 : db >= -25 ? 2 : 1);
-    connect(m_sensCombo, &QComboBox::currentIndexChanged, this, [this, noise](int idx) {
-        noise->setValue(idx == 0 ? -45 : idx == 2 ? -25 : -35);
-    });
-    connect(noise, QOverload<int>::of(&QSpinBox::valueChanged), this, [this](int v) {
-        m_noiseDb = v;
-        m_sensCombo->blockSignals(true);
-        m_sensCombo->setCurrentIndex(v <= -45 ? 0 : v >= -25 ? 2 : 1);
-        m_sensCombo->blockSignals(false);
-    });
-
-    // 导出切静音时每段首尾保留的缓冲：太小衔接生硬，太大留杂音
-    m_keepMarginSpin = new QSpinBox(w);
-    m_keepMarginSpin->setRange(100, 500);
-    m_keepMarginSpin->setSingleStep(50);
-    m_keepMarginSpin->setSuffix(QStringLiteral(" ms"));
-    m_keepMarginSpin->setValue(AppSettings::silenceKeepMarginMs());
-    m_keepMargin = m_keepMarginSpin->value();
-    connect(m_keepMarginSpin, QOverload<int>::of(&QSpinBox::valueChanged), this,
-            [this](int v) { m_keepMargin = v; });
-
-    form->addRow(QStringLiteral("检测灵敏度"), m_sensCombo);
-    form->addRow(QStringLiteral("判定为静音的噪声门限"), noise);
-    form->addRow(QStringLiteral("最短静音时长"), minSec);
-    form->addRow(QStringLiteral("导出切静音保留缓冲"), m_keepMarginSpin);
-    form->addRow(QStringLiteral(""),
-                 wrappedLabel(QStringLiteral("门限数值越大（越接近 0）判定越宽松；导出切静音时每段"
-                                           "首尾各保留缓冲时长，避免语音衔接生硬。"),
-                            w));
-
-    m_noiseDb = noise->value();
-    m_minSec = minSec->value();
-    connect(minSec, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this,
-            [this](double v) { m_minSec = v; });
-    return w;
 }
 
 // 音频降噪（独立成页）：算法/强度全局档位，播放副本与导出共用同一份滤镜链。
@@ -1226,8 +1163,9 @@ void SettingsDialog::pushAgentOptionsToStages(const VideoFx::Options &opt)
 }
 
 // 在线大模型 API（内容总结专用页，与本地引擎分开）：
-// 默认免费大模型 = 智谱 GLM-4-Flash-250414（bigmodel.cn 注册即得免费 Key）。
-// 任何 OpenAI 兼容服务均可（DeepSeek/Kimi/SiliconFlow…），请求失败直接报错。
+// 默认免费大模型 = 智谱 GLM（bigmodel.cn 注册即得免费 Key）。
+// 任何 OpenAI 兼容服务均可（DeepSeek/Kimi/SiliconFlow…），请求失败直接报错；
+// 服务商预设一键填地址与模型名，接高端模型后把档位切「收费」放宽并发与分块预算。
 QWidget *SettingsDialog::makeApiPage()
 {
     auto *w = new QWidget(this);
@@ -1235,9 +1173,28 @@ QWidget *SettingsDialog::makeApiPage()
     form->setLabelAlignment(Qt::AlignRight);
 
     auto *head = wrappedLabel(
-        QStringLiteral("内容总结 / AI 校对字幕优先走在线大模型 API（默认免费 GLM-4-Flash-250414）。"),
-        w);
+        QStringLiteral("内容总结 / AI 问答 / 断点识别等云端调用走 OpenAI 兼容 API（默认免费智谱 GLM）。"
+                       "可接入 DeepSeek 等高端模型：预设一键填地址与模型名，粘贴对应 Key，"
+                       "档位选「收费」即可（云端并发 2→6、分块预算同步放宽）。"), w);
     form->addRow(QStringLiteral(""), head);
+
+    // 服务商预设：只改写下方地址/模型名输入框（保存才生效；Key 自己粘贴）。
+    // 默认停在「不更改」，避免每次打开设置都重置用户已配置的值
+    m_apiPreset = new QComboBox(w);
+    m_apiPreset->addItem(QStringLiteral("智谱 GLM（免费，open.bigmodel.cn 注册）"));
+    m_apiPreset->addItem(QStringLiteral("DeepSeek"));
+    m_apiPreset->addItem(QStringLiteral("硅基流动 SiliconFlow"));
+    m_apiPreset->addItem(QStringLiteral("不更改 / 自定义"));
+    m_apiPreset->setCurrentIndex(3);
+    form->addRow(QStringLiteral("服务商预设"), m_apiPreset);
+
+    // 模型档位：决定云端并发闸（免费 2 / 收费 6）与校对/翻译的分块预算。此前该开关
+    // 只在字幕工具子项目里，主程序补上同一开关（读写同一键 llm/apiTier）
+    m_apiTier = new QComboBox(w);
+    m_apiTier->addItem(QStringLiteral("免费档（并发 2，智谱免费 Key 适用）"));
+    m_apiTier->addItem(QStringLiteral("收费档（并发 6，DeepSeek 等付费模型选这个）"));
+    m_apiTier->setCurrentIndex(LlmUtils::cloudTierPaid() ? 1 : 0);
+    form->addRow(QStringLiteral("模型档位"), m_apiTier);
 
     m_apiBase = new QLineEdit(AppSettings::llmApiBase(), w);
     m_apiBase->setPlaceholderText(
@@ -1252,20 +1209,54 @@ QWidget *SettingsDialog::makeApiPage()
 
     m_apiModel = new QLineEdit(AppSettings::llmApiModel(), w);
     m_apiModel->setPlaceholderText(
-        QStringLiteral("默认 glm-4-flash-250414（免费）；可换任意在线模型名"));
+        QStringLiteral("默认 glm-4-flash-250414（免费）；可换 deepseek-chat 等任意模型名"));
     form->addRow(QStringLiteral("模型名"), m_apiModel);
+
+    // ---- 视觉 API（扫描页 OCR / 断点画面识别）：留空跟随主 API ----
+    // 主 API 换成 DeepSeek 等纯文本服务时，视觉调用可单独留在智谱（DeepSeek 官方
+    // 接口暂无视觉模型），文本与视觉两路互不干扰
+    form->addRow(QStringLiteral(""),
+                 wrappedLabel(QStringLiteral("视觉 API（扫描页 OCR / 断点画面识别；留空=跟随上方主 API）"), w));
+    m_visionApiBase = new QLineEdit(AppSettings::visionApiBase(), w);
+    m_visionApiBase->setPlaceholderText(
+        QStringLiteral("留空=跟随上方 API 地址；可单独填视觉服务商地址"));
+    form->addRow(QStringLiteral("视觉 API 地址"), m_visionApiBase);
+
+    m_visionApiKey = new QLineEdit(AppSettings::visionApiKey(), w);
+    m_visionApiKey->setEchoMode(QLineEdit::Password);
+    m_visionApiKey->setPlaceholderText(QStringLiteral("留空=跟随上方 API Key"));
+    form->addRow(QStringLiteral("视觉 API Key"), m_visionApiKey);
 
     m_apiVisionModel = new QLineEdit(AppSettings::llmApiVisionModel(), w);
     m_apiVisionModel->setPlaceholderText(
-        QStringLiteral("默认 glm-4v-flash（免费图像理解）；结合断点画面总结时使用"));
+        QStringLiteral("默认 glm-4v-flash（智谱免费视觉）；可换任意多模态模型名"));
     form->addRow(QStringLiteral("视觉模型名"), m_apiVisionModel);
 
+    // 预设联动：改写地址/模型名输入框（不动 Key）
+    connect(m_apiPreset, &QComboBox::currentIndexChanged, this, [this](int idx) {
+        switch (idx) {
+        case 0: // 智谱：清空即回内置默认（地址/模型空值 = 智谱 glm-4-flash-250414）
+            m_apiBase->clear();
+            m_apiModel->clear();
+            break;
+        case 1: // DeepSeek：官方 OpenAI 兼容端点；模型名可再手改 deepseek-reasoner 等
+            m_apiBase->setText(QStringLiteral("https://api.deepseek.com"));
+            m_apiModel->setText(QStringLiteral("deepseek-chat"));
+            break;
+        case 2: // 硅基流动：聚合平台，模型名按其控制台所订模型填写
+            m_apiBase->setText(QStringLiteral("https://api.siliconflow.cn/v1"));
+            m_apiModel->clear();
+            break;
+        default:
+            break; // 不更改：保持当前输入
+        }
+    });
+
     auto *tip = new QLabel(
-        QStringLiteral("内容总结只走云端免费 API（智谱 GLM-4-Flash-250414，open.bigmodel.cn 注册即得"
-                       "免费 Key），长视频总结分块请求、速度快不吃本机内存。\n"
-                       "AI 校对字幕：配置了 Key 就优先用这里的在线模型；未配置 Key 时用本地 Qwen，"
-                       "在线请求失败也会自动回退本地。\n"
-                       "未配置 Key 时点生成总结会明确提示；请求失败也会直接报错（检查网络/Key）。"),
+        QStringLiteral("预设只改写地址/模型名输入框，保存后生效；Key 请到对应服务商官网注册获取。\n"
+                       "视觉 API 与主 API 可指向不同服务商：主 API 用 DeepSeek 等纯文本高端模型时，"
+                       "扫描页/画面识别仍可留在智谱视觉模型。\n"
+                       "未配置 Key 时点生成会明确提示；请求失败也会直接报错（检查网络/Key）。"),
         w);
     tip->setWordWrap(true);
     form->addRow(QStringLiteral(""), tip);
@@ -1376,15 +1367,27 @@ void SettingsDialog::save()
     }
     s.setValue(QStringLiteral("asr/language"),
                m_asrLang ? m_asrLang->currentData().toString() : QStringLiteral("auto"));
-    s.setValue(QStringLiteral("llm/cli"), m_llamaCli->text().trimmed());
-    s.setValue(QStringLiteral("llm/polishModel"),
-               m_polishModel ? m_polishModel->currentData().toString() : QString());
     s.setValue(QStringLiteral("llm/apiBase"), m_apiBase ? m_apiBase->text().trimmed() : QString());
+    // 字幕翻译（双语）：目标语言 + 自动翻译开关
+    if (m_translateLang)
+        s.setValue(QStringLiteral("translate/targetLang"),
+                   m_translateLang->currentData().toString());
+    if (m_autoTranslateChk)
+        s.setValue(QStringLiteral("translate/autoAfterRecognize"), m_autoTranslateChk->isChecked());
     s.setValue(QStringLiteral("llm/apiKey"), m_apiKey ? m_apiKey->text().trimmed() : QString());
     s.setValue(QStringLiteral("llm/apiModel"),
                m_apiModel ? m_apiModel->text().trimmed() : QString());
     s.setValue(QStringLiteral("llm/apiVisionModel"),
                m_apiVisionModel ? m_apiVisionModel->text().trimmed() : QString());
+    s.setValue(QStringLiteral("llm/visionApiBase"),
+               m_visionApiBase ? m_visionApiBase->text().trimmed() : QString());
+    s.setValue(QStringLiteral("llm/visionApiKey"),
+               m_visionApiKey ? m_visionApiKey->text().trimmed() : QString());
+    // 模型档位（free/paid）：云端并发闸（LlmUtils::cloudMaxInFlight）与校对/翻译
+    // 分层并发按此取值；换 DeepSeek 等收费模型后应选「收费」
+    s.setValue(QStringLiteral("llm/apiTier"),
+               m_apiTier && m_apiTier->currentIndex() == 1 ? QStringLiteral("paid")
+                                                           : QStringLiteral("free"));
     // 降噪三要素先算出再写：与保存前对比得 denoiseChanged（副本缓存键含该指纹，
     // 变了主窗口要对当前播放视频删旧副本、按新配置重建）
     const QString dnMode = m_denoiseMode && m_denoiseMode->currentIndex() == 1
@@ -1449,14 +1452,11 @@ void SettingsDialog::save()
     s.setValue(QStringLiteral("subtitle/bgOpacity"), m_bgOpacity);
     s.setValue(QStringLiteral("subtitle/bottomMargin"), m_margin);
     s.setValue(QStringLiteral("subtitle/weight"), m_weight);
-    s.setValue(QStringLiteral("silence/keepMargin"), m_keepMargin);
     s.setValue(QStringLiteral("subtitle/fontFamily"), m_fontFamily);
     s.setValue(QStringLiteral("subtitle/textColor"), m_textColor);
     s.setValue(QStringLiteral("subtitle/fontSize"), m_fontSize);
     s.setValue(QStringLiteral("subtitle/keywordColor"), m_keywordColor);
     s.setValue(QStringLiteral("clip/markerColor"), m_markerColor);
-    s.setValue(QStringLiteral("silence/noiseDb"), m_noiseDb);
-    s.setValue(QStringLiteral("silence/minSeconds"), m_minSec);
     // 知识卡片（Obsidian 导出）
     s.setValue(QStringLiteral("cards/vault"), m_vaultEdit ? m_vaultEdit->text().trimmed() : QString());
     s.setValue(QStringLiteral("cards/autoExport"), m_autoExportCards);
@@ -1467,7 +1467,7 @@ void SettingsDialog::save()
         emit denoiseSettingsChanged();
 }
 
-// ---- 字幕样式扩展 / 静音检测附加参数（播放器、导出共用） ----
+// ---- 字幕样式扩展（播放器、导出共用） ----
 namespace AppSettings {
 namespace {
 int clampRange(int v, int lo, int hi)
@@ -1502,12 +1502,6 @@ int subtitleWeight()
     if (v >= 600)
         v = 700;
     return clampRange(v, 400, 700);
-}
-
-int silenceKeepMarginMs()
-{
-    QSettings s;
-    return clampRange(s.value(QStringLiteral("silence/keepMargin"), 150).toInt(), 100, 500);
 }
 
 } // namespace AppSettings

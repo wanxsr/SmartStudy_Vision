@@ -22,7 +22,7 @@
 #include <functional>
 
 namespace {
-enum Column { ColIndex = 0, ColStart, ColEnd, ColText, ColKeyword };
+enum Column { ColIndex = 0, ColStart, ColEnd, ColText, ColTranslation, ColKeyword };
 constexpr int kStartCol = ColStart;
 
 // 显示/编辑用：只到 时:分:秒，不带毫秒（内部仍按毫秒存储，保证对齐精确）
@@ -43,6 +43,8 @@ QString cueCellText(const Subtitle::Cue &c, int col, int row)
         return hmsTime(c.end);
     case ColText:
         return c.text;
+    case ColTranslation:
+        return c.translation; // 译文（双语第二行；空=未翻译）
     case ColKeyword:
         return c.keywords.join(QStringLiteral("、"));
     }
@@ -66,6 +68,7 @@ SubtitleEditorWidget::SubtitleEditorWidget(QWidget *parent)
         }
     });
     connect(m_polishBtn, &QPushButton::clicked, this, &SubtitleEditorWidget::polishRequested);
+    connect(m_translateBtn, &QPushButton::clicked, this, &SubtitleEditorWidget::translateRequested);
     connect(m_importBtn, &QPushButton::clicked, this, &SubtitleEditorWidget::importSrt);
     connect(m_exportBtn, &QPushButton::clicked, this, &SubtitleEditorWidget::exportSrt);
 
@@ -105,11 +108,15 @@ void SubtitleEditorWidget::buildUi()
     m_polishBtn = new QPushButton(QStringLiteral("AI 校对字幕"), this);
     m_polishBtn->setToolTip(
         QStringLiteral("手动 AI 校对：修错别字、补标点（识别完成后不会自动执行，可反复重跑）"));
+    // 翻译入口（2026-11-13 自子项目移植）：入队「翻译字幕」任务，译文回填到译文列
+    m_translateBtn = new QPushButton(QStringLiteral("翻译字幕"), this);
+    m_translateBtn->setToolTip(QStringLiteral(
+        "整片字幕交云端翻译成目标语言（设置→通用），译文写入「译文」列；播放时原文+译文双行显示，导出 SRT 同步双语。可反复重跑"));
     m_importBtn = new QPushButton(QStringLiteral("导入 SRT"), this);
     m_exportBtn = new QPushButton(QStringLiteral("导出 SRT"), this);
 
     m_hintLabel = new QLabel(
-        QStringLiteral("双击单元格可修改时间/文本/关键词；双击序号跳转。填写关键词后播放即自动以高亮色显示关键词本身"),
+        QStringLiteral("双击单元格可修改时间/文本/译文/关键词；双击序号跳转。填写关键词后播放即自动以高亮色显示关键词本身"),
         this);
     m_hintLabel->setStyleSheet(QStringLiteral("color:#9E9E9E;"));
 
@@ -117,15 +124,17 @@ void SubtitleEditorWidget::buildUi()
     top->addWidget(m_hintLabel);
     top->addStretch();
     top->addWidget(m_polishBtn);
+    top->addWidget(m_translateBtn);
     top->addWidget(m_importBtn);
     top->addWidget(m_exportBtn);
     lay->addLayout(top);
 
-    m_table = new QTableWidget(0, 5, this);
+    m_table = new QTableWidget(0, 6, this);
     UiHelpers::setupTable(m_table, {QStringLiteral("#"), QStringLiteral("开始"), QStringLiteral("结束"),
-                                    QStringLiteral("文本"), QStringLiteral("关键词")},
+                                    QStringLiteral("文本"), QStringLiteral("译文"), QStringLiteral("关键词")},
                           QAbstractItemView::ExtendedSelection, true); // 字幕表可编辑
     m_table->horizontalHeader()->setSectionResizeMode(ColText, QHeaderView::Stretch);
+    m_table->horizontalHeader()->setSectionResizeMode(ColTranslation, QHeaderView::Stretch);
     m_table->horizontalHeader()->setSectionResizeMode(ColKeyword, QHeaderView::ResizeToContents);
     m_table->horizontalHeader()->setSectionResizeMode(ColStart, QHeaderView::ResizeToContents);
     m_table->horizontalHeader()->setSectionResizeMode(ColEnd, QHeaderView::ResizeToContents);
@@ -219,6 +228,7 @@ void SubtitleEditorWidget::onCellChanged(int row, int column)
     auto *startItem = m_table->item(row, ColStart);
     auto *endItem = m_table->item(row, ColEnd);
     auto *textItem = m_table->item(row, ColText);
+    auto *trItem = m_table->item(row, ColTranslation);
     auto *kwItem = m_table->item(row, ColKeyword);
     if (!startItem || !endItem || !textItem)
         return;
@@ -239,6 +249,8 @@ void SubtitleEditorWidget::onCellChanged(int row, int column)
     cues[row].start = startMs;
     cues[row].end = endMs;
     cues[row].text = textItem->text();
+    if (trItem)
+        cues[row].translation = trItem->text();
 
     if (kwItem)
         cues[row].keywords = kwItem->text().split(QRegularExpression(QStringLiteral("[，,、;；\\s]+")),

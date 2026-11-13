@@ -29,26 +29,26 @@ int subtitleFontSize();            // 字幕字号(px)
 QString subtitleFontFamily();      // 字幕字体(空=系统默认)
 QColor subtitleKeywordColor();     // 字幕“关键词高亮”颜色(默认金)
 QColor clipMarkerColor();          // 手动断点展示色(默认金；关键词/场景/AI 断点为固定类型色)
-double silenceNoiseDb();           // 静音检测噪声门限（dB，负值）
-double silenceMinSeconds();        // 静音最短时长（秒）
 QString asrEngine();               // 语音识别引擎: auto/sensevoice/mock（默认 auto）
 QString senseVoiceModelPath();     // SenseVoice 模型(.onnx)路径(空=自动在 tools/sherpa 找)
 QString senseVoiceTokensPath();    // SenseVoice 词表(tokens.txt)路径(空=自动找)
 int asrSpeechGateDb();             // 识别前人声判定门限 dB：-40 高灵敏/-30 标准/-20 强过滤(默认 -30)
 QString asrLanguage();             // 识别语言 auto/zh/en/ja/ko(默认 auto 交模型自动检测；粤语选项已取消)
 bool autoRecognizeSubtitles();     // 导入/打开视频后是否自动识别字幕(默认开)
+QString translateTargetLang();     // 字幕翻译目标语言 zh/en/ja/ko（默认 zh，双语第二行）
+bool translateAutoAfterRecognize(); // 识别优化完成后自动入队翻译（默认关，手动入口在字幕面板/工具菜单）
 int seekStepSeconds();             // ←/→ 快进快退步长(秒, 5~30, 默认 10)
 bool subtitleOutline();            // 字幕描边(默认关)
 int subtitleBgOpacity();           // 字幕底条不透明度 0~80%(默认 0)
 int subtitleBottomMargin();        // 字幕底部额外边距 px 0~200(默认 0)
 int subtitleWeight();              // 字幕字重 400/600/700(默认 600 半粗)
-int silenceKeepMarginMs();         // 导出切静音时每段保留缓冲 ms(默认 150)
-QString llamaCliPath();            // llama-cli 可执行文件(空=自动在 tools/llama 找)
-QString polishModelPath();         // 字幕校对模型 GGUF(空=自动找, 默认 1.5B)
 QString llmApiBase();              // OpenAI 兼容 API 地址(base_url, 如 https://api.xxx/v1)
 QString llmApiKey();               // API Key
 QString llmApiModel();             // 在线模型名(默认 glm-4-flash-250414，免费)
 QString llmApiVisionModel();       // 视觉模型名(默认 glm-4v-flash，免费图像理解)
+QString visionApiBase();           // 视觉 API 地址(空=跟随 llmApiBase；主 API 换 DeepSeek 等
+                                   // 纯文本服务时，扫描页 OCR/画面识别可独立留在视觉服务商)
+QString visionApiKey();            // 视觉 API Key(空=跟随 llmApiKey)
 QString denoiseMode();             // 音频降噪算法: "standard"(afftdn, 音乐类适用) / "ai"(默认, arnndn)
 QString denoiseStrength();         // 降噪强度: "light"/"medium"(默认)/"strong"
 QString denoiseModelPath();        // rnnoise 模型路径(空=自动在 tools/rnnoise 找)
@@ -90,7 +90,6 @@ public:
     {
         PageGeneral = 0,   // 通用/引擎
         PageSubtitle,      // 字体（字幕样式）
-        PageSilence,       // 静音检测
         PageDenoise,       // 降噪
         PageEnhance,       // 画质
         PageApi,           // 在线 API
@@ -132,7 +131,6 @@ private:
     void save();
     QWidget *makeGeneralPage();
     QWidget *makeSubtitlePage();
-    QWidget *makeSilencePage();
     QWidget *makeDenoisePage();  // 音频降噪独立成页
     QWidget *makeEnhancePage();  // 画质增强（实时预览，OpenCV 四段）
     QWidget *makeApiPage();     // 在线大模型 API（内容总结；与本地引擎分开成页）
@@ -148,24 +146,25 @@ private:
     QLineEdit *m_svTokens = nullptr;    // SenseVoice tokens.txt 路径
     QComboBox *m_speechGate = nullptr;  // ASR 人声判定灵敏度（-40/-30/-20 三档）
     QComboBox *m_asrLang = nullptr;     // 识别语言（zh/en/ja/ko/yue）
-    QLineEdit *m_llamaCli = nullptr;      // llama-cli.exe 路径（空=自动在 tools/llama 找）
-    QComboBox *m_polishModel = nullptr;   // 字幕校对模型下拉（自动发现 tools/llama 下 .gguf）
+    QComboBox *m_translateLang = nullptr;  // 字幕翻译目标语言（zh/en/ja/ko）
+    QCheckBox *m_autoTranslateChk = nullptr; // 识别优化完成后自动翻译（默认关）
     QLineEdit *m_apiBase = nullptr;       // 在线 API base_url
     QLineEdit *m_apiKey = nullptr;        // 在线 API Key
     QLineEdit *m_apiModel = nullptr;      // 在线模型名
     QLineEdit *m_apiVisionModel = nullptr; // 视觉模型名（断点画面总结用）
+    QComboBox *m_apiPreset = nullptr;      // 服务商预设（一键填主 API 地址/模型名）
+    QComboBox *m_apiTier = nullptr;        // 模型档位（free/paid：云端并发闸与分块预算联动）
+    QLineEdit *m_visionApiBase = nullptr;  // 视觉 API 地址（空=跟随主 API）
+    QLineEdit *m_visionApiKey = nullptr;   // 视觉 API Key（空=跟随主 Key）
     QComboBox *m_weightCombo = nullptr;    // 字重
     QCheckBox *m_outlineChk = nullptr;     // 描边
     QSpinBox *m_bgOpacitySpin = nullptr;   // 底条不透明度
     QSpinBox *m_marginSpin = nullptr;      // 底部边距
     QLabel *m_fontPreview = nullptr;       // 字体页实时预览
-    QComboBox *m_sensCombo = nullptr;      // 静音检测灵敏度
-    QSpinBox *m_keepMarginSpin = nullptr;  // 导出切静音保留缓冲
     bool m_outline = false;
     int m_bgOpacity = 0;
     int m_margin = 0;
     int m_weight = 600;
-    int m_keepMargin = 150;
     void updateFontPreview();
     QComboBox *m_denoiseMode = nullptr;     // 0 标准 afftdn / 1 AI arnndn
     QComboBox *m_denoiseStrength = nullptr; // 0 轻 / 1 中 / 2 强
@@ -220,8 +219,6 @@ private:
     int m_fontSize = 22;
     QColor m_keywordColor = Theme::colorGold();
     QColor m_markerColor = Theme::colorGold();
-    double m_noiseDb = -35.0;
-    double m_minSec = 0.6;
     QList<ShortcutRow> m_shortcuts;
 };
 
