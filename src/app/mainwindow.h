@@ -246,8 +246,9 @@ private:
     // 面板宽度恒=标签贴合宽（自动贴合），切换只做 show/hide，大小不因切换改变。
     // 双层工作区：m_layerStack(0=视频层页 ｜ 1=文献层页)，切换条按钮控制。
     QStackedWidget *m_layerStack = nullptr;
-    QToolButton *m_videoLayerBtn = nullptr;
-    QToolButton *m_litLayerBtn = nullptr;
+    // 层选择器（▶视频层/📄文献层）：并入两条工具栏行首（2026-11-14 排版定案——
+    // 层与工具的从属关系一眼可见，原工具栏下方独立切换条取消）。每栏一对，状态同步。
+    QVector<QPair<QToolButton *, QToolButton *>> m_layerSwitchPairs;
     PaperLibraryWidget *m_paperLibrary = nullptr;
     QToolBar *m_videoToolBar = nullptr; // 视频层工具栏（视频域工具项）
     QToolBar *m_litToolBar = nullptr;   // 文献层工具栏（文献域工具项）；按层互斥可见

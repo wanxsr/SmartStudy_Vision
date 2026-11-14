@@ -278,29 +278,7 @@ void MainWindow::setupCentralLayout()
     outerLay->setContentsMargins(0, 0, 0, 0);
     outerLay->setSpacing(0);
 
-    // ---- 层切换条：▶视频层 | 📄文献层（当前层高亮；Ctrl+Tab 互切）----
-    auto *switchBar = new QWidget(central);
-    auto *switchLay = new QHBoxLayout(switchBar);
-    switchLay->setContentsMargins(6, 4, 6, 4);
-    switchLay->setSpacing(6);
-    m_videoLayerBtn = new QToolButton(switchBar);
-    m_litLayerBtn = new QToolButton(switchBar);
-    for (auto *btn : std::initializer_list<QToolButton *>{ m_videoLayerBtn, m_litLayerBtn }) {
-        btn->setCheckable(true);
-        btn->setToolButtonStyle(Qt::ToolButtonTextOnly);
-        btn->setStyleSheet(QStringLiteral(
-            "QToolButton { border:1px solid #3a3a3a; border-radius:4px; padding:3px 14px;"
-            " color:#9E9E9E; background:transparent; }"
-            "QToolButton:checked { color:#E6B45A; border-color:#E6B45A;"
-            " background:rgba(230,180,90,12%); font-weight:600; }"));
-        switchLay->addWidget(btn);
-    }
-    m_videoLayerBtn->setText(QStringLiteral("▶ 视频层"));
-    m_litLayerBtn->setText(QStringLiteral("📄 文献层"));
-    m_videoLayerBtn->setChecked(true);
-    switchLay->addStretch();
-    outerLay->addWidget(switchBar);
-
+    // 层选择器已并入工具栏行首（buildToolBar，2026-11-14 排版定案）——此处不再有独立切换条
     m_layerStack = new QStackedWidget(central);
     outerLay->addWidget(m_layerStack, 1);
 
@@ -439,8 +417,6 @@ void MainWindow::setupCentralLayout()
     m_layerStack->addWidget(videoLayerPage);
     m_paperLibrary = new PaperLibraryWidget(m_layerStack);
     m_layerStack->addWidget(m_paperLibrary);
-    connect(m_videoLayerBtn, &QToolButton::clicked, this, [this] { switchWorkLayer(false); });
-    connect(m_litLayerBtn, &QToolButton::clicked, this, [this] { switchWorkLayer(true); });
     connect(m_paperLibrary, &PaperLibraryWidget::seekRequested, this,
             [this](qint64 ms) { m_playerWidget->seekToMs(ms); });
     connect(m_paperLibrary, &PaperLibraryWidget::addPapersRequested, this, [this] {
@@ -746,9 +722,12 @@ void MainWindow::buildMenus()
 void MainWindow::buildToolBar()
 {
     // 双层工具栏（类 Web：工具项随层切换整体替换，位置稳定不跳）：
+    //   行首层选择器（▶视频层/📄文献层，当前层高亮）+ 层域工具 + 行尾公共区。
     //   ▶视频层工具栏 = 视频域专属（打开/画质/降噪/标签/导出）
     //   📄文献层工具栏 = 文献域专属（添加PDF/联网检索/速读笔记/翻译本页）
-    // 公共区（知识助手/知识库）两条都带——跨层能力。
+    //   公共区（知识助手/知识库）两条都带——跨层能力。
+    //   层选择器并入行首（2026-11-14 排版定案）：层与工具的从属关系一眼可见，
+    //   原工具栏下方独立切换条取消（省一行竖向空间）。
     auto makeBar = [this](const QString &title, const QString &objectName) {
         auto *bar = addToolBar(title);
         bar->setObjectName(objectName);
@@ -757,6 +736,33 @@ void MainWindow::buildToolBar()
     };
     m_videoToolBar = makeBar(QStringLiteral("视频工具栏"), QStringLiteral("videoToolBar"));
     m_litToolBar = makeBar(QStringLiteral("文献工具栏"), QStringLiteral("litToolBar"));
+
+    // ---- 行首层选择器：两条栏各一对，状态双向同步（switchWorkLayer 统一回写）----
+    auto makeLayerSwitch = [this](QToolBar *bar) {
+        auto *videoBtn = new QToolButton(bar);
+        auto *litBtn = new QToolButton(bar);
+        for (auto *btn : std::initializer_list<QToolButton *>{ videoBtn, litBtn }) {
+            btn->setCheckable(true);
+            btn->setToolButtonStyle(Qt::ToolButtonTextOnly);
+            btn->setStyleSheet(QStringLiteral(
+                "QToolButton { border:1px solid #3a3a3a; border-radius:4px; padding:3px 14px;"
+                " color:#9E9E9E; background:transparent; }"
+                "QToolButton:checked { color:#E6B45A; border-color:#E6B45A;"
+                " background:rgba(230,180,90,12%); font-weight:600; }"));
+        }
+        videoBtn->setText(QStringLiteral("▶ 视频层"));
+        litBtn->setText(QStringLiteral("📄 文献层"));
+        videoBtn->setToolTip(QStringLiteral("切换到视频层（播放/识别/标注/导出）"));
+        litBtn->setToolTip(QStringLiteral("切换到文献层（文献库/深读/速读/翻译）"));
+        connect(videoBtn, &QToolButton::clicked, this, [this] { switchWorkLayer(false); });
+        connect(litBtn, &QToolButton::clicked, this, [this] { switchWorkLayer(true); });
+        bar->addWidget(videoBtn);
+        bar->addWidget(litBtn);
+        bar->addSeparator();
+        m_layerSwitchPairs.append(qMakePair(videoBtn, litBtn));
+    };
+    makeLayerSwitch(m_videoToolBar);
+    makeLayerSwitch(m_litToolBar);
 
     auto textButton = [this](QToolBar *bar, const QString &text, const QString &tip,
                              std::function<void()> onClick) {
@@ -3017,8 +3023,13 @@ void MainWindow::switchWorkLayer(bool literature)
 {
     if (m_layerStack)
         m_layerStack->setCurrentIndex(literature ? 1 : 0);
-    m_videoLayerBtn->setChecked(!literature);
-    m_litLayerBtn->setChecked(literature);
+    // 行首层选择器两对同步高亮（程序 setChecked 不触发 clicked，无回环）
+    for (const auto &pair : m_layerSwitchPairs) {
+        if (pair.first)
+            pair.first->setChecked(!literature);
+        if (pair.second)
+            pair.second->setChecked(literature);
+    }
     // 工具栏整体替换（QMainWindow 布局自动回收隐藏栏的空间）
     if (m_videoToolBar)
         m_videoToolBar->setVisible(!literature);
