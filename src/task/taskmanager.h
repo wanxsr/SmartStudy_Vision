@@ -93,7 +93,6 @@ signals:
     void taskChanged(int id);       // 单条任务状态/说明变化
     void runningChanged(bool running);
     void queueFinished(bool cancelled);
-    void logMessage(const QString &text);
     // 单条任务结束（供主窗口据此刷新“若正好是当前播放视频”的字幕视图 / 展示总结结果）
     void taskCompleted(int id, const QString &path, TaskOp op, bool ok,
                        const QString &message, const QString &resultText);
@@ -104,7 +103,6 @@ signals:
     // 字幕生成中的流式片段（供主窗口把已识别部分实时叠加到当前播放画面）
     void subtitlePartial(const QString &path);
     // 内容总结的流式片段（已累积到当前的全文，供主窗口边收边显示到总结面板）
-    void summaryPartial(const QString &path, const QString &markdown);
 
 private:
     void processNext();
@@ -161,6 +159,7 @@ private:
     SubtitleTranslator *m_translator = nullptr; // 翻译字幕专用（2026-11-13 自子项目移植；同一时刻至多一个）
     int m_translateTaskId = -1;               // 在跑翻译任务的 id（回调守卫）
     int m_translateFailedCues = 0;            // 翻译失败保留单语的条数（完成文案如实汇报）
+    QVector<Subtitle::Cue> m_translateSnapshot; // 翻译快照（收尾按 start+text 匹配落位，防并发错序）
     KnowledgeExtractor *m_knowledgeExtractor = nullptr; // 知识点抽取专用（同一时刻至多一个）
     CardGenerator *m_cardGen = nullptr;       // 知识卡片生成专用（同一时刻至多一个）
     MindMapGenerator *m_mindMapGen = nullptr; // 思维导图生成专用（同一时刻至多一个）

@@ -54,6 +54,13 @@ QString PlotRunner::outputImageFor(const QString &scriptPath)
     return QFileInfo::exists(img) ? img : QString();
 }
 
+void PlotRunner::stop()
+{
+    ++m_gen;
+    if (m_proc && m_proc->state() == QProcess::Running)
+        m_proc->kill(); // finished 信号经代次校验丢弃
+}
+
 void PlotRunner::runScriptAsync(const QString &scriptPath, int timeoutMs)
 {
     const QString py = locatePortablePython();
@@ -67,6 +74,7 @@ void PlotRunner::runScriptAsync(const QString &scriptPath, int timeoutMs)
     }
 
     m_scriptPath = scriptPath;
+    const int gen = ++m_gen; // stop() 作废口径：代次对不上 → kill 后的 finished 静默丢弃
     m_proc = new QProcess(this);
     m_proc->setWorkingDirectory(QFileInfo(scriptPath).absolutePath());
     // UTF-8 输出（脚本内 print 的错误信息经 bytes 解码，避免 GBK 乱码）
@@ -74,11 +82,11 @@ void PlotRunner::runScriptAsync(const QString &scriptPath, int timeoutMs)
 
     const QPointer<PlotRunner> guard(this);
     connect(m_proc, &QProcess::finished, this,
-            [this, guard, scriptPath](int code, QProcess::ExitStatus) {
+            [this, guard, scriptPath, gen](int code, QProcess::ExitStatus) {
                 const QString out = QString::fromUtf8(m_proc->readAllStandardOutput());
                 m_proc->deleteLater();
                 m_proc = nullptr;
-                if (!guard)
+                if (!guard || gen != m_gen)
                     return;
                 const bool ok = code == 0 && !outputImageFor(scriptPath).isEmpty();
                 if (ok) {
@@ -98,8 +106,8 @@ void PlotRunner::runScriptAsync(const QString &scriptPath, int timeoutMs)
                 }
             });
     // 超时杀进程（免费模型生成的脚本偶有死循环/长训练体量——90s 封顶）
-    QTimer::singleShot(timeoutMs, this, [this, guard, timeoutMs]() {
-        if (guard && m_proc && m_proc->state() == QProcess::Running) {
+    QTimer::singleShot(timeoutMs, this, [this, guard, timeoutMs, gen]() {
+        if (guard && gen == m_gen && m_proc && m_proc->state() == QProcess::Running) {
             Logger::instance().warn(QStringLiteral("绘图脚本超时（%1s），强制终止").arg(timeoutMs / 1000));
             m_proc->kill();
         }

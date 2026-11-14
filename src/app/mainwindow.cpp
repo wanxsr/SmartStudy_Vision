@@ -745,7 +745,8 @@ void MainWindow::buildToolBar()
     auto makeLayerSwitch = [this](QToolBar *bar) {
         // 容器聚拢 spacing=0，两钮贴合成一体（QToolBar spacing 6px 会拆散它们）
         auto *seg = new QWidget(bar);
-        seg->setStyleSheet(QStringLiteral("QWidget { background: transparent; }"));
+        seg->setObjectName(QStringLiteral("layerSeg")); // 收窄选择器作用域（R5 UI 审读）
+        seg->setStyleSheet(QStringLiteral("#layerSeg { background: transparent; }"));
         auto *segLay = new QHBoxLayout(seg);
         segLay->setContentsMargins(0, 0, 0, 0);
         segLay->setSpacing(0);
@@ -760,6 +761,7 @@ void MainWindow::buildToolBar()
         for (auto *btn : std::initializer_list<QToolButton *>{ videoBtn, litBtn }) {
             btn->setCheckable(true);
             btn->setToolButtonStyle(Qt::ToolButtonTextOnly);
+            btn->setMinimumSize(88, 30); // 与同行工具按钮 30px 基线对齐（UI 规整）
             btn->setStyleSheet(style);
         }
         videoBtn->setStyleSheet(style + QStringLiteral(
@@ -1287,9 +1289,26 @@ void MainWindow::wireTaskSignals()
         if (path == m_playerWidget->currentFilePath() && m_playerWidget->subtitleEnabled())
             m_playerWidget->setSubtitles(SubtitleStore::instance().cues(path));
     });
+    // SubtitleStore::cuesChanged 此前零订阅（冗余审计发现 7）——接编辑器刷新：
+    // 队列翻译收尾/批量识别落库后，编辑器若正显示该视频即刷新（refreshFromStore
+    // 自带"编辑中跳过"+增量比对，400ms 高频写入无压力）。画面刷新仍走各自显式链路
+    connect(&SubtitleStore::instance(), &SubtitleStore::cuesChanged, this,
+            [this](const QString &path) {
+                if (path == m_subtitleEditor->videoPath())
+                    m_subtitleEditor->refreshFromStore();
+            });
     connect(m_taskMgr, &TaskManager::runningChanged, this, [this](bool running) {
         if (running)
             showStatusMessage(QStringLiteral("批量任务执行中…可在任务队列取消"), 5000);
+    });
+    // 移除实时字幕监视行 → 停掉对应实时识别（数据传输审计修：此前信号零接线，行被
+    // 右键移除后识别仍 400ms 写 store，且解锁「等字幕」门造成与翻译/总结并发写错位）
+    connect(m_taskMgr, &TaskManager::liveTaskRemoved, this, [this](const QString &path) {
+        if (m_liveSub->isActiveFor(path)) {
+            m_liveSub->stop();
+            Logger::instance().info(
+                QStringLiteral("实时字幕监视行被移除，已停止对应实时识别：%1").arg(path));
+        }
     });
     // 总结流式增量在对话可见性之外的落点已收敛为知识文档（persistSummary 钩子 upsert）；
     // 面板态的状态同步（排队/生成中）随总览面板移除而不再需要。
@@ -2318,10 +2337,9 @@ void MainWindow::optimizeSubtitles(const QStringList &paths)
     }
     if (!m_subCoord->polishUsable()) {
         showStatusMessage(
-            QStringLiteral("AI 优化不可用：未找到本地校对模型或推理程序（设置 → 通用 可检查）"),
+            QStringLiteral("AI 优化不可用：未配置在线 API Key（设置 → 在线 API，GLM-4-Flash 免费注册即得）"),
             8000);
-        Logger::instance().warn(
-            QStringLiteral("AI 优化：引擎未就绪（缺 1.5B 模型或 llama-server/llama-cli）"));
+        Logger::instance().warn(QStringLiteral("AI 优化：引擎未就绪（未配置在线 API Key）"));
         return;
     }
 
@@ -4389,10 +4407,22 @@ void MainWindow::dispatchPaperPlot(const QString &requirement)
                 m_assistant->setBusy(false, QString());
                 return;
             }
-            // ---- 落盘到独立工作目录（每次一张图，互不覆盖）----
-            const QString workDir = QDir::temp().filePath(QStringLiteral("ssv_plot_%1")
-                                                              .arg(QString::number(
-                                                                  QDateTime::currentMSecsSinceEpoch())));
+            // ---- 落盘到独立工作目录（AppData/plots：知识库文档引用图路径，落 %TEMP%
+            //      会被系统清理挂掉——审计发现 8；旧轮目录保留最近 5 个，防无限累积）----
+            const QString plotsRoot = QStandardPaths::writableLocation(
+                                          QStandardPaths::AppDataLocation)
+                                      + QStringLiteral("/plots");
+            QDir().mkpath(plotsRoot);
+            {
+                const QFileInfoList olds =
+                    QDir(plotsRoot).entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot,
+                                                  QDir::Time);
+                for (int i = 5; i < olds.size(); ++i)
+                    QDir(olds.at(i).absoluteFilePath()).removeRecursively();
+            }
+            const QString workDir = QDir(plotsRoot).filePath(QStringLiteral("p_%1")
+                                                                 .arg(QString::number(
+                                                                     QDateTime::currentMSecsSinceEpoch())));
             QDir().mkpath(workDir);
             const QString scriptPath = QDir(workDir).filePath(QStringLiteral("plot.py"));
             QFile f(scriptPath);
@@ -4404,7 +4434,12 @@ void MainWindow::dispatchPaperPlot(const QString &requirement)
             f.write(script.toUtf8());
             f.close();
             m_assistant->setBusy(true, QStringLiteral("正在执行绘图脚本…"));
+            // 旧执行中进程取消（审计发现 5：脚本执行期新派发只作废 gen，旧 python
+            // 此前空跑到超时；现在显式 kill）
+            if (m_plotRunner)
+                m_plotRunner->stop();
             auto *runner = new PlotRunner(this);
+            m_plotRunner = runner;
             connect(runner, &PlotRunner::finished, this,
                     [this, runner, gen, pdf, name, script,
                      scriptPath](const QString &, bool ok, const QString &err) {

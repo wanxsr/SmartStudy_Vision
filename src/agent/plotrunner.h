@@ -30,6 +30,9 @@ public:
     // （提示词模板已约束；本类只执行 + 读回）。
     // finished 恰好发一次；success=false 时 errorNonEmpty = 合并的 stderr/stdout 尾部。
     void runScriptAsync(const QString &scriptPath, int timeoutMs = 90000);
+    // 取消在跑脚本（2026-11-15 审计修：绘图不在任务队列，dispatchPaperPlot 重复派发时
+    // 旧进程此前不被取消——最多两个 python 并发空跑到超时）。作废后 finished 不再发。
+    void stop();
 
     // 最近一次执行的输出图路径（脚本同目录 plot_output.png；不存在则为空）
     static QString outputImageFor(const QString &scriptPath);
@@ -40,6 +43,7 @@ signals:
 private:
     QProcess *m_proc = nullptr;
     QString m_scriptPath;
+    int m_gen = 0; // 代次：stop() 作废在跑执行（kill 后的 finished 经校验丢弃）
 };
 
 #endif // PLOTRUNNER_H

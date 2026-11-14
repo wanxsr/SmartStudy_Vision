@@ -116,6 +116,7 @@ void LiveSubtitleController::startFor(const QString &path, qint64 playheadMs,
     m_covered.clear();
     m_emptyRuns = 0;
     m_anyCues = false; // 全程零条字幕时 chainNext 要报失败而不是"识别完整"
+    m_lastPush = -1000; // 节流基准随新视频重置：elapsed 归零后旧值会长时间压住流式推送
     m_pushClock.start();
     // 断点续识别：存储里已有上次识别的部分字幕 → 由字幕条推导已覆盖区间，
     // chainNext 会自动跳过这些区间、只补未识别的部分（重复打开不再从头识别）
@@ -372,6 +373,9 @@ void LiveSubtitleController::mergeIntoStore(const QVector<Subtitle::Cue> &incomi
                                             qint64 winStart, qint64 winEnd, bool replaceWindow)
 {
     QVector<Subtitle::Cue> all = SubtitleStore::instance().cues(m_path);
+    // 窗口重识别的译文保留映射（擦除段收集、batch 段回填，作用域跨两段）
+    QHash<qint64, QString> trByStart;
+    QHash<qint64, QString> trByStartMoved;
     // 窗口定稿：丢掉落在本窗口内的旧条目，避免窗口重识别后出现重复。存储按 start
     // 有序 → 窗口内旧条目是一段连续区间，二分定边界后整段删除。
     // 删除范围恰为 [winStart, winEnd)：切片内 token 时间戳必 ≥ 窗口起点，本窗结果
@@ -380,21 +384,36 @@ void LiveSubtitleController::mergeIntoStore(const QVector<Subtitle::Cue> &incomi
     // 流式 flush（replaceWindow=false）绝不走这里：识别中的批次只是窗口的切片，
     // 按“批次范围”删会吃掉上一批刚写出的 <1s 碎条（音乐视频常态）且无人重写
     if (replaceWindow) {
-        const auto beginIt = std::lower_bound(all.begin(), all.end(), winStart,
-                                              [](const Subtitle::Cue &c, qint64 v) {
-                                                  return c.start < v;
-                                              });
-        const auto endIt = std::lower_bound(beginIt, all.end(), winEnd,
-                                            [](const Subtitle::Cue &c, qint64 v) {
-                                                return c.start < v;
-                                            });
-        all.erase(beginIt, endIt); // 窗口内旧条目整段删除
+        // 擦除窗口内旧条目前保留其译文（2026-11-15 数据传输审计修：窗口重识别/重锚会把
+        // 已翻译行打回单语，随后 20s 节流 persist 把回退状态落盘成稿——译文永久丢失）。
+        // 同窗重识别产出同一批 start（同音频同引擎），按 start 映射恢复译文。
+        const auto beginIt0 = std::lower_bound(all.cbegin(), all.cend(), winStart,
+                                               [](const Subtitle::Cue &c, qint64 v) {
+                                                   return c.start < v;
+                                               });
+        const auto endIt0 = std::lower_bound(beginIt0, all.cend(), winEnd,
+                                             [](const Subtitle::Cue &c, qint64 v) {
+                                                 return c.start < v;
+                                             });
+        for (auto it = beginIt0; it != endIt0; ++it) {
+            if (!it->translation.trimmed().isEmpty())
+                trByStart.insert(it->start, it->translation);
+        }
+        all.erase(beginIt0, endIt0); // 窗口内旧条目整段删除
+        trByStartMoved = std::move(trByStart); // 译文映射转交 batch 段回填（incoming 为 const）
     }
     // 窗口边界劈句去重：本窗/本批首条若是前窗已转写句的重复碎片（前窗切片带 +2s
     // 尾部语境，跨界句已在前窗完整产出，本窗从句中起切会把重叠段再转写一遍），
     // 与前一条合并去重。流式与定稿两条路径都过这里：流式让去重即时生效，
     // 定稿（窗口重识别口径）是权威收口
     QVector<Subtitle::Cue> batch = incoming;
+    // 新 batch 进表前把译文按 start 回填（引擎新条目 translation 恒空；同窗重识别
+    // 产出同一批 start，见上方擦除段的译文保留逻辑）
+    for (Subtitle::Cue &c : batch) {
+        const auto hit = trByStartMoved.constFind(c.start);
+        if (hit != trByStartMoved.constEnd() && c.translation.trimmed().isEmpty())
+            c.translation = *hit;
+    }
     if (!batch.isEmpty() && !all.isEmpty()) {
         const int prevIdx = int(std::lower_bound(all.cbegin(), all.cend(),
                                                  batch.first().start,

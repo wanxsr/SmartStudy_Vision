@@ -25,7 +25,8 @@
 
 namespace {
 
-// 在线失败后的冷却期：期内余下块直接走本地，期满的新一轮重新尝试在线
+// 在线失败后的冷却期：期内余下块直接保留原文（通道仅在线无本地回退，2026-11-10 起），
+// 期满的新一轮重新尝试在线
 constexpr qint64 kOnlineRetryCooldownMs = 5 * 60 * 1000;
 
 // 校对提示词：只改确凿同音错/错别字，宁缺毋滥；行号一一对应，禁止括号注释、禁止改写增删。
@@ -912,7 +913,7 @@ bool TextPolisher::runOnlineChunk(int expected, const QString &prompt, int maxTo
                                   QVector<QString> *lines)
 {
     // 免费在线模型在高峰会返回 429（该模型访问量过大）：同一块重试（3s/8s），
-    // 仍失败才回退本地。认证失败/网络断开不重试，直接回退。
+    // 仍失败保留原文（通道仅在线，无本地回退）。认证失败/网络断开不重试。
     // 默认模型即稳定的非推理快照 glm-4-flash-250414（2026-10-19 起全局默认，逐行输出
     // 不会被 reasoning token 挤占）；用户显式配置的模型一律尊重。
     const QString model = LlmUtils::onlineChatModel();

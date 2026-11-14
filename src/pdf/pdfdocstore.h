@@ -56,6 +56,10 @@ public:
     QVector<PdfPageText> pagesFor(const QString &pdfPath) const;
     // 是否已有与当前文件指纹一致的新鲜解析
     bool hasFreshParse(const QString &pdfPath) const;
+    // 只读页数（2026-11-15 数据传输审计修）：与 pagesFor 的区别=指纹不符时**不删**
+    //（返回 0）——供列表刷新等纯只读 UI 路径使用，杜绝"搜索框每按键都可能删解析"。
+    // 作废删除只保留给消费型读取（pagesFor/blocksFor，读到旧数据必须丢弃）。
+    int pageCountFor(const QString &pdfPath) const;
 
     // ---- 行框几何（page_blocks：证据卡/批注锚点/视觉行查询的几何底座）----
     // 整份替换（先删该 path 全部旧行再整批插入，同一事务）；pdf_docs 与本表

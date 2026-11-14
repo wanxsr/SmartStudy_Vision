@@ -406,10 +406,6 @@ void TaskManager::runTask(int id)
     item.info.clear();
     emit taskChanged(id);
     emit runningChanged(true);
-    emit logMessage(QStringLiteral("开始 %1：%2")
-                        .arg(taskOpName(item.op))
-                        .arg(QFileInfo(item.path).fileName()));
-
     switch (item.op) {
     case TaskOp::Subtitle:
         beginSubtitle(item);
@@ -642,7 +638,6 @@ void TaskManager::beginSummary(const TaskItem &item)
                 [this](const QString &path, const QString &markdown) {
                     if (runningIdIfOp(TaskOp::Summary) < 0)
                         return; // 已被取消/收尾：迟到信号忽略
-                    emit summaryPartial(path, markdown);
                 });
         connect(m_summaryGen, &SummaryGenerator::finished, this,
                 [this](const QString &, const QString &markdown) {
@@ -1465,32 +1460,45 @@ void TaskManager::beginTranslate(const TaskItem &item)
                         return; // 已取消：stop 已作废在途，迟到的 finished 直接丢弃
                     const int id = m_translateTaskId;
                     m_translateTaskId = -1;
-                    // 译文按下标写回存储（空=该条保留原声单语，绝不漂移）
+                    // 译文写回（2026-11-15 数据传输审计修错位）：翻译耗时数分钟，期间用户
+                    // 增删行/实时校对/识别补洞会改变行序——按下标写必错行（同 TextPolisher
+                    // 守卫思路）。改为按快照行的 (start,text) 在当前 store 里匹配落位：
+                    // 同一行才写、被改动/删除的行跳过；applied==0 不写回（无变化不刷 UI）
                     SubtitleStore &store = SubtitleStore::instance();
+                    const QVector<Subtitle::Cue> snap = m_translateSnapshot;
                     QVector<Subtitle::Cue> cues = store.cues(p);
                     int applied = 0;
-                    for (int i = 0; i < cues.size() && i < translations.size(); ++i) {
-                        if (!translations.at(i).trimmed().isEmpty()) {
-                            cues[i].translation = translations.at(i);
-                            ++applied;
+                    for (int i = 0; i < snap.size() && i < translations.size(); ++i) {
+                        const QString tr = translations.at(i).trimmed();
+                        if (tr.isEmpty())
+                            continue;
+                        for (Subtitle::Cue &c : cues) {
+                            if (c.start == snap.at(i).start && c.text == snap.at(i).text) {
+                                c.translation = tr;
+                                ++applied;
+                                break;
+                            }
                         }
                     }
-                    store.setCues(p, cues); // cuesChanged → 画面/编辑器即时刷新
+                    if (applied > 0)
+                        store.setCues(p, cues); // cuesChanged → 画面/编辑器即时刷新
                     const bool ok = applied > 0;
                     finishTask(id, ok,
                                ok ? QStringLiteral("双语字幕就绪：%1/%2 条译文%3")
                                        .arg(applied)
-                                       .arg(cues.size())
+                                       .arg(snap.size())
                                        .arg(m_translateFailedCues > 0
                                                 ? QStringLiteral("（%1 条翻译失败保留单语）")
                                                       .arg(m_translateFailedCues)
                                                 : QString())
                                   : QStringLiteral("翻译失败：未获得任何译文（检查网络/API Key）"));
                     m_translateFailedCues = 0;
+                    m_translateSnapshot.clear();
                 });
     }
     m_translateTaskId = id;
     m_translateFailedCues = 0;
+    m_translateSnapshot = cues; // 快照：翻译期间可能被并发改序，收尾按 (start,text) 匹配
     setStatus(id, TaskState::Running, QStringLiteral("翻译字幕…"));
     m_translator->translateAsync(path, cues, target);
 }
@@ -1791,10 +1799,7 @@ void TaskManager::finishCancelled(int id, const QString &message)
     item.info = message;
     ++m_done;
     emit taskChanged(id);
-    emit logMessage(QStringLiteral("%1 · %2：%3")
-                        .arg(taskOpName(item.op))
-                        .arg(QFileInfo(item.path).fileName())
-                        .arg(message));
+
     emit taskCompleted(id, item.path, item.op, false, message, QString());
     m_runningId = -1;
     processNext();
@@ -2043,10 +2048,7 @@ void TaskManager::finishTask(int id, bool ok, const QString &message,
     item.info = message;
     ++m_done;
     emit taskChanged(id);
-    emit logMessage(QStringLiteral("%1 · %2：%3")
-                        .arg(taskOpName(item.op))
-                        .arg(QFileInfo(item.path).fileName())
-                        .arg(message));
+
     emit taskCompleted(id, item.path, item.op, ok, message, resultText);
     item.resultText.clear();
     m_runningId = -1;

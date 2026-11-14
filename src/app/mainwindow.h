@@ -25,6 +25,7 @@ class QLabel;
 class QDialog;
 class QMenu;
 class QNetworkReply;
+class PlotRunner;
 class QPlainTextEdit;
 class QSplitter;
 class QTabWidget;
@@ -297,6 +298,7 @@ private:
     QString m_litCompareB;                           // 对比 B 篇名称（A 就绪后补发查找）
     int m_litChatGen = 0;                            // 文献检索/对比/流式的总代次（任一新动作作废旧流）
     QNetworkReply *m_litChatReply = nullptr;         // 在途流式请求（停止/新检索作废）
+    PlotRunner *m_plotRunner = nullptr;              // 在跑绘图脚本执行器（新派发 stop 旧的）
     qint64 m_assistAskedMs = 0;         // 助手答疑的播放位置（答疑卡时间戳）
     // 字幕缺失链式识别：动作需要字幕但该视频还没有 → 先入队「识别字幕」，
     // 记住原指令；识别任务完成后自动续跑（path → 原指令整包，guidance 等参数不丢；

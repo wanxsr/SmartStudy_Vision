@@ -207,6 +207,26 @@ bool PdfDocStore::hasFreshParse(const QString &pdfPath) const
     return !pagesFor(pdfPath).isEmpty();
 }
 
+int PdfDocStore::pageCountFor(const QString &pdfPath) const
+{
+    if (pdfPath.isEmpty() || !ensureDb())
+        return 0;
+    const QFileInfo fi(pdfPath);
+    if (!fi.exists())
+        return 0;
+    QSqlQuery q(db());
+    q.prepare(QStringLiteral(
+        "SELECT COUNT(*), pdf_size, pdf_mtime FROM pdf_docs WHERE path = ?"));
+    q.addBindValue(pdfPath);
+    if (!q.exec() || !q.next())
+        return 0;
+    // 指纹不符（文件被改）→ 旧数据不数：返回 0 但**不删**（只读约定）
+    if (q.value(1).toLongLong() != fi.size()
+        || q.value(2).toLongLong() != fi.lastModified().toMSecsSinceEpoch())
+        return 0;
+    return q.value(0).toInt();
+}
+
 bool PdfDocStore::replacePageBlocks(const QString &pdfPath, qint64 pdfSize, qint64 pdfMtimeMs,
                                     const QVector<PdfBox> &boxes)
 {
@@ -287,7 +307,12 @@ QVector<PdfBox> PdfDocStore::blocksFor(const QString &pdfPath) const
         out.append(b);
     }
     if (stale) {
+        // 级联对称（2026-11-15 审计修：此前 blocksFor stale 只删行框不删页文本，
+        // 与 pagesFor 的级联不对称——这里对齐为双删，自愈门组合更稳）
         QSqlQuery del(db());
+        del.prepare(QStringLiteral("DELETE FROM pdf_docs WHERE path = ?"));
+        del.addBindValue(pdfPath);
+        del.exec();
         del.prepare(QStringLiteral("DELETE FROM page_blocks WHERE path = ?"));
         del.addBindValue(pdfPath);
         del.exec();

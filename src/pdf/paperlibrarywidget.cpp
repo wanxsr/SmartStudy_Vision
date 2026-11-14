@@ -170,7 +170,7 @@ void PaperLibraryWidget::rebuild()
     for (const QString &pdf : m_papers) {
         if (!needle.isEmpty() && !QFileInfo(pdf).fileName().contains(needle, Qt::CaseInsensitive))
             continue;
-        const int pages = PdfDocStore::instance().pagesFor(pdf).size();
+        const int pages = PdfDocStore::instance().pageCountFor(pdf); // 只读计数（防误删，审计修）
         auto *item = new QListWidgetItem(QStringLiteral("%1\n  %2 页")
                                              .arg(QFileInfo(pdf).fileName(),
                                                   pages > 0 ? QString::number(pages)
