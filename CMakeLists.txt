@@ -49,6 +49,8 @@ set(PROJECT_SOURCES
         src/agent/assistantdialog.cpp
         src/agent/assistantdialog.h
         src/agent/deepreadcore.h
+        src/agent/plotrunner.cpp
+        src/agent/plotrunner.h
         src/llm/clipfinder.cpp
         src/llm/clipfinder.h
         src/llm/summarygenerator.cpp

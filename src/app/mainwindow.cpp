@@ -3,6 +3,7 @@
 #include "mediautils.h"
 
 #include "assistantdialog.h"
+#include "plotrunner.h" // 绘图脚本执行（便携 Python，2026-11-14 赛题通道）
 #include "deepreadcore.h" // 深读引擎纯函数层（路由/估 token/证据核验，与自测共享）
 #include "cardstore.h"
 #include "docexporter.h"
@@ -436,6 +437,8 @@ void MainWindow::setupCentralLayout()
     });
     connect(m_paperLibrary, &PaperLibraryWidget::webSearchRequested, this,
             [this] { openAssistant(); });
+    connect(m_paperLibrary, &PaperLibraryWidget::reviewRequested, this,
+            [this](const QStringList &paths) { dispatchPaperReview(paths); });
     connect(m_paperLibrary, &PaperLibraryWidget::removePaperRequested, this,
             [this](const QString &pdf) {
                 if (QMessageBox::question(
@@ -3294,6 +3297,14 @@ void MainWindow::dispatchAssistantCommand(const AgentCommand &cmd)
         dispatchPaperTranslate();
         return;
     }
+    if (action == QLatin1String("paper_plot")) {
+        // 需求原话双源：本地规则放 keyword；云端意图放 params.requirement
+        QString requirement = cmd.keyword;
+        if (requirement.trimmed().isEmpty())
+            requirement = cmd.params.value(QStringLiteral("requirement")).toString();
+        dispatchPaperPlot(requirement);
+        return;
+    }
     if (action == QLatin1String("terms_graph")) {
         // 术语网已下线（2026-10-07 用户定案）：优雅回执并引导到知识库
         openKnowledgeLibrary();
@@ -4302,6 +4313,227 @@ void MainWindow::dispatchPaperSummarize()
 }
 
 // L4 对照翻译：当前阅读页 → 原文/译文逐段对照文档（术语一致、公式引用保留）
+// 绘图脚本生成+执行（2026-11-14 赛题"代码与绘图脚本生成"通道）：
+//   材料=当前文献页文本（双路径路由）→ 云端生成 standalone matplotlib 脚本
+//   （数据硬编码、Agg、Noto 中文字体、savefig 到脚本同目录）→ 便携 Python 执行
+//   → 图在对话内展示、脚本与说明入知识库（可复现：脚本重跑=同输入同输出）。
+void MainWindow::dispatchPaperPlot(const QString &requirement)
+{
+    const QString pdf = requireOpenPaper();
+    if (pdf.isEmpty())
+        return;
+    if (!aiClipAvailable()) {
+        if (m_assistant)
+            m_assistant->appendSystemMessage(QStringLiteral("绘图生成需要在线 API Key（设置 → 在线 API）。"));
+        return;
+    }
+    if (!PlotRunner::available()) {
+        if (m_assistant)
+            m_assistant->appendSystemMessage(PlotRunner::unavailableHint());
+        return;
+    }
+    if (m_litChatReply) {
+        ++m_litChatGen;
+        LlmUtils::cancelReply(m_litChatReply);
+        m_litChatReply = nullptr;
+    }
+    int usedPages = 0, totalPages = 0;
+    const QString material = paperDeepMaterial(pdf, requirement, &usedPages, nullptr, &totalPages);
+    if (material.trimmed().isEmpty()) {
+        if (m_assistant)
+            m_assistant->appendSystemMessage(
+                QStringLiteral("这篇文献还没有可检索的文本（解析为空或纯扫描件）。"));
+        return;
+    }
+    const QString name = QFileInfo(pdf).completeBaseName();
+    ++m_litChatGen;
+    const int gen = m_litChatGen;
+    m_assistant->beginAgentMessage();
+    m_assistant->setBusy(true, QStringLiteral("正在为《%1》生成绘图脚本…").arg(name));
+    const QString req = requirement.trimmed().isEmpty()
+                            ? QStringLiteral("（用户未指定：请从材料中选择最有可视化价值的一组数据）")
+                            : requirement;
+    const QString prompt = QStringLiteral(
+        "你是学术绘图助手。以下是文献《%1》的页材料。请按用户需求生成**一个完整可独立运行**"
+        "的 Python matplotlib 脚本，把材料中的相关数据画成图。\n"
+        "硬性要求：\n"
+        "1. 开头：import matplotlib; matplotlib.use(\"Agg\")；用 font_manager 注册中文字体：\n"
+        "   from matplotlib import font_manager\n"
+        "   font_manager.fontManager.addfont(r\"D:\\Project\\qt-project\\Knowledge_Mapping\\tools\\fonts\\NotoSansCJKsc-Regular.otf\")\n"
+        "   matplotlib.rcParams[\"font.family\"] = \"Noto Sans CJK SC\"\n"
+        "2. 数据必须**硬编码自材料**（Table/正文数值照抄，禁止编造；材料不足时 print(\"材料未提供所需数据\") 后退出）；\n"
+        "3. 结尾必须：fig.savefig(os.path.join(os.path.dirname(os.path.abspath(__file__)), \"plot_output.png\"), dpi=150, bbox_inches=\"tight\")；\n"
+        "4. 禁止 plt.show()、禁止联网、禁止 input()；图表有标题与轴标签；\n"
+        "5. 只输出一个 ```python 代码块，不要其它解释。\n\n"
+        "%2\n\n用户绘图需求：%3")
+        .arg(name, material, req);
+    LlmUtils::ChatParams params;
+    params.maxNewTokens = 4096;
+    params.temperature = 0.2;
+    LlmUtils::postChat(
+        prompt, params,
+        [this, gen, pdf, name](const QString &full) {
+            m_litChatReply = nullptr;
+            if (gen != m_litChatGen || !m_assistant)
+                return;
+            // ---- 提取 ```python 代码块（无块则整段当脚本试一次，仍失败即报错）----
+            QString script;
+            static const QRegularExpression blockRe(
+                QStringLiteral("```(?:python|py)?\\s*\\n([\\s\\S]*?)```"));
+            const auto m = blockRe.match(full);
+            script = m.hasMatch() ? m.captured(1) : full;
+            if (!script.contains(QStringLiteral("savefig"))) {
+                m_assistant->finishAgentMessage(
+                    false, QStringLiteral("模型没有产出可执行脚本（未含 savefig）。原始输出：\n%1")
+                               .arg(full.left(500).toHtmlEscaped()));
+                m_assistant->setBusy(false, QString());
+                return;
+            }
+            // ---- 落盘到独立工作目录（每次一张图，互不覆盖）----
+            const QString workDir = QDir::temp().filePath(QStringLiteral("ssv_plot_%1")
+                                                              .arg(QString::number(
+                                                                  QDateTime::currentMSecsSinceEpoch())));
+            QDir().mkpath(workDir);
+            const QString scriptPath = QDir(workDir).filePath(QStringLiteral("plot.py"));
+            QFile f(scriptPath);
+            if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+                m_assistant->finishAgentMessage(false, QStringLiteral("脚本写盘失败：%1").arg(workDir));
+                m_assistant->setBusy(false, QString());
+                return;
+            }
+            f.write(script.toUtf8());
+            f.close();
+            m_assistant->setBusy(true, QStringLiteral("正在执行绘图脚本…"));
+            auto *runner = new PlotRunner(this);
+            connect(runner, &PlotRunner::finished, this,
+                    [this, runner, gen, pdf, name, script,
+                     scriptPath](const QString &, bool ok, const QString &err) {
+                        runner->deleteLater();
+                        if (gen != m_litChatGen || !m_assistant)
+                            return;
+                        if (!ok) {
+                            m_assistant->finishAgentMessage(
+                                false,
+                                QStringLiteral("脚本执行失败。错误尾部：\n%1\n\n"
+                                               "（脚本文本已保留，可在对话里说「改一下脚本重新画」重试）")
+                                    .arg(err.toHtmlEscaped()));
+                            m_assistant->setBusy(false, QString());
+                            return;
+                        }
+                        const QString img = PlotRunner::outputImageFor(scriptPath);
+                        // 对话展示：图（可点开）+ 脚本全文（可复现）——确定性产物的双向验证
+                        const QString html =
+                            QStringLiteral("绘图完成（脚本已实际执行出图）：\n<br><a href=\"%1\"><img src=\"%1\" width=\"480\" style=\"border:1px solid #444;border-radius:4px;\"></a>")
+                                .arg(QUrl::fromLocalFile(img).toString())
+                            + QStringLiteral("<br><details>脚本（Python/matplotlib，可重跑复现）：</details><pre style=\"background:#242424;border:1px solid #3A3A3A;border-radius:4px;padding:8px;\">%1</pre>")
+                                  .arg(script.toHtmlEscaped());
+                        m_assistant->finishAgentMessage(true, html);
+                        m_assistant->setBusy(false, QString());
+                        finishPaperDoc(pdf, QStringLiteral("plot_script"),
+                                       QStringLiteral("《%1》· 绘图脚本").arg(name),
+                                       QStringLiteral("## 绘图脚本（已执行出图）\n\n图：`%1`\n\n```python\n%2\n```")
+                                           .arg(img, script));
+                        showStatusMessage(QStringLiteral("绘图完成：图与脚本已入知识库"), 5000);
+                    });
+            runner->runScriptAsync(scriptPath);
+        },
+        [this, gen](const QString &err) {
+            m_litChatReply = nullptr;
+            if (gen != m_litChatGen || !m_assistant)
+                return;
+            m_assistant->finishAgentMessage(
+                false, QStringLiteral("绘图脚本生成失败：%1").arg(err.toHtmlEscaped()));
+            m_assistant->setBusy(false, QString());
+        });
+}
+
+// 多篇综述（2026-11-14 P0b，赛题"综述文本"产物）：2~8 篇文献各取首段材料（每篇 ≤6000
+// 字符）单请求合成「对比矩阵 + 综述正文」；[论文N] 编号引用与矩阵行对照——可交互验证
+// （每条结论可回溯到具体篇目），材料全部来自解析页文本（同输入同输出）。
+void MainWindow::dispatchPaperReview(const QStringList &pdfPaths)
+{
+    if (!m_assistant || !aiClipAvailable()) {
+        showStatusMessage(QStringLiteral("多篇综述需要在线 API Key（设置 → 在线 API）"), 5000);
+        return;
+    }
+    if (pdfPaths.size() < 2) {
+        showStatusMessage(QStringLiteral("请选中 2~8 篇文献"), 4000);
+        return;
+    }
+    if (pdfPaths.size() > 8) {
+        showStatusMessage(QStringLiteral("一次最多 8 篇（当前 %1 篇）").arg(pdfPaths.size()), 5000);
+        return;
+    }
+    if (m_litChatReply) {
+        ++m_litChatGen;
+        LlmUtils::cancelReply(m_litChatReply);
+        m_litChatReply = nullptr;
+    }
+    // 每篇首段材料（标题页+摘要+引言通常在前 6000 字符内；空解析的篇目剔除）
+    QString material;
+    QStringList validNames;
+    for (const QString &pdf : pdfPaths) {
+        const QString text = paperPagesMaterial(pdf, 6000);
+        if (text.trimmed().isEmpty()) {
+            m_assistant->appendSystemMessage(
+                QStringLiteral("《%1》解析为空，已跳过。").arg(QFileInfo(pdf).completeBaseName()));
+            continue;
+        }
+        material += QStringLiteral("【论文%1】%2\n%3\n\n")
+                        .arg(validNames.size() + 1)
+                        .arg(QFileInfo(pdf).completeBaseName(), text);
+        validNames << QFileInfo(pdf).completeBaseName();
+    }
+    if (validNames.size() < 2) {
+        m_assistant->appendSystemMessage(QStringLiteral("有效材料不足 2 篇，无法综述。"));
+        return;
+    }
+    QStringList nameList;
+    for (int i = 0; i < validNames.size(); ++i)
+        nameList += QStringLiteral("[论文%1] %2").arg(i + 1).arg(validNames.at(i));
+    const int gen = ++m_litChatGen;
+    m_assistant->beginAgentMessage();
+    m_assistant->setBusy(true, QStringLiteral("正在综述 %1 篇文献…").arg(validNames.size()));
+    LlmUtils::ChatParams params;
+    params.maxNewTokens = 4096;
+    params.temperature = 0.3;
+    const QString prompt = QStringLiteral(
+        "你是学术综述助手。以下是 %1 篇文献的材料（每篇带【论文N】编号，含标题页/摘要/引言）。"
+        "请输出一篇跨篇综述，Markdown 结构固定：\n\n"
+        "## 对比矩阵\n"
+        "| # | 论文 | 方法/主题 | 核心贡献 | 适用场景 |\n|---|---|---|---|---|\n"
+        "（每篇一行，材料未提供的小格写「材料未提供」）\n\n"
+        "## 综述\n"
+        "（400~700 字：共同主题、各篇差异与联系、整体趋势；每条关键论断句末标注 [论文N] 编号）\n\n"
+        "## 分篇要点\n"
+        "（每篇 2~3 条要点，[论文N] 开头）\n\n"
+        "规则：只准使用材料内信息，禁止编造；材料不足处如实写「材料未提供」。\n\n%2")
+        .arg(validNames.size())
+        .arg(material);
+    m_litChatReply = LlmUtils::postChat(
+        prompt, params,
+        [this, gen, pdfPaths, validNames](const QString &full) {
+            m_litChatReply = nullptr;
+            if (gen != m_litChatGen || !m_assistant)
+                return;
+            // 头部补篇目索引（[论文N] → 篇名对照，评审可回溯）；正文原样
+            QString index;
+            for (int i = 0; i < validNames.size(); ++i)
+                index += QStringLiteral("- [论文%1] %2\n").arg(i + 1).arg(validNames.at(i));
+            const QString body = QStringLiteral("## 篇目索引\n\n%1\n\n%2").arg(index, full);
+            finishPaperDoc(pdfPaths.first(), QStringLiteral("paper_review"),
+                           QStringLiteral("多篇综述（%1 篇）").arg(validNames.size()), body);
+        },
+        [this, gen](const QString &err) {
+            m_litChatReply = nullptr;
+            if (gen != m_litChatGen || !m_assistant)
+                return;
+            m_assistant->finishAgentMessage(
+                false, QStringLiteral("多篇综述失败：%1").arg(err.toHtmlEscaped()));
+            m_assistant->setBusy(false, QString());
+        });
+}
+
 void MainWindow::dispatchPaperTranslate()
 {
     const QString pdf = m_paperLibrary ? m_paperLibrary->openPdfPath() : QString();

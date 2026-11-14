@@ -37,15 +37,19 @@ PaperLibraryWidget::PaperLibraryWidget(QWidget *parent)
     m_addBtn->setToolTip(QStringLiteral("导入文献到全局文献库（自动解析入库）"));
     m_webBtn = new QPushButton(QStringLiteral("🌐 联网检索"), this);
     m_webBtn->setToolTip(QStringLiteral("打开 AI 助手检索 arXiv / Semantic Scholar 文献"));
+    m_reviewBtn = new QPushButton(QStringLiteral("多篇综述"), this);
+    m_reviewBtn->setToolTip(QStringLiteral("按住 Ctrl 选 2~8 篇文献后点此：生成跨篇对比矩阵与综述文档（[论文N] 引用可对照）"));
     top->addWidget(m_search, 1);
     top->addWidget(m_addBtn);
     top->addWidget(m_webBtn);
+    top->addWidget(m_reviewBtn);
     lay->addLayout(top);
 
     // ---- 主体：左列表 / 右内嵌阅读器 ----
     auto *split = new QSplitter(Qt::Horizontal, this);
     m_list = new QListWidget(split);
     m_list->setContextMenuPolicy(Qt::CustomContextMenu);
+    m_list->setSelectionMode(QAbstractItemView::ExtendedSelection); // 多篇综述的 N 篇多选
     split->addWidget(m_list);
 
     auto *reader = new QWidget(split);
@@ -100,6 +104,19 @@ PaperLibraryWidget::PaperLibraryWidget(QWidget *parent)
     // ---- 行为 ----
     connect(m_addBtn, &QPushButton::clicked, this, &PaperLibraryWidget::addPapersRequested);
     connect(m_webBtn, &QPushButton::clicked, this, &PaperLibraryWidget::webSearchRequested);
+    connect(m_reviewBtn, &QPushButton::clicked, this, [this] {
+        QStringList paths;
+        for (const QListWidgetItem *it : m_list->selectedItems()) {
+            if (it->data(Qt::UserRole).isValid())
+                paths << it->data(Qt::UserRole).toString();
+        }
+        if (paths.size() < 2) {
+            QMessageBox::information(this, QStringLiteral("多篇综述"),
+                                     QStringLiteral("请先按住 Ctrl 选中 2~8 篇文献（列表多选），再点「多篇综述」。"));
+            return;
+        }
+        emit reviewRequested(paths);
+    });
     connect(m_search, &QLineEdit::textChanged, this, [this](const QString &) { rebuild(); });
     connect(m_list, &QListWidget::itemDoubleClicked, this,
             [this](QListWidgetItem *item) { openPaper(m_list->row(item)); });

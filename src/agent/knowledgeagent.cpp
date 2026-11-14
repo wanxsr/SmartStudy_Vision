@@ -5,6 +5,7 @@
 #include "llmutils.h"
 #include "settingsdialog.h"
 
+#include <QFileInfo>
 #include <QJsonObject>
 #include <QJsonDocument>
 #include <QJsonArray>
@@ -14,18 +15,22 @@
 
 namespace {
 
-// 云端可输出的动作全集（白名单校验，防模型编造）
+// 云端可输出的动作全集（白名单校验，防模型编造）。
+// 双层架构（2026-11-13）：knowledge_points/cards/maintain 撤除——知识容器收敛为
+// documents，卡片/知识点不再作为独立对象生成/维护
 const QSet<QString> &knownActions()
 {
     static const QSet<QString> set = {
-        QStringLiteral("summary"),       QStringLiteral("knowledge_points"),
-        QStringLiteral("cards"),        QStringLiteral("mindmap"),
+        QStringLiteral("summary"),      QStringLiteral("mindmap"),
         QStringLiteral("ai_clips"),     QStringLiteral("ask"),
         QStringLiteral("search"),       QStringLiteral("seek"),
         QStringLiteral("subtitle"),     QStringLiteral("open_knowledge"),
-        QStringLiteral("generate_doc"), QStringLiteral("maintain"),
-        QStringLiteral("quiz"),         QStringLiteral("keyframes"),
-        QStringLiteral("frame"),        QStringLiteral("chat")
+        QStringLiteral("generate_doc"), QStringLiteral("quiz"),
+        QStringLiteral("keyframes"),    QStringLiteral("frame"),
+        QStringLiteral("chat"),         QStringLiteral("find_papers"),
+        QStringLiteral("compare_papers"),
+        QStringLiteral("paper_summarize"), QStringLiteral("paper_translate"),
+        QStringLiteral("paper_plot") // 绘图脚本生成+执行（2026-11-14 赛题通道）
     };
     return set;
 }
@@ -82,6 +87,62 @@ QString extractSearchKeyword(const QString &s)
     return kw.trimmed();
 }
 
+// 文献语境词（"查文献/找论文/文献综述"）：命中才算文献意图——防止"帮我找一下课件"
+// 这类误伤。arXiv 用户常直接打英文。
+bool mentionsPaper(const QString &low)
+{
+    static const QStringList words = {
+        QStringLiteral("文献"), QStringLiteral("论文"), QStringLiteral("arxiv"),
+        QStringLiteral("文献综述"), QStringLiteral("paper"), QStringLiteral("preprint")
+    };
+    for (const QString &w : words)
+        if (low.contains(w))
+            return true;
+    return false;
+}
+
+// 含英文专有名词（"对比 Attention 和 BERT"这类句子里未必有"论文/文献"字样）
+bool hasEnglishWord(const QString &s)
+{
+    static const QRegularExpression re(QStringLiteral("[a-zA-Z]{2,}"));
+    return re.match(s).hasMatch();
+}
+
+// 对比意图：从原话拆出两篇论文的名称（"A 和 B 哪个更精良"→ (A, B)）。
+// 连接符顺序尝试：和/与/跟/vs(不分大小写)/-versus-/、/，；两侧剥掉动词引导与
+// "哪个更精良/谁更强/的区别"类后缀。拆不出两段返回 (原句清理, 空)——执行端按
+// "只有一篇"报错引导。对比词（比较/对比/区别/哪个好）由 matchRule 判定。
+QPair<QString, QString> splitCompareSubjects(const QString &s)
+{
+    static const QRegularExpression lead(QStringLiteral(
+        "^\\s*(?:帮我|请您?|麻烦|给我|帮忙|劳驾)?\\s*"
+        "(?:对比一下|对比比较|对比|比较一下|比较|分析一下|分析)\\s*"
+        "(?:一下|这两篇|这两份|这两|两篇|下)?\\s*"));
+    QString body = s;
+    body.remove(lead);
+    static const QRegularExpression tail(QStringLiteral(
+        "(?:哪个更\\S{0,4}|谁更\\S{0,4}|哪个好|谁好|的区别|区别是什么|的优劣|的差别|"
+        "哪个\\S{0,3}精良|更精良|更有价值|更值得读)+[\\s，。,.！!？?；;：:]*$"));
+    body.remove(tail);
+    body = body.trimmed();
+    if (body.isEmpty())
+        return { QString(), QString() };
+    for (const QString &sep : { QStringLiteral(" vs "), QStringLiteral(" VS "),
+                                QStringLiteral("Vs "), QStringLiteral("和"), QStringLiteral("与"),
+                                QStringLiteral("跟"), QStringLiteral("、"), QStringLiteral("，"),
+                                QStringLiteral(","), QStringLiteral(" Versus "),
+                                QStringLiteral(" versus ") }) {
+        const int pos = body.indexOf(sep, Qt::CaseInsensitive);
+        if (pos <= 0 || pos + sep.size() >= body.size())
+            continue;
+        const QString a = body.left(pos).trimmed();
+        const QString b = body.mid(pos + sep.size()).trimmed();
+        if (!a.isEmpty() && !b.isEmpty())
+            return { a, b };
+    }
+    return { body, QString() };
+}
+
 // 维护类动词：句子带这些词时是对已有内容的"编辑指令"而非"生成请求"
 //（如"删掉第三张卡片"≠重新生成卡片）→ 不被生成类关键词规则抢先，放行给云端解析。
 bool hasEditVerb(const QString &low)
@@ -104,16 +165,10 @@ QString agentActionName(const QString &action)
 {
     if (action == QLatin1String("summary"))
         return QStringLiteral("内容总结");
-    if (action == QLatin1String("knowledge_points"))
-        return QStringLiteral("知识点抽取");
-    if (action == QLatin1String("cards"))
-        return QStringLiteral("知识卡片生成");
     if (action == QLatin1String("mindmap"))
         return QStringLiteral("思维导图生成");
     if (action == QLatin1String("generate_doc"))
         return QStringLiteral("知识文档生成");
-    if (action == QLatin1String("maintain"))
-        return QStringLiteral("知识维护");
     if (action == QLatin1String("quiz"))
         return QStringLiteral("自测题生成");
     if (action == QLatin1String("keyframes"))
@@ -128,6 +183,12 @@ QString agentActionName(const QString &action)
         return QStringLiteral("答疑");
     if (action == QLatin1String("search"))
         return QStringLiteral("字幕搜索");
+    if (action == QLatin1String("find_papers"))
+        return QStringLiteral("文献检索");
+    if (action == QLatin1String("compare_papers"))
+        return QStringLiteral("文献对比");
+    if (action == QLatin1String("paper_plot"))
+        return QStringLiteral("绘图脚本生成");
     if (action == QLatin1String("seek"))
         return QStringLiteral("跳转播放");
     if (action == QLatin1String("subtitle"))
@@ -141,7 +202,14 @@ QString agentActionName(const QString &action)
 
 bool agentActionNeedsVideo(const QString &action)
 {
-    return action != QLatin1String("chat") && action != QLatin1String("unknown");
+    // 文献域动作：联网/读文献解析数据，不依赖当前视频（执行侧自查文献已打开）
+    static const QSet<QString> kNoVideo = {
+        QStringLiteral("chat"), QStringLiteral("unknown"),
+        QStringLiteral("find_papers"), QStringLiteral("compare_papers"),
+        QStringLiteral("paper_summarize"), QStringLiteral("paper_translate"),
+        QStringLiteral("paper_plot")
+    };
+    return !kNoVideo.contains(action);
 }
 
 namespace AgentRules {
@@ -324,19 +392,39 @@ AgentCommand matchRule(const QString &utterance, const QString &lastAction)
         cmd.action = QStringLiteral("terms_graph");
         return cmd;
     }
-    // ---- 思维导图（在"知识点"之前判，防"生成知识点导图"误分）----
+    // ---- 思维导图 ----
     if (low.contains(QStringLiteral("导图"))) {
         cmd.action = QStringLiteral("mindmap");
         return cmd;
     }
-    // ---- 知识卡片（带维护动词的是编辑指令 → 放行给云端解析 maintain）----
-    if (low.contains(QStringLiteral("卡片")) && !hasEditVerb(low)) {
-        cmd.action = QStringLiteral("cards");
+    // ---- 文献层深读（翻译/速读：需论文语境词或英文专有名词；先于总结/答疑判）----
+    if (low.contains(QStringLiteral("翻译"))
+        && (mentionsPaper(low) || hasEnglishWord(s))) {
+        cmd.action = QStringLiteral("paper_translate");
+        cmd.keyword = s;
         return cmd;
     }
-    // ---- 知识点（同上）----
-    if (low.contains(QStringLiteral("知识点")) && !hasEditVerb(low)) {
-        cmd.action = QStringLiteral("knowledge_points");
+    if ((low.contains(QStringLiteral("速读"))
+         || (low.contains(QStringLiteral("这篇")) || low.contains(QStringLiteral("本文"))
+             || low.contains(QStringLiteral("当前论文"))))
+        && mentionsPaper(low)) {
+        cmd.action = QStringLiteral("paper_summarize");
+        cmd.keyword = s;
+        return cmd;
+    }
+    // ---- 文献绘图（赛题"代码与绘图脚本生成"）：明确的绘图动词/图表名词 ----
+    // 注：先于视频侧"总结/答疑"判；dispatch 侧校验文献已打开（否则报可行动指引）
+    if ((low.contains(QStringLiteral("画")) || low.contains(QStringLiteral("绘"))
+         || low.contains(QStringLiteral("柱状图")) || low.contains(QStringLiteral("折线图"))
+         || low.contains(QStringLiteral("饼图")) || low.contains(QStringLiteral("曲线图"))
+         || low.contains(QStringLiteral("图表")) || low.contains(QStringLiteral("plot")))
+        && (low.contains(QStringLiteral("表")) || low.contains(QStringLiteral("数据"))
+            || low.contains(QStringLiteral("论文")) || low.contains(QStringLiteral("文献"))
+            || low.contains(QStringLiteral("对比")) || low.contains(QStringLiteral("column"))
+            || low.contains(QStringLiteral("table")) || low.contains(QStringLiteral("figure"))
+            || mentionsPaper(low))) {
+        cmd.action = QStringLiteral("paper_plot");
+        cmd.keyword = s; // 绘图需求原话（提示词做需求理解）
         return cmd;
     }
     // ---- 内容总结 ----
@@ -392,6 +480,58 @@ AgentCommand matchRule(const QString &utterance, const QString &lastAction)
             return cmd;
         }
     }
+    // ---- 文献检索 / 对比（必须在 ask 之前：含"论文/文献"的问句会被 ask 抢走）----
+    // "对比 A 和 B"类先于"查文献"判定。触发条件=对比动词 + （论文语境词 ∨ 含英文
+    // 专有名词——"对比 Attention 和 BERT"这类句子里没有"论文/文献"字样，
+    // 演示实测漏判落到 chat，故补英文词分支）
+    static const QRegularExpression englishWord(QStringLiteral("[a-zA-Z]{2,}"));
+    const bool compareVerb = low.contains(QStringLiteral("比较")) || low.contains(QStringLiteral("对比"))
+                             || low.contains(QStringLiteral("区别")) || low.contains(QStringLiteral("哪个好"))
+                             || low.contains(QStringLiteral("哪个更")) || low.contains(QStringLiteral("谁更"))
+                             || low.contains(QStringLiteral("孰优")) || low.contains(QStringLiteral("优劣"))
+                             || low.contains(QStringLiteral("精良"));
+    if (compareVerb && (mentionsPaper(low) || englishWord.match(s).hasMatch())) {
+        const auto two = splitCompareSubjects(s);
+        if (!two.second.isEmpty()) {
+            cmd.action = QStringLiteral("compare_papers");
+            cmd.keyword = two.first;    // 文献 A（复用 keyword 承载）
+            cmd.question = two.second;  // 文献 B（复用 question 承载——ask 已在此前被拦截）
+            return cmd;
+        }
+        // 拆不出两篇：仍交给云端解析（模型可以补全/追问），不本地硬拆
+    }
+    if (mentionsPaper(low)
+        && (searchVerb || low.contains(QStringLiteral("推荐")) || low.contains(QStringLiteral("查"))
+            || low.contains(QStringLiteral("看看")) || low.contains(QStringLiteral("了解")))) {
+        QString kw = extractSearchKeyword(s);
+        // "帮我查一下 transformer 相关的论文"抽完带"相关的论文"尾巴——直接拼进
+        // arXiv 查询词会污染检索（演示实测），剥掉量词与论文语境尾缀；
+        // "推荐几篇目标检测方向的文献"类句子剥完带"推荐几篇"头部——同样剥掉
+        static const QRegularExpression paperTail(
+            QStringLiteral("(?:相关|领域|方向)?的?(?:几篇|一些|几份)?"
+                           "(?:论文|文献|文章|paper|papers|资料)[\\s，。,.！!？?]*$"),
+            QRegularExpression::CaseInsensitiveOption);
+        kw.remove(paperTail);
+        static const QRegularExpression paperLead(
+            QStringLiteral("^\\s*(?:帮我|请您?|麻烦|给我|帮忙)?\\s*"
+                           "(?:推荐一下|推荐|介绍几篇|介绍)(?:几篇|一些|几份|下|一下)?\\s*"));
+        kw.remove(paperLead);
+        kw = kw.trimmed();
+        // "文献综述/相关的文献"这类句子抽完可能剩泛词：取"关于/讲到 X"补抓
+        if (kw.isEmpty() || kw == QStringLiteral("文献") || kw == QStringLiteral("论文")
+            || kw == QStringLiteral("papers")) {
+            static const QRegularExpression aboutPat(
+                QStringLiteral("(?:关于|讲到|涉及|提到的?|领域|方向)\\s*([^，。,.?!？]{1,40})"));
+            const auto m = aboutPat.match(s);
+            if (m.hasMatch())
+                kw = m.captured(1).trimmed();
+        }
+        if (!kw.isEmpty()) {
+            cmd.action = QStringLiteral("find_papers");
+            cmd.keyword = kw;
+            return cmd;
+        }
+    }
     // ---- 答疑：问句特征（含提炼/罗列类——走答疑管线的"通览提炼"模式，逐条带时间）----
     if (s.endsWith(QStringLiteral("？")) || s.endsWith(QStringLiteral("?"))
         || low.contains(QStringLiteral("吗")) || low.contains(QStringLiteral("什么"))
@@ -408,9 +548,9 @@ AgentCommand matchRule(const QString &utterance, const QString &lastAction)
     }
     // ---- "再生成一次"：延续上一条生成类动作 ----
     static const QStringList kGenerative = {
-        QStringLiteral("summary"), QStringLiteral("knowledge_points"),
-        QStringLiteral("cards"),   QStringLiteral("mindmap"),
-        QStringLiteral("terms_graph"), QStringLiteral("ai_clips")
+        QStringLiteral("summary"),  QStringLiteral("mindmap"),
+        QStringLiteral("ai_clips"), QStringLiteral("find_papers"),
+        QStringLiteral("compare_papers")
     };
     if ((low.contains(QStringLiteral("再")) || low.contains(QStringLiteral("重新"))
          || low.contains(QStringLiteral("继续")))
@@ -544,8 +684,16 @@ QString KnowledgeAgent::buildPrompt(const AgentContext &ctx, const QString &utte
                                     const QStringList &history)
 {
     QString ctxBlock;
+    ctxBlock += QStringLiteral("- 当前层：%1\n")
+                    .arg(ctx.activeLayer == QLatin1String("literature")
+                             ? QStringLiteral("文献层（文献/文档域）")
+                             : QStringLiteral("视频层（视频域）"));
+    if (!ctx.openPaperPath.isEmpty())
+        ctxBlock += QStringLiteral("- 正在阅读文献：《%1》第 %2 页\n")
+                        .arg(QFileInfo(ctx.openPaperPath).completeBaseName(),
+                             QString::number(ctx.openPaperPage));
     if (ctx.videoName.isEmpty()) {
-        ctxBlock = QStringLiteral("- 当前没有打开视频");
+        ctxBlock += QStringLiteral("- 当前没有打开视频");
     } else {
         ctxBlock = QStringLiteral("- 当前视频：《%1》，时长 %2，播放到 %3")
                        .arg(ctx.videoName, fmtClock(ctx.durationMs), fmtClock(ctx.positionMs));
@@ -557,12 +705,11 @@ QString KnowledgeAgent::buildPrompt(const AgentContext &ctx, const QString &utte
         else
             sub = QStringLiteral("识别未完整（已有 %1 句）").arg(ctx.cueCount);
         ctxBlock += QStringLiteral("\n- 字幕：%1").arg(sub);
-        ctxBlock += QStringLiteral("\n- 已有内容：总结%1、知识卡片 %2 张、知识点 %3 个、"
-                                   "标签 %4 个、思维导图%5")
+        ctxBlock += QStringLiteral("\n- 已有内容：总结%1、标签 %2 个、知识文档%3、文献 %4 份")
                         .arg(ctx.hasSummary ? QStringLiteral("√") : QStringLiteral("×"),
-                             QString::number(ctx.cardCount), QString::number(ctx.pointCount),
                              QString::number(ctx.clipCount),
-                             ctx.hasMindMap ? QStringLiteral("√") : QStringLiteral("×"));
+                             ctx.hasKnowledgeDoc ? QStringLiteral("√") : QStringLiteral("×"),
+                             QString::number(ctx.literatureCount));
     }
 
     QString histBlock;
@@ -582,10 +729,8 @@ QString KnowledgeAgent::buildPrompt(const AgentContext &ctx, const QString &utte
                "说明你要做什么或结果在哪里看）\"}\n\n"
                "可选 action 与 params：\n"
                "- summary：生成内容总结\n"
-               "- knowledge_points：抽取知识点\n"
-               "- cards：生成知识卡片\n"
                "- mindmap：生成思维导图\n"
-               "- generate_doc：生成/更新该视频的知识文档（总结+卡片+知识点+关键画面+导图统一组稿）\n"
+               "- generate_doc：生成/更新该视频的知识文档（总结+标签+关键画面+导图统一组稿）\n"
                "- quiz：生成自测题；params.count=题数（无则默认8）\n"
                "- keyframes：AI 挑选关键画面（需先有断点）\n"
                "- frame：截取某一时刻画面给用户看；params.time=\"MM:SS\"（用户说\"现在/当前\"则省略，"
@@ -594,19 +739,31 @@ QString KnowledgeAgent::buildPrompt(const AgentContext &ctx, const QString &utte
                "- ask：就视频内容答疑，或按用户要求提炼/罗列全片内容（如「提炼各道题」并逐条"
                "带时间）；params.question=用户的问题原话\n"
                "- search：搜索字幕；params.keyword=搜索词\n"
+               "- find_papers：联网检索学术文献（Semantic Scholar/arXiv，返回标题/作者/年份/被引数"
+               "/摘要，可一键下载 PDF 入讲义）；params.keyword=检索主题或论文名（用户说「查文献/找论文/"
+               "推荐文献」时用）\n"
+               "- compare_papers：联网获取两篇论文的元数据并对比哪个更精良（依据被引数/发表档次/"
+               "年份/方法）；params.keyword=第一篇论文名，params.question=第二篇论文名\n"
+               "- paper_summarize：对文献层正在阅读的文献生成速读笔记（背景/方法/结果/结论）；"
+               "用户在文献层说「速读/总结这篇论文」时用（params 省略）\n"
+               "- paper_translate：把正在阅读的文献当前页翻译成中文（原文/译文对照文档）；"
+               "用户说「翻译这篇/翻译当前页」时用（params 省略）\n"
+               "- paper_plot：根据正在阅读的文献中的数据/表格生成 Python 绘图脚本并实际执行出图；"
+               "用户在文献层说「把 Table 2 画成柱状图/画个 BLEU 对比折线图/绘图/画图」时用；"
+               "params.requirement=用户的绘图需求原话\n"
                "- seek：跳转/快进/倒退播放；params.time=目标时间或进退量（\"HH:MM:SS\"/\"MM:SS\"/"
                "\"N分N秒\"；「快进30秒」给 30秒，「回到开头/跳到片尾」给 开头/结尾）\n"
                "- subtitle：识别字幕（仅当用户目标需要字幕而字幕缺失/未识别，或用户明确要求识别）\n"
-               "- open_knowledge：打开某页；params.view=summary|doc|mindmap\n"
-               "- maintain：维护已有知识点/卡片；params.target=\"point\"|\"card\"，"
-               "params.op=\"add\"|\"delete\"|\"rename\"，point 用 params.term/params.newTerm/"
-               "params.aliases(斜杠分隔)/params.time，card 用 params.cardIndex(第N张)或"
-               "params.cardTitle\n"
+               "- open_knowledge：打开知识库/思维导图；params.view=summary|doc|mindmap\n"
                "- chat：与操作无关的闲聊或用法咨询（params 省略）\n\n"
                "规则：\n"
                "1. 用户在问视频内容本身（什么/为什么/怎么/哪里）→ ask；用户在指挥你做事 → 对应动作。\n"
-               "2. 用户要总结/卡片/导图等但字幕尚未识别 → 返回 subtitle，reply 里说明先识别字幕。\n"
-               "3. 用户在增删改已有知识点/卡片 → maintain（不重跑生成）。\n"
+               "1b. 用户要查/找/推荐学术文献 → find_papers；用户要比较两篇论文/文献哪个更好 → "
+               "compare_papers（两篇名称分别给 keyword 和 question）。\n"
+               "1c. 当前层=文献层且正在阅读文献时，「速读/总结这篇」→ paper_summarize，"
+               "「翻译这篇/翻译当前页」→ paper_translate。\n"
+               "2. 用户要总结/导图等但字幕尚未识别 → 返回 subtitle，reply 里说明先识别字幕。\n"
+               "3. 生成类产物会自动存入知识库，回执可提示「完成后知识库自动更新」。\n"
                "4. \"它/这个/再生成一次\"等指代结合最近对话理解。\n"
                "5. 只输出 JSON，不要 Markdown 代码块。")
                .arg(ctxBlock,
