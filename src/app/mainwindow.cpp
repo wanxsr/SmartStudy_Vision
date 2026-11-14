@@ -3,6 +3,7 @@
 #include "mediautils.h"
 
 #include "assistantdialog.h"
+#include "deepreadcore.h" // 深读引擎纯函数层（路由/估 token/证据核验，与自测共享）
 #include "cardstore.h"
 #include "docexporter.h"
 #include "knowledgemapwidget.h"
@@ -125,6 +126,10 @@ QString qaAnswerHtmlWithFrames(const QString &answer, const QHash<qint64, QStrin
     out = LlmUtils::linkifyPageRefs(out, handoutDocs);
     return out.replace(QLatin1Char('\n'), QStringLiteral("<br>"));
 }
+
+// ---- 深读引擎双路径（P0a 第 2 块，2026-11-14）----
+// 路由/估 token/证据核验的纯函数在 src/agent/deepreadcore.h（与自测共享实现）；
+// 页打分与材料拼装（涉及 PdfDocStore）留在本文件。
 
 } // namespace
 
@@ -3976,6 +3981,107 @@ QString MainWindow::paperPagesMaterial(const QString &pdfPath, int budget) const
     return material;
 }
 
+// 深读双路径材料（P0a 第 2 块，2026-11-14）。路由门控（用户定案）：
+//   全文字符 ≤100K 且 估算 token ≤ 60%×128K 窗口 → 全上下文（校准探针实测 40K 字符
+//   无损、+1s 预填；100K~40K 之间全上下文）；超门控（学位论文级）→ 分段检索：
+//   按问题检索词给页打分取 Top 页拼材料（≤100K 字符封顶），无问题（速读）顺序取前段。
+QString MainWindow::paperDeepMaterial(const QString &pdfPath, const QString &question,
+                                      int *usedPagesOut, bool *fullContextOut,
+                                      int *totalPagesOut) const
+{
+    QVector<QPair<int, QString>> pages;
+    for (const PdfPageText &p : PdfDocStore::instance().pagesFor(pdfPath))
+        if (!p.text.trimmed().isEmpty())
+            pages.append({ p.page, p.text });
+    if (totalPagesOut)
+        *totalPagesOut = pages.size();
+    if (usedPagesOut)
+        *usedPagesOut = 0;
+    if (fullContextOut)
+        *fullContextOut = false;
+    if (pages.isEmpty())
+        return QString();
+
+    qint64 totalChars = 0;
+    QString all;
+    for (const auto &pg : pages) {
+        totalChars += pg.second.size();
+        all += pg.second;
+    }
+    const bool fullContext = DeepRead::routeFullContext(totalChars, DeepRead::estimateTokens(all));
+    if (fullContext) {
+        QString material;
+        for (const auto &pg : pages)
+            material += QStringLiteral("[第%1页]\n%2\n\n").arg(pg.first).arg(pg.second);
+        if (usedPagesOut)
+            *usedPagesOut = pages.size();
+        if (fullContextOut)
+            *fullContextOut = true;
+        return material;
+    }
+
+    // ---- 分段检索路径 ----
+    QString material;
+    if (question.trimmed().isEmpty()) {
+        // 无问题（速读）：顺序取前段（首尾页都保留——标题页与结论页各占一头）
+        int used = 0;
+        for (int i = 0; i < pages.size(); ++i) {
+            const QString block = QStringLiteral("[第%1页]\n%2\n\n").arg(pages[i].first).arg(pages[i].second);
+            if (!material.isEmpty() && material.size() + block.size() > DeepRead::kFullContextChars)
+                break;
+            material += block;
+            ++used;
+        }
+        if (used < pages.size()
+            && material.size() + pages.last().second.size() + 16 <= DeepRead::kFullContextChars + 20000) {
+            // 尾页（结论）尽量带上：允许少量超预算（模型窗口余量充足）
+            material += QStringLiteral("[第%1页]\n%2\n\n").arg(pages.last().first).arg(pages.last().second);
+            ++used;
+        }
+        if (usedPagesOut)
+            *usedPagesOut = used;
+        return material;
+    }
+    const QStringList terms = DeepRead::questionTerms(question);
+    QVector<QPair<int, int>> scored; // (score, index)
+    for (int i = 0; i < pages.size(); ++i) {
+        const QString &text = pages[i].second;
+        int distinct = 0, total = 0;
+        for (const QString &t : terms) {
+            const int hits = text.count(t, Qt::CaseInsensitive);
+            if (hits > 0) {
+                ++distinct;
+                total += hits;
+            }
+        }
+        int score = distinct * 3 + total;
+        if (i == 0 || i == pages.size() - 1)
+            score += 1; // 首页（标题/摘要）与末页（结论）保底纳入候选
+        scored.append({ score, i });
+    }
+    std::sort(scored.begin(), scored.end(),
+              [](const QPair<int, int> &a, const QPair<int, int> &b) {
+                  return a.first != b.first ? a.first > b.first : a.second < b.second;
+              });
+    QVector<int> picked;
+    int acc = 0;
+    for (const auto &sc : scored) {
+        const int len = pages[sc.second].second.size() + 16;
+        if (acc + len > DeepRead::kFullContextChars)
+            continue;
+        acc += len;
+        picked.append(sc.second);
+    }
+    if (picked.isEmpty() && !pages.isEmpty())
+        picked.append(0); // 全页都超预算的单页怪文档：至少给第一页
+    std::sort(picked.begin(), picked.end()); // 按页序拼回（阅读顺序）
+    for (int idx : picked)
+        material += QStringLiteral("[第%1页]\n%2\n\n").arg(pages[idx].first).arg(pages[idx].second);
+    if (usedPagesOut)
+        *usedPagesOut = picked.size();
+    return material;
+}
+
 // 文献层流式公共尾：成稿 → 落 documents（type 专属）→ 对话收尾
 void MainWindow::finishPaperDoc(const QString &pdfPath, const QString &type,
                                 const QString &title, const QString &body)
@@ -3993,7 +4099,11 @@ void MainWindow::finishPaperDoc(const QString &pdfPath, const QString &type,
     }
 }
 
-// L2 文献层深读问答：材料=当前打开文献页文本，回答带 [第N页] 页锚点
+// L2 文献层深读问答（双路径路由 + 证据卡，P0a 第 2 块 2026-11-14）：
+//   · 材料路由走 paperDeepMaterial——短文全上下文，长文按问题检索页（诚实注明 N/M 页）；
+//   · 回答正文每条结论句末 [第N页] 锚点；正文之后要求模型附「依据片段」节（逐字引用），
+//     程序逐条做原文子串核验：通过才保留并链接化，编造片段剔除（抗幻觉纪律）；
+//   · usage token 记日志——中英文字符↔token 换算系数运行时持续校准。
 void MainWindow::dispatchPaperAsk(const QString &question)
 {
     const QString pdf = requireOpenPaper();
@@ -4010,35 +4120,97 @@ void MainWindow::dispatchPaperAsk(const QString &question)
         LlmUtils::cancelReply(m_litChatReply);
         m_litChatReply = nullptr;
     }
-    const QString material = paperPagesMaterial(pdf, 9000);
+    int usedPages = 0, totalPages = 0;
+    bool fullContext = false;
+    const QString material = paperDeepMaterial(pdf, question, &usedPages, &fullContext, &totalPages);
     if (material.trimmed().isEmpty()) {
         if (m_assistant)
             m_assistant->appendSystemMessage(
                 QStringLiteral("这篇文献还没有可检索的文本（解析为空或纯扫描件）。"));
         return;
     }
+    // 页号→文本（证据卡核验用）
+    QHash<int, QString> pageText;
+    for (const PdfPageText &p : PdfDocStore::instance().pagesFor(pdf))
+        if (!p.text.trimmed().isEmpty())
+            pageText.insert(p.page, p.text);
+
     const QString name = QFileInfo(pdf).completeBaseName();
     ++m_litChatGen;
     const int gen = m_litChatGen;
     m_assistant->beginAgentMessage();
     m_assistant->setBusy(true, QStringLiteral("正在精读《%1》…").arg(name));
+    if (!fullContext && totalPages > 0)
+        m_assistant->appendSystemMessage(
+            QStringLiteral("长文（%1 页）已按问题检索：本次取 %2 页作为材料，其余页未纳入。")
+                .arg(totalPages)
+                .arg(usedPages));
     LlmUtils::ChatParams params;
     params.maxNewTokens = 2048;
     params.temperature = 0.3;
+    qint64 usagePrompt = -1, usageCompletion = -1;
+    params.usagePromptTokens = &usagePrompt;
+    params.usageCompletionTokens = &usageCompletion;
+    const QString scopeNote = fullContext
+                                  ? QStringLiteral("全文材料（按页分段）")
+                                  : QStringLiteral("与问题最相关的页材料（按页分段）");
     const QString prompt = QStringLiteral(
-        "你是学术文献深读助手。以下是文献《%1》的全文材料（按页分段）。"
+        "你是学术文献深读助手。以下是文献《%1》的%2。"
         "请只依据材料回答用户问题：每条结论句末标注 [第N页] 页码（照抄材料页号）；"
-        "材料里没有的不要编造；材料不足时如实说明；控制在 600 字内。\n\n%2\n\n用户问题：%3")
-        .arg(name, material, question);
+        "材料里没有的不要编造；材料不足时如实说明；正文控制在 600 字内。\n"
+        "正文之后另起一行输出一节：\n"
+        "依据片段：\n"
+        "• [第N页] \"不超过 60 字的逐字引用\"\n"
+        "（2~5 条；引用必须逐字抄自材料原文，不得改写或概括；材料不足时本节输出：依据片段：（材料未提供））\n\n"
+        "%3\n\n用户问题：%4")
+        .arg(name, scopeNote, material, question);
+    const int promptChars = prompt.size();
     m_litChatReply = LlmUtils::postChat(
         prompt, params,
-        [this, gen, pdf](const QString &full) {
+        [this, gen, pdf, pageText, name, usagePrompt, usageCompletion, promptChars,
+         fullContext](const QString &full) {
             m_litChatReply = nullptr;
             if (gen != m_litChatGen || !m_assistant)
                 return;
-            // 页锚点链接化（候选表=本篇文献），对话可点开 PDF 定位
-            m_assistant->finishAgentMessage(true,
-                                            AssistantDialog::linkifyAll(full, { pdf }));
+            // usage 持续校准：字符/token 比例记日志（深读路由系数的低频人工复核源）
+            if (usagePrompt > 0)
+                Logger::instance().info(
+                    QStringLiteral("深读 usage：《%1》 prompt %2 tok / %3 chars（%4 字符/tok）"
+                                   "，completion %5 tok｜%6")
+                        .arg(name)
+                        .arg(usagePrompt)
+                        .arg(promptChars)
+                        .arg(QString::number(qreal(promptChars) / usagePrompt, 'f', 2))
+                        .arg(usageCompletion)
+                        .arg(fullContext ? QStringLiteral("全上下文") : QStringLiteral("分段检索")));
+            // ---- 证据卡核验：解析「依据片段」节 → 逐条原文子串验证 ----
+            QString body = full;
+            QString evidenceMd;
+            int kept = 0, dropped = 0;
+            const int evAt = full.indexOf(QStringLiteral("依据片段"));
+            if (evAt >= 0) {
+                body = full.left(evAt).trimmed();
+                const QVector<QPair<int, QString>> ok =
+                    DeepRead::verifyEvidenceLines(full.mid(evAt), pageText, &dropped);
+                kept = ok.size();
+                if (kept > 0) {
+                    evidenceMd = QStringLiteral("\n\n**依据片段**\n");
+                    for (const auto &ev : ok)
+                        evidenceMd += QStringLiteral("\n- [第%1页] \"%2\"")
+                                          .arg(ev.first)
+                                          .arg(ev.second.toHtmlEscaped());
+                } else if (dropped > 0) {
+                    evidenceMd = QStringLiteral("\n\n**依据片段**：模型所附片段均未能在原文逐字定位，已全部剔除。");
+                }
+            }
+            if (dropped > 0)
+                m_assistant->appendSystemMessage(
+                    QStringLiteral("证据核验：保留 %1 条，剔除 %2 条（未能在原文逐字定位——防幻觉）。")
+                        .arg(kept)
+                        .arg(dropped));
+            // 正文 + 核验后证据卡的页锚点链接化（候选表=本篇文献），对话可点开 PDF 定位
+            m_assistant->finishAgentMessage(
+                true, AssistantDialog::linkifyAll(body + evidenceMd, { pdf }));
             m_assistant->setBusy(false, QString());
         },
         [this, gen](const QString &err) {
@@ -4073,7 +4245,7 @@ void MainWindow::dispatchPaperSummarize()
     LlmUtils::ChatParams params;
     params.maxNewTokens = 2048;
     params.temperature = 0.3;
-    const QString material = paperPagesMaterial(pdf, 12000);
+    const QString material = paperDeepMaterial(pdf, QString()); // 双路径：短文全文/长文前段+尾页
     const QString prompt = QStringLiteral(
         "你是学术速读助手。以下是一篇论文的全文材料。请只依据材料输出一篇结构化速读笔记，"
         "Markdown 格式，小节固定为：## 背景 / ## 方法 / ## 结果 / ## 结论 / ## 一句话点评。"

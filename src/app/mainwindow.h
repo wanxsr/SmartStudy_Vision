@@ -165,6 +165,12 @@ private:
     // 文献 Agent（L2-L4）：当前打开文献的 深读问答 / 速读笔记 / 对照翻译
     QString requireOpenPaper();
     QString paperPagesMaterial(const QString &pdfPath, int budget) const;
+    // 深读双路径材料（P0a 第 2 块）：≤100K 字符且估 token ≤ 60% 窗口 → 全上下文；
+    // 否则按 question 检索词给页打分取 Top 页（无 question 时顺序取前段）。
+    // usedPagesOut/fullContextOut 可空（速读/日志用）。
+    QString paperDeepMaterial(const QString &pdfPath, const QString &question,
+                              int *usedPagesOut = nullptr, bool *fullContextOut = nullptr,
+                              int *totalPagesOut = nullptr) const;
     void finishPaperDoc(const QString &pdfPath, const QString &type, const QString &title,
                         const QString &body);
     void dispatchPaperAsk(const QString &question);

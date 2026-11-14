@@ -24,6 +24,12 @@ namespace LlmUtils {
 QString onlineChatEndpoint(); // 用户 llm/apiBase（空=智谱默认）补全为完整 chat/completions 端点
 QString onlineChatModel();    // 用户 llm/apiModel（空=glm-4-flash-250414）
 
+// 视觉调用（扫描页 OCR / 断点画面识别）的独立端点与 Key（设置留空=跟随主 API 配置）。
+// 主 API 换 DeepSeek 等纯文本服务时，视觉兜底仍可单独指向视觉服务商（如智谱），
+// 文本与视觉两路互不干扰；postVisionChat 已默认接入，调用方无须显式传
+QString visionChatEndpoint();
+QString visionApiKey();
+
 // 秒 → "H:MM:SS"（不足 1 小时为 "MM:SS"）。提示词时间戳展示共用（总结/断点）。
 QString formatDuration(qint64 totalSeconds);
 
@@ -32,6 +38,15 @@ QStringList availableOnnxModels();   // tools/sherpa 下所有 *.onnx 绝对路�
 
 // 剥掉 llama-cli 输出里的 ANSI 颜色码（答案首行前会出现 ESC[0m，不剥会挡掉首行匹配）
 QString stripAnsi(const QString &s);
+
+// 页码锚点链接化（单一实现，assistantdialog 与 cardspanel 共用——避免历史上
+// 时间锚点"四处各抄一份"的口径漂移）：把答案文本里的 [页 N] 换成可点链接
+// （href=pdfpage://p/<percent-encoded 候选文档表>?n=N，path 不放 host 以避开
+// QUrl 主机名归一化坑，同 cardspanel 的 ms:// 先例）。
+// 输入应为已 HTML 转义（且已过时间链接化）的文本——本函数只认字面 [页 N]，
+// 与已生成的 <a> 标签互不干扰；docPaths 为候选 PDF 绝对路径表（多份用 | 分隔编码，
+// 点击端解析后消歧）。返回仍为 HTML 片段，换行处理归调用方。
+QString linkifyPageRefs(const QString &escapedHtml, const QStringList &docPaths);
 
 // 收集在线/本地 LLM 输出里所有"行号. 文本"（同号取最后一次，防提示词回显干扰；允许缺行）。
 // 供 AI 自动断点(clipfinder) 过滤"无"等子集使用。
@@ -89,6 +104,11 @@ struct ChatParams
     // 是按"非思考模型"设计的；GLM-4.7 默认思考会占用 max_tokens、拖慢批量任务，
     // 严格 JSON / 「行号. 文本」类任务还容易被思考内容带偏。默认关闭。
     bool disableThinking = true;
+    // usage token 出参（可选，2026-11-14）：非空时把服务端返回的 usage token 数写回
+    // （prompt/completion 分开），ok 回调触发前完成写入——调用方在 ok 里即可安全读。
+    // 用途：中英文字符↔token 换算系数的运行时持续校准（深读引擎按字符估 token 路由）。
+    qint64 *usagePromptTokens = nullptr;
+    qint64 *usageCompletionTokens = nullptr;
 };
 
 // 取消/超时的语义（2026-10-13 定案）：经 cancelReply() 的取消＝静默（两回调都不触发，
@@ -114,7 +134,8 @@ QNetworkReply *postVisionChat(const QString &prompt, const QStringList &jpegPath
 // 解析一帧 SSE（两条空行之间的原始字节，可含多行；空行/注释行跳过）。
 // 取出 delta 文本、是否收到 [DONE]、帧内错误信息。返回该帧是否含 data: 行
 // （调用方据此判断响应究竟是不是 SSE）。纯协议解析、不做 IO，便于离线单测。
-bool parseSseFrame(const QByteArray &frame, QString *delta, bool *done, QString *error);
+bool parseSseFrame(const QByteArray &frame, QString *delta, bool *done, QString *error,
+                   qint64 *usagePrompt = nullptr, qint64 *usageCompletion = nullptr);
 
 // 从 buf 的 [*pos, ...) 起，切出以空行分隔的完整帧逐帧回调，并把 *pos 推进到已消费处；
 // 末尾没有空行收尾的残段**不**消费，留到下次——网络分包会把一帧从中间截断，

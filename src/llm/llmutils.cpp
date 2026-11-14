@@ -153,13 +153,16 @@ QNetworkReply *postChatImpl(const QJsonObject &body, const ChatParams &params,
         auto sawSse = std::make_shared<bool>(false);
         auto text = std::make_shared<QString>();
         auto streamErr = std::make_shared<QString>();
+        // usage token 经 SSE 帧/整包 JSON 两路回填（出参由调用方持有，ok 前写入完毕）
+        const auto usageP = std::make_shared<qint64>(-1);
+        const auto usageC = std::make_shared<qint64>(-1);
 
         // 处理一帧：取出增量累加、记录错误、判断是否 SSE
-        const auto eatFrame = [sawSse, text, streamErr, onDelta](const QByteArray &frame) {
+        const auto eatFrame = [sawSse, text, streamErr, onDelta, usageP, usageC](const QByteArray &frame) {
             QString delta;
             QString err;
             bool done = false;
-            if (!parseSseFrame(frame, &delta, &done, &err))
+            if (!parseSseFrame(frame, &delta, &done, &err, usageP.get(), usageC.get()))
                 return; // 非 SSE 帧（如兜底的整包 JSON 被切成多段）
             *sawSse = true;
             if (!err.isEmpty()) {
@@ -181,7 +184,8 @@ QNetworkReply *postChatImpl(const QJsonObject &body, const ChatParams &params,
 
         QObject::connect(
             reply, &QNetworkReply::finished, reply,
-            [reply, raw, parsed, eatFrame, sawSse, text, streamErr, service, params, ok, fail]() {
+            [reply, raw, parsed, eatFrame, sawSse, text, streamErr, service, params, ok, fail,
+             usageP, usageC]() {
                 reply->deleteLater();
                 if (reply->property("zhi_cancelled").toBool())
                     return; // 经 cancelReply() 的主动取消：契约=两回调都不触发（消费端已自行收尾）
@@ -214,6 +218,11 @@ QNetworkReply *postChatImpl(const QJsonObject &body, const ChatParams &params,
                         fail(QStringLiteral("网络错误（流式中断）：%1").arg(reply->errorString()));
                         return;
                     }
+                    // usage 出参回填（ok 前完成；无 usage 的服务保持 -1 哨兵不写）
+                    if (params.usagePromptTokens && *usageP >= 0)
+                        *params.usagePromptTokens = *usageP;
+                    if (params.usageCompletionTokens && *usageC >= 0)
+                        *params.usageCompletionTokens = *usageC;
                     const QString out = text->trimmed();
                     if (out.isEmpty() && !params.emptyIsOk)
                         fail(QStringLiteral("%1 返回为空").arg(service));
@@ -247,8 +256,8 @@ QNetworkReply *postChatImpl(const QJsonObject &body, const ChatParams &params,
                     return;
                 }
 
-                const QString out = QJsonDocument::fromJson(data)
-                                        .object()
+                const QJsonObject whole = QJsonDocument::fromJson(data).object();
+                const QString out = whole
                                         .value(QStringLiteral("choices"))
                                         .toArray()
                                         .at(0)
@@ -258,6 +267,20 @@ QNetworkReply *postChatImpl(const QJsonObject &body, const ChatParams &params,
                                         .value(QStringLiteral("content"))
                                         .toString()
                                         .trimmed();
+                // usage 出参回填（整包 JSON 的 usage 字段）
+                if (params.usagePromptTokens || params.usageCompletionTokens) {
+                    const QJsonObject us = whole.value(QStringLiteral("usage")).toObject();
+                    if (!us.isEmpty()) {
+                        if (params.usagePromptTokens)
+                            *params.usagePromptTokens =
+                                us.value(QStringLiteral("prompt_tokens")).toVariant().toLongLong();
+                        if (params.usageCompletionTokens)
+                            *params.usageCompletionTokens =
+                                us.value(QStringLiteral("completion_tokens"))
+                                    .toVariant()
+                                    .toLongLong();
+                    }
+                }
                 if (out.isEmpty() && !params.emptyIsOk)
                     fail(QStringLiteral("%1 返回为空").arg(service));
                 else
@@ -287,9 +310,12 @@ void cancelReply(QNetworkReply *reply)
     reply->abort();
 }
 
-QString onlineChatEndpoint()
+namespace {
+
+// base → 完整 chat/completions 端点（空=智谱默认）。文本与视觉端点共用同一补全规则
+QString completeChatEndpoint(const QString &base)
 {
-    QString ep = AppSettings::llmApiBase();
+    QString ep = base;
     if (ep.isEmpty())
         ep = QString::fromLatin1(kDefaultApiBase);
     if (!ep.contains(QStringLiteral("chat/completions"))) {
@@ -301,10 +327,52 @@ QString onlineChatEndpoint()
     return ep;
 }
 
+} // namespace
+
+QString onlineChatEndpoint()
+{
+    return completeChatEndpoint(AppSettings::llmApiBase());
+}
+
 QString onlineChatModel()
 {
     const QString m = AppSettings::llmApiModel();
     return m.isEmpty() ? QString::fromLatin1(kDefaultApiModel) : m;
+}
+
+QString visionChatEndpoint()
+{
+    // 视觉端点独立配置（llm/visionApiBase），空=跟随主 API 地址
+    return completeChatEndpoint(AppSettings::visionApiBase());
+}
+
+QString visionApiKey()
+{
+    // 视觉 Key 独立配置（llm/visionApiKey），空=跟随主 Key
+    const QString k = AppSettings::visionApiKey();
+    return k.isEmpty() ? AppSettings::llmApiKey() : k;
+}
+
+QString linkifyPageRefs(const QString &escapedHtml, const QStringList &docPaths)
+{
+    static const QRegularExpression re(QStringLiteral("\\[页\\s*(\\d{1,4})\\]"));
+    QString out;
+    int last = 0;
+    QRegularExpressionMatchIterator it = re.globalMatch(escapedHtml);
+    while (it.hasNext()) {
+        const QRegularExpressionMatch m = it.next();
+        out += escapedHtml.mid(last, m.capturedStart() - last);
+        const int page = m.captured(1).toInt();
+        // 候选文档表整体编码进 path（'/' 也转义），点击端 url.path() 解码还原；
+        // 多份 PDF 用 '|' 分隔供消歧，单份即直接指路
+        const QString docList = docPaths.join(QStringLiteral("|"));
+        const QString enc = QString::fromUtf8(docList.toUtf8().toPercentEncoding());
+        out += QStringLiteral("<a href=\"pdfpage://p/%1?n=%2\" style=\"color:#4A90D9;\">%3</a>")
+                   .arg(enc, QString::number(page), m.captured(0));
+        last = m.capturedEnd();
+    }
+    out += escapedHtml.mid(last);
+    return out;
 }
 
 QString formatDuration(qint64 totalSeconds)
@@ -489,7 +557,19 @@ QNetworkReply *postVisionChat(const QString &prompt, const QStringList &jpegPath
                               const std::function<void(const QString &)> &fail,
                               const std::function<void(const QString &)> &onDelta)
 {
-    QJsonObject body = baseBody(params);
+    // 视觉调用走独立端点/Key/模型（设置留空=跟随主 API 配置）。主 API 为 DeepSeek
+    // 等纯文本服务时，视觉兜底可单独指向智谱等视觉服务商；模型留空时默认
+    // glm-4v-flash，防调用方漏填误用纯文本主模型
+    ChatParams vp = params;
+    if (vp.endpoint.isEmpty())
+        vp.endpoint = visionChatEndpoint();
+    if (vp.apiKey.isEmpty())
+        vp.apiKey = visionApiKey();
+    if (vp.model.isEmpty())
+        vp.model = AppSettings::llmApiVisionModel().isEmpty()
+                       ? QStringLiteral("glm-4v-flash")
+                       : AppSettings::llmApiVisionModel();
+    QJsonObject body = baseBody(vp);
     // 多模态消息：文本 + 逐帧 base64 图片（OpenAI 兼容 content 数组格式）
     QJsonArray content;
     content.append(QJsonObject{{QStringLiteral("type"), QStringLiteral("text")},
@@ -508,10 +588,11 @@ QNetworkReply *postVisionChat(const QString &prompt, const QStringList &jpegPath
     body.insert(QStringLiteral("messages"),
                 QJsonArray{QJsonObject{{QStringLiteral("role"), QStringLiteral("user")},
                                        {QStringLiteral("content"), content}}});
-    return postChatImpl(body, params, ok, fail, onDelta);
+    return postChatImpl(body, vp, ok, fail, onDelta);
 }
 
-bool parseSseFrame(const QByteArray &frame, QString *delta, bool *done, QString *error)
+bool parseSseFrame(const QByteArray &frame, QString *delta, bool *done, QString *error,
+                   qint64 *usagePrompt, qint64 *usageCompletion)
 {
     if (delta)
         delta->clear();
@@ -536,6 +617,17 @@ bool parseSseFrame(const QByteArray &frame, QString *delta, bool *done, QString 
             continue;
         }
         const QJsonObject obj = QJsonDocument::fromJson(payload).object();
+        // usage token（通常在最后一个 chunk；OpenAI 兼容 stream 惯例）——见到即记录
+        if (usagePrompt || usageCompletion) {
+            const QJsonObject us = obj.value(QStringLiteral("usage")).toObject();
+            if (!us.isEmpty()) {
+                if (usagePrompt)
+                    *usagePrompt = us.value(QStringLiteral("prompt_tokens")).toVariant().toLongLong();
+                if (usageCompletion)
+                    *usageCompletion =
+                        us.value(QStringLiteral("completion_tokens")).toVariant().toLongLong();
+            }
+        }
         // 帧内错误：{"error":{"message":"…"}}
         const QString errMsg = obj.value(QStringLiteral("error"))
                                    .toObject()

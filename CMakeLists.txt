@@ -48,6 +48,7 @@ set(PROJECT_SOURCES
         src/agent/knowledgeagent.h
         src/agent/assistantdialog.cpp
         src/agent/assistantdialog.h
+        src/agent/deepreadcore.h
         src/llm/clipfinder.cpp
         src/llm/clipfinder.h
         src/llm/summarygenerator.cpp
