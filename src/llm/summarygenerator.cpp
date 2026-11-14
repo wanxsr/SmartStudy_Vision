@@ -22,8 +22,8 @@ constexpr int kMapOverlapCues = 3;      // 块间重叠，避免在长句中间�
 constexpr int kSingleMaxTokens = 3800;  // 单次/终稿输出预算（约 4K 上限留安全余量）
 constexpr int kMapMaxTokens = 2048;     // 每块详细笔记输出预算（160 条字幕≈700 字笔记，够用）
 constexpr int kOutlineMaxTokens = 1500; // 全片导读（主题+大纲+重点+建议）输出预算
-constexpr int kMapConcurrency = 2;      // map 阶段并发请求数（2026-10-19 实测免费 Key 在
-                                        // glm-4-flash-250414 上并发红线只有 1~2，3 路必 429）
+// map 阶段并发请求数改档位联动（LlmUtils::cloudMaxInFlight，免费 2 / 收费 6）——
+// 免费红线 2026-10-19 实测 1~2、3 路必 429，写死已不可靠（2026-11-14 去常量）
 // 流式增量上报节流。字幕叠加层用的是 400ms（自动出字），但这里是给人读的正文，密一点更顺
 constexpr int kPartialIntervalMs = 150;
 
@@ -182,6 +182,8 @@ bool SummaryGenerator::available() const
 void SummaryGenerator::stop()
 {
     m_generation.invalidate(); // 工作线程循环每 200ms 检查代次，发现变化会自行 kill 进程并退出
+    if (m_queueCancel)
+        m_queueCancel->store(true); // 撤回还在云端闸里排队的请求（不真实发出）
     m_mapQueue.clear();
     m_mapResults.clear();
     m_mapIndex = 0;
@@ -206,6 +208,8 @@ void SummaryGenerator::generateAsync(const QString &videoPath,
         emit failed(videoPath, QStringLiteral("已有总结在生成中"));
         return;
     }
+    // 新一轮生成换新取消句柄：stop() 置位只撤回本轮还在闸里排队的请求
+    m_queueCancel = std::make_shared<std::atomic<bool>>(false);
     // 内容总结仅走云端免费 API：未配 Key 直接报错引导配置（不再有本地模型兜底）。
     if (!onlineConfigured()) {
         emit failed(videoPath, QStringLiteral(
@@ -292,7 +296,7 @@ void SummaryGenerator::runBatch(int gen, const QString &path, const QStringList 
     m_mapPending = 0;
     m_mapRetried.clear();
     m_mapDone = done;
-    const int n = kMapConcurrency;
+    const int n = LlmUtils::cloudMaxInFlight(); // 档位联动上限（免费 2 / 收费 6），云端闸兜底
     for (int i = 0; i < n; ++i)
         launchBatch(gen, path);
 }
@@ -473,6 +477,7 @@ void SummaryGenerator::runOnlinePrompt(int gen, const QString &path, const QStri
     params.maxNewTokens = maxNewTokens;
     params.temperature = 0.3;
     params.queueIfBusy = true; // 云端并发闸：map 批量与提炼并跑时排队而非连环 429
+    params.cancelFlag = m_queueCancel; // stop() 可撤回还在闸里排队的请求
 
     QNetworkReply *reply = nullptr;
     if (m_pendingFrames.isEmpty()) {

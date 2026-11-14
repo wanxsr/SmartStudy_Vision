@@ -15,7 +15,8 @@ namespace {
 constexpr int kPackCharBudget = 6000; // 每包（一次请求）的分段材料字符预算（输入侧）
 constexpr int kCardsPerPack = 2;      // 每包最多卡片数（输出侧：详解 800 字/卡 × 2 ≈ 2800 tokens
                                       // + JSON 结构，留余量防输出上限截断——截断会整包解析失败）
-constexpr int kPackConcurrency = 3;   // 并发在途请求数（与内容总结一致，实测无 429）
+// 并发在途请求数改档位联动（LlmUtils::cloudMaxInFlight，免费 2 / 收费 6）——
+// 写死 3 在免费档超红线（2026-10-19 实测 3 路必 429），云端闸 queueIfBusy 兜底排队
 constexpr int kPackMaxTokens = 4000;  // 单包输出预算：详解较长时防 JSON 被截断
 
 QString hmsLabel(qint64 ms)
@@ -301,7 +302,7 @@ void CardGenerator::runBatch(const QStringList &prompts, const std::function<voi
     m_packIndex = 0;
     m_packPending = 0;
     m_done = done;
-    for (int i = 0; i < qMin(kPackConcurrency, prompts.size()); ++i)
+    for (int i = 0; i < qMin(LlmUtils::cloudMaxInFlight(), prompts.size()); ++i) // 档位联动上限
         launchBatch();
 }
 
