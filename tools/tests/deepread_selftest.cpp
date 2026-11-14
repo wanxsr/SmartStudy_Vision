@@ -91,6 +91,22 @@ int main(int argc, char *argv[])
     check("材料未提供节 → 0 条 0 剔除",
           DeepRead::verifyEvidenceLines(none, pages, &dropped2).isEmpty() && dropped2 == 0);
 
+    // ---- 5) 对抗输入（五轮检测 R2）：HTML 特殊字符/无页号 bullet/页号 0/裸引号串 ----
+    const QString adversarial = QStringLiteral(
+        "依据片段：\n"
+        "• [第7页] \"28.4 BLEU on the <b>test</b> set\"\n"   // HTML 标签注入 → 原文无此形态应剔除
+        "• 引号丢失且无页号的伪造行\n"                        // 无页号 → 跳过不计剔除
+        "• [第0页] \"编造页号零\"\n"                          // 页号 0 → 跳过
+        "• [第7页] \"\"); drop table; --\"\n"                // SQL 注入形态 → 原文无 → 剔除
+        "- [第8页] \"Training took 3.5 days on 8 P100 GPUs\""); // - 号 bullet 也接受 → 通过
+    int droppedAdv = -1;
+    const QVector<QPair<int, QString>> okAdv =
+        DeepRead::verifyEvidenceLines(adversarial, pages, &droppedAdv);
+    check("对抗输入：仅真实行通过（-号 bullet 支持）",
+          okAdv.size() == 1 && okAdv.at(0).first == 8,
+          QStringLiteral("ok=%1 dropped=%2").arg(okAdv.size()).arg(droppedAdv).toUtf8());
+    check("对抗输入：注入形态全部剔除", droppedAdv == 2);
+
     std::printf("\n%s（失败 %d 项）\n", g_fail == 0 ? "全部通过" : "存在失败", g_fail);
     return g_fail == 0 ? 0 : 1;
 }

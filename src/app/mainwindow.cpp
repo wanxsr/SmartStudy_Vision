@@ -4421,18 +4421,26 @@ void MainWindow::dispatchPaperPlot(const QString &requirement)
                             return;
                         }
                         const QString img = PlotRunner::outputImageFor(scriptPath);
-                        // 对话展示：图（可点开）+ 脚本全文（可复现）——确定性产物的双向验证
+                        // 对话展示：图（可点开）+ 脚本全文（可复现）——确定性产物的双向验证。
+                        // 入库走静默（finishPaperDoc 会再次 finishAgentMessage，双收尾冲掉图消息——
+                        // 五轮检测 R1 抓到，2026-11-14）：对话只收尾一次，入库仅 upsert+系统提示
                         const QString html =
                             QStringLiteral("绘图完成（脚本已实际执行出图）：\n<br><a href=\"%1\"><img src=\"%1\" width=\"480\" style=\"border:1px solid #444;border-radius:4px;\"></a>")
                                 .arg(QUrl::fromLocalFile(img).toString())
-                            + QStringLiteral("<br><details>脚本（Python/matplotlib，可重跑复现）：</details><pre style=\"background:#242424;border:1px solid #3A3A3A;border-radius:4px;padding:8px;\">%1</pre>")
+                            + QStringLiteral("<br><pre style=\"background:#242424;border:1px solid #3A3A3A;border-radius:4px;padding:8px;\">%1</pre>")
                                   .arg(script.toHtmlEscaped());
                         m_assistant->finishAgentMessage(true, html);
                         m_assistant->setBusy(false, QString());
-                        finishPaperDoc(pdf, QStringLiteral("plot_script"),
-                                       QStringLiteral("《%1》· 绘图脚本").arg(name),
-                                       QStringLiteral("## 绘图脚本（已执行出图）\n\n图：`%1`\n\n```python\n%2\n```")
-                                           .arg(img, script));
+                        const QString bodyMd = QStringLiteral("## 绘图脚本（已执行出图）\n\n图：`%1`\n\n```python\n%2\n```")
+                                                   .arg(img, script);
+                        if (DocumentStore::instance().upsertDocument(
+                                QStringLiteral("《%1》· 绘图脚本").arg(name).left(80),
+                                QStringLiteral("plot_script"), pdf, bodyMd, QStringLiteral("{}"))
+                            > 0)
+                            Logger::instance().info(
+                                QStringLiteral("绘图脚本已入知识库：《%1》").arg(name));
+                        m_assistant->appendSystemMessage(
+                            QStringLiteral("✅ 脚本与图已存入知识库（重跑脚本即可复现同图）。"));
                         showStatusMessage(QStringLiteral("绘图完成：图与脚本已入知识库"), 5000);
                     });
             runner->runScriptAsync(scriptPath);

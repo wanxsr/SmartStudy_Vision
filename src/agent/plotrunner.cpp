@@ -104,12 +104,20 @@ void PlotRunner::runScriptAsync(const QString &scriptPath, int timeoutMs)
             m_proc->kill();
         }
     });
+    // 启动失败走 errorOccurred 信号（异步）——waitForStarted(8s) 会同步阻塞 GUI 线程
+    //（杀毒扫描/python.exe 启动慢时 UI 冻结，五轮检测 R3 抓到，2026-11-14）
+    connect(m_proc, &QProcess::errorOccurred, this,
+            [this, guard, scriptPath](QProcess::ProcessError err) {
+                if (err != QProcess::FailedToStart || !guard)
+                    return;
+                const QString msg =
+                    QStringLiteral("便携 Python 启动失败（%1）").arg(m_scriptPath.isEmpty()
+                                                                      ? scriptPath
+                                                                      : m_scriptPath);
+                Logger::instance().warn(msg);
+                m_proc->deleteLater();
+                m_proc = nullptr;
+                emit finished(scriptPath, false, msg);
+            });
     m_proc->start(py, { scriptPath }, QProcess::ReadOnly);
-    if (!m_proc->waitForStarted(8000)) {
-        const QString err = QStringLiteral("便携 Python 启动失败（%1）").arg(py);
-        Logger::instance().warn(err);
-        m_proc->deleteLater();
-        m_proc = nullptr;
-        emit finished(scriptPath, false, err);
-    }
 }
