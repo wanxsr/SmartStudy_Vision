@@ -737,27 +737,43 @@ void MainWindow::buildToolBar()
     m_videoToolBar = makeBar(QStringLiteral("视频工具栏"), QStringLiteral("videoToolBar"));
     m_litToolBar = makeBar(QStringLiteral("文献工具栏"), QStringLiteral("litToolBar"));
 
-    // ---- 行首层选择器：两条栏各一对，状态双向同步（switchWorkLayer 统一回写）----
+    // ---- 行首层选择器：胶囊分段控件（两钮贴合、左圆右圆、选中金底），
+    //      两条栏各一对，状态双向同步（switchWorkLayer 统一回写）----
     auto makeLayerSwitch = [this](QToolBar *bar) {
-        auto *videoBtn = new QToolButton(bar);
-        auto *litBtn = new QToolButton(bar);
+        // 容器聚拢 spacing=0，两钮贴合成一体（QToolBar spacing 6px 会拆散它们）
+        auto *seg = new QWidget(bar);
+        seg->setStyleSheet(QStringLiteral("QWidget { background: transparent; }"));
+        auto *segLay = new QHBoxLayout(seg);
+        segLay->setContentsMargins(0, 0, 0, 0);
+        segLay->setSpacing(0);
+        const QString style = QStringLiteral(
+            "QToolButton { border:1px solid #3F3F3F; padding:3px 14px;"
+            " color:#9E9E9E; background:transparent; font-weight:500; }"
+            "QToolButton:hover:!checked { color:#DADADA; background:#3C3F45; }"
+            "QToolButton:checked { color:#FFD98A; background:rgba(230,180,90,16%);"
+            " border-color:#B98E4A; font-weight:600; }");
+        auto *videoBtn = new QToolButton(seg);
+        auto *litBtn = new QToolButton(seg);
         for (auto *btn : std::initializer_list<QToolButton *>{ videoBtn, litBtn }) {
             btn->setCheckable(true);
             btn->setToolButtonStyle(Qt::ToolButtonTextOnly);
-            btn->setStyleSheet(QStringLiteral(
-                "QToolButton { border:1px solid #3a3a3a; border-radius:4px; padding:3px 14px;"
-                " color:#9E9E9E; background:transparent; }"
-                "QToolButton:checked { color:#E6B45A; border-color:#E6B45A;"
-                " background:rgba(230,180,90,12%); font-weight:600; }"));
+            btn->setStyleSheet(style);
         }
+        videoBtn->setStyleSheet(style + QStringLiteral(
+            "QToolButton { border-right:none; border-radius:4px 0 0 4px; }"
+            "QToolButton:checked { border-radius:4px 0 0 4px; }"));
+        litBtn->setStyleSheet(style + QStringLiteral(
+            "QToolButton { border-left:none; border-radius:0 4px 4px 0; }"
+            "QToolButton:checked { border-radius:0 4px 4px 0; }"));
         videoBtn->setText(QStringLiteral("▶ 视频层"));
         litBtn->setText(QStringLiteral("📄 文献层"));
         videoBtn->setToolTip(QStringLiteral("切换到视频层（播放/识别/标注/导出）"));
         litBtn->setToolTip(QStringLiteral("切换到文献层（文献库/深读/速读/翻译）"));
         connect(videoBtn, &QToolButton::clicked, this, [this] { switchWorkLayer(false); });
         connect(litBtn, &QToolButton::clicked, this, [this] { switchWorkLayer(true); });
-        bar->addWidget(videoBtn);
-        bar->addWidget(litBtn);
+        segLay->addWidget(videoBtn);
+        segLay->addWidget(litBtn);
+        bar->addWidget(seg);
         bar->addSeparator();
         m_layerSwitchPairs.append(qMakePair(videoBtn, litBtn));
     };
