@@ -1,8 +1,14 @@
 #include "paperlibrarywidget.h"
 
+#include "historystore.h"
+#include "bibexporter.h"
 #include "logger.h"
 
+#include <QFileDialog>
+#include <QFile>
 #include <QFileInfo>
+#include <QGroupBox>
+#include <QRegularExpression>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QLabel>
@@ -86,7 +92,30 @@ PaperLibraryWidget::PaperLibraryWidget(QWidget *parent)
             [this](int page) {
                 m_page = page + 1;
                 updatePageUi();
+                // 阅读状态卡（P0a-3）：翻页即写进度；读到最后页置"已读"
+                if (!m_openPath.isEmpty() && m_pageCount > 0)
+                    HistoryStore::instance().setReadingProgress(
+                        m_openPath, m_page >= m_pageCount ? 2 : 1, m_page);
             });
+    // ---- 批注 v1（P0a-4，零坐标依赖：引文文本搜索定位，行框高亮留 v1.1）----
+    auto *annBox = new QGroupBox(QStringLiteral("批注（引文自动定位到页）"), reader);
+    auto *annLay = new QGridLayout(annBox);
+    annLay->setContentsMargins(6, 6, 6, 6);
+    m_annQuote = new QLineEdit(annBox);
+    m_annQuote->setPlaceholderText(QStringLiteral("粘贴/输入该页上的原句（逐字，程序据此定位）"));
+    m_annNote = new QLineEdit(annBox);
+    m_annNote->setPlaceholderText(QStringLiteral("你的批注（为什么记它）"));
+    m_annAddBtn = new QPushButton(QStringLiteral("添加批注"), annBox);
+    m_annList = new QListWidget(annBox);
+    m_annList->setMaximumHeight(96);
+    m_annList->setContextMenuPolicy(Qt::CustomContextMenu);
+    m_annList->setToolTip(QStringLiteral("双击跳到该批注所在页；右键删除。定位口径=页级"
+                                         "（扫描页无文本层，批注仍保存但无法验证引文）"));
+    annLay->addWidget(m_annQuote, 0, 0);
+    annLay->addWidget(m_annNote, 0, 1);
+    annLay->addWidget(m_annAddBtn, 0, 2);
+    annLay->addWidget(m_annList, 1, 0, 1, 3);
+    readerLay->addWidget(annBox);
 #else
     m_placeholder = new QLabel(
         QStringLiteral("未安装 Qt PDF 组件，无法在此预览。\n"
@@ -102,6 +131,60 @@ PaperLibraryWidget::PaperLibraryWidget(QWidget *parent)
     updatePageUi(); // 初始无文献：页导航禁用 +「未打开文献」占位（m_pageCount=0）
 
     // ---- 行为 ----
+    // 批注添加（宁严勿松）：引文必须在该页原文中逐字定位（空白归一）；扫描页无文本层
+    // 时如实提示（批注仍可保存但不做引文核验）
+    connect(m_annAddBtn, &QPushButton::clicked, this, [this] {
+        if (m_openPath.isEmpty() || m_page < 1) {
+            QMessageBox::information(this, QStringLiteral("批注"),
+                                     QStringLiteral("请先打开一篇文献。"));
+            return;
+        }
+        const QString quote = m_annQuote->text().trimmed();
+        if (quote.size() < 4) {
+            flashAnnHint(QStringLiteral("引文太短（至少 4 字）"));
+            return;
+        }
+        QString pageText;
+        for (const PdfPageText &p : PdfDocStore::instance().pagesFor(m_openPath))
+            if (p.page == m_page)
+                pageText = p.text;
+        static const QRegularExpression wsRe(QStringLiteral("\\s+"));
+        QString nq = quote;
+        nq.remove(wsRe);
+        QString np = pageText;
+        np.remove(wsRe);
+        const bool scanned = pageText.trimmed().isEmpty();
+        if (!scanned && !np.contains(nq, Qt::CaseInsensitive)) {
+            flashAnnHint(QStringLiteral("引文未能在第 %1 页原文逐字定位（请核对是否原文）")
+                             .arg(m_page));
+            return;
+        }
+        HistoryStore::instance().addPaperAnnotation(m_openPath, m_page, quote,
+                                                    m_annNote->text().trimmed());
+        m_annQuote->clear();
+        m_annNote->clear();
+        reloadAnnotations();
+    });
+    // 批注列表：双击跳页，右键删除
+    connect(m_annList, &QListWidget::itemDoubleClicked, this, [this](QListWidgetItem *it) {
+        const int page = it->data(Qt::UserRole).toInt();
+        if (page >= 1 && m_view)
+            m_view->pageNavigator()->jump(page - 1, QPointF(), m_view->zoomFactor());
+    });
+    connect(m_annList, &QListWidget::customContextMenuRequested, this,
+            [this](const QPoint &pos) {
+                QListWidgetItem *it = m_annList->itemAt(pos);
+                if (!it)
+                    return;
+                QMenu menu(m_annList);
+                QAction *delAct = menu.addAction(QStringLiteral("删除该批注"));
+                QAction *chosen = menu.exec(m_annList->viewport()->mapToGlobal(pos));
+                if (chosen != delAct)
+                    return;
+                HistoryStore::instance().removePaperAnnotation(
+                    it->data(Qt::UserRole + 1).toInt());
+                reloadAnnotations();
+            });
     connect(m_addBtn, &QPushButton::clicked, this, &PaperLibraryWidget::addPapersRequested);
     connect(m_webBtn, &QPushButton::clicked, this, &PaperLibraryWidget::webSearchRequested);
     connect(m_reviewBtn, &QPushButton::clicked, this, [this] {
@@ -127,12 +210,36 @@ PaperLibraryWidget::PaperLibraryWidget(QWidget *parent)
         m_list->setCurrentRow(row);
         QMenu menu(m_list);
         menu.addAction(QStringLiteral("打开"))->setData(QStringLiteral("open"));
+        // 文献出口（P0b 收尾）：BibTeX/RIS 从首页文本猜元数据（抽不到的字段不写，
+        // 条目 note 指回 PDF 路径便于人工补全——绝不编造）
+        menu.addAction(QStringLiteral("导出 BibTeX"))->setData(QStringLiteral("bib"));
+        menu.addAction(QStringLiteral("导出 RIS"))->setData(QStringLiteral("ris"));
         menu.addAction(QStringLiteral("移除文献（含解析）"))->setData(QStringLiteral("remove"));
         if (QAction *chosen = menu.exec(m_list->mapToGlobal(pos))) {
             const QString pdf = m_papers.at(row);
-            if (chosen->data().toString() == QStringLiteral("open"))
+            const QString op = chosen->data().toString();
+            if (op == QStringLiteral("open"))
                 openPaper(row);
-            else if (chosen->data().toString() == QStringLiteral("remove"))
+            else if (op == QStringLiteral("bib") || op == QStringLiteral("ris")) {
+                const QString content =
+                    op == QStringLiteral("bib")
+                        ? BibExporter::toBibtex(QStringList{ pdf })
+                        : BibExporter::toRis(QStringList{ pdf });
+                const QString path = QFileDialog::getSaveFileName(
+                    this, QStringLiteral("导出"),
+                    QFileInfo(pdf).completeBaseName()
+                        + (op == QStringLiteral("bib") ? QStringLiteral(".bib")
+                                                       : QStringLiteral(".ris")),
+                    op == QStringLiteral("bib") ? QStringLiteral("BibTeX (*.bib)")
+                                                : QStringLiteral("RIS (*.ris)"));
+                if (!path.isEmpty()) {
+                    QFile f(path);
+                    if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+                        f.write(content.toUtf8());
+                        Logger::instance().info(QStringLiteral("文献导出（%1）：%2").arg(op, path));
+                    }
+                }
+            } else if (op == QStringLiteral("remove"))
                 emit removePaperRequested(pdf);
         }
     });
@@ -171,13 +278,44 @@ void PaperLibraryWidget::rebuild()
         if (!needle.isEmpty() && !QFileInfo(pdf).fileName().contains(needle, Qt::CaseInsensitive))
             continue;
         const int pages = PdfDocStore::instance().pageCountFor(pdf); // 只读计数（防误删，审计修）
-        auto *item = new QListWidgetItem(QStringLiteral("%1\n  %2 页")
+        // 阅读状态卡（P0a-3）：列表即状态——📖在读·页X / ✅已读 / 未读不标
+        const HistoryStore::PaperReading rd = HistoryStore::instance().readingFor(pdf);
+        QString badge;
+        if (rd.status == 1 && rd.progressPage > 0)
+            badge = QStringLiteral(" · 📖在读·页%1").arg(rd.progressPage);
+        else if (rd.status == 2)
+            badge = QStringLiteral(" · ✅已读");
+        auto *item = new QListWidgetItem(QStringLiteral("%1\n  %2 页%3")
                                              .arg(QFileInfo(pdf).fileName(),
                                                   pages > 0 ? QString::number(pages)
-                                                            : QStringLiteral("—")));
+                                                            : QStringLiteral("—"),
+                                                  badge));
         item->setToolTip(pdf);
         m_list->addItem(item);
     }
+}
+
+// ---- 批注 v1 辅助（P0a-4）----
+
+void PaperLibraryWidget::reloadAnnotations()
+{
+    m_annList->clear();
+    if (m_openPath.isEmpty())
+        return;
+    const auto list = HistoryStore::instance().annotationsFor(m_openPath);
+    for (const auto &a : list) {
+        auto *it = new QListWidgetItem(
+            QStringLiteral("第%1页  \"%2\"  — %3").arg(a.page).arg(a.quote, a.note),
+            m_annList);
+        it->setData(Qt::UserRole, a.page);   // 双击跳页
+        it->setData(Qt::UserRole + 1, a.id); // 右键删除
+        it->setToolTip(it->text());
+    }
+}
+
+void PaperLibraryWidget::flashAnnHint(const QString &msg)
+{
+    QMessageBox::information(this, QStringLiteral("批注"), msg);
 }
 
 void PaperLibraryWidget::openPaper(int row)
@@ -200,6 +338,10 @@ void PaperLibraryWidget::openPaper(int row)
     m_page = 1;
     m_view->pageNavigator()->jump(0, QPointF(), m_view->zoomFactor());
     updatePageUi();
+    reloadAnnotations(); // 批注列表随文献切换重读
+    // 阅读状态卡（P0a-3）：打开即置"在读"（上次进度由状态卡在列表展示，续读靠用户自翻）
+    HistoryStore::instance().setReadingProgress(pdf, 1, 1);
+    rebuild(); // 列表状态徽标刷新
 #else
     Q_UNUSED(pdf);
     QMessageBox::information(this, QStringLiteral("未安装 Qt PDF"),

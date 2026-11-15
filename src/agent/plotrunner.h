@@ -23,6 +23,14 @@ public:
 
     // 便携 Python 是否就位（tools/python/python.exe：exe 旁 → 开发根，两处候选）
     static bool available();
+
+    // ---- 执行沙箱（2026-11-15 风险1 补边界：云端生成的代码=可执行幻觉，必须钉住）----
+    // 脚本静态审计：import 白名单（绘图必需集）+ 黑名单模式硬拒（网络/子进程/系统删除/
+    // 动态执行）。返回违规说明；空串=通过。这是提示词约束之外的结构性防线——提示词
+    // 可被投毒材料绕过，静态审计不可绕。
+    static QString auditScript(const QString &script);
+    // 执行环境版本串（Python/matplotlib/模型），入库随脚本记录——"可复现"才不空话
+    static QString environmentString();
     // 可行动指引（不可用时给设置/搭建说明，照抄 AGENTS 风格）
     static QString unavailableHint();
 

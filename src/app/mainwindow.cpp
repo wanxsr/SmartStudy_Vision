@@ -91,6 +91,8 @@
 #include <QTimer>
 #include <QToolBar>
 #include <QToolButton>
+#include <QJsonArray>
+#include <QJsonDocument>
 #include <QUrl>
 #include <QVBoxLayout>
 
@@ -4353,6 +4355,23 @@ void MainWindow::dispatchPaperAsk(const QString &question)
     const QString scopeNote = fullContext
                                   ? QStringLiteral("全文材料（按页分段）")
                                   : QStringLiteral("与问题最相关的页材料（按页分段）");
+    // 跨会话记忆注入（P0a-3："记得我、能累积"）：上次读到页 + 最近问题摘要进提示词
+    const HistoryStore::PaperReading rd = HistoryStore::instance().readingFor(pdf);
+    QString memoryBlock;
+    if (rd.progressPage > 0 || !rd.memoryJson.isEmpty()) {
+        memoryBlock += QStringLiteral("【此前阅读记录（供参考，无需重复）】");
+        if (rd.progressPage > 0)
+            memoryBlock += QStringLiteral("用户上次读到第 %1 页；").arg(rd.progressPage);
+        const QJsonDocument memDoc = QJsonDocument::fromJson(rd.memoryJson.toUtf8());
+        if (memDoc.isArray()) {
+            QStringList qs;
+            for (const QJsonValue &v : memDoc.array())
+                qs << v.toString();
+            if (!qs.isEmpty())
+                memoryBlock += QStringLiteral("此前问过：%1。").arg(qs.join(QStringLiteral("；")));
+        }
+        memoryBlock += QLatin1Char('\n');
+    }
     const QString prompt = QStringLiteral(
         "你是学术文献深读助手。以下是文献《%1》的%2。"
         "请只依据材料回答用户问题：每条结论句末标注 [第N页] 页码（照抄材料页号）；"
@@ -4361,13 +4380,13 @@ void MainWindow::dispatchPaperAsk(const QString &question)
         "依据片段：\n"
         "• [第N页] \"不超过 60 字的逐字引用\"\n"
         "（2~5 条；引用必须逐字抄自材料原文，不得改写或概括；材料不足时本节输出：依据片段：（材料未提供））\n\n"
-        "%3\n\n用户问题：%4")
-        .arg(name, scopeNote, material, question);
+        "%3%4\n\n用户问题：%5")
+        .arg(name, scopeNote, memoryBlock, material, question);
     const int promptChars = prompt.size();
     m_litChatReply = LlmUtils::postChat(
         prompt, params,
         [this, gen, pdf, pageText, name, usagePrompt, usageCompletion, promptChars,
-         fullContext](const QString &full) {
+         fullContext, question](const QString &full) {
             m_litChatReply = nullptr;
             if (gen != m_litChatGen || !m_assistant)
                 return;
@@ -4411,6 +4430,9 @@ void MainWindow::dispatchPaperAsk(const QString &question)
             m_assistant->finishAgentMessage(
                 true, AssistantDialog::linkifyAll(body + evidenceMd, { pdf }));
             m_assistant->setBusy(false, QString());
+            // 跨会话记忆写回（P0a-3）：问句摘要进 paper_reading.memory_json（最近 5 条），
+            // 下次打开这篇文献深读时注入提示词——"记得我、能累积"
+            HistoryStore::instance().appendPaperMemory(pdf, question);
         },
         [this, gen](const QString &err) {
             m_litChatReply = nullptr;
@@ -4550,6 +4572,19 @@ void MainWindow::dispatchPaperPlot(const QString &requirement)
                 m_assistant->setBusy(false, QString());
                 return;
             }
+            // ---- 执行沙箱静态审计（2026-11-15 风险1：云端代码=可执行幻觉；提示词可被
+            //      投毒材料绕过，import 白名单+黑名单是结构性防线）----
+            const QString violations = PlotRunner::auditScript(script);
+            if (!violations.isEmpty()) {
+                m_assistant->finishAgentMessage(
+                    false, QStringLiteral("脚本未通过沙箱审计，已拒绝执行。违规项：\n%1\n"
+                                          "（只允许 matplotlib/numpy 等绘图必需模块；"
+                                          "可在对话里说「去掉网络访问重新画」重试）")
+                               .arg(violations.toHtmlEscaped()));
+                m_assistant->setBusy(false, QString());
+                return;
+            }
+            const QString envStr = PlotRunner::environmentString(); // 版本随脚本入库（可复现凭证）
             // ---- 落盘到独立工作目录（AppData/plots：知识库文档引用图路径，落 %TEMP%
             //      会被系统清理挂掉——审计发现 8；旧轮目录保留最近 5 个，防无限累积）----
             const QString plotsRoot = QStandardPaths::writableLocation(
@@ -4584,7 +4619,7 @@ void MainWindow::dispatchPaperPlot(const QString &requirement)
             auto *runner = new PlotRunner(this);
             m_plotRunner = runner;
             connect(runner, &PlotRunner::finished, this,
-                    [this, runner, gen, pdf, name, script,
+                    [this, runner, gen, pdf, name, script, envStr,
                      scriptPath](const QString &, bool ok, const QString &err) {
                         runner->deleteLater();
                         if (gen != m_litChatGen || !m_assistant)
@@ -4609,8 +4644,10 @@ void MainWindow::dispatchPaperPlot(const QString &requirement)
                                   .arg(script.toHtmlEscaped());
                         m_assistant->finishAgentMessage(true, html);
                         m_assistant->setBusy(false, QString());
-                        const QString bodyMd = QStringLiteral("## 绘图脚本（已执行出图）\n\n图：`%1`\n\n```python\n%2\n```")
-                                                   .arg(img, script);
+                        const QString bodyMd =
+                            QStringLiteral("## 绘图脚本（已执行出图）\n\n"
+                                           "> 执行环境：%1 ｜ 产物：%2\n\n```python\n%3\n```")
+                                .arg(envStr, img, script);
                         if (DocumentStore::instance().upsertDocument(
                                 QStringLiteral("《%1》· 绘图脚本").arg(name).left(80),
                                 QStringLiteral("plot_script"), pdf, bodyMd, QStringLiteral("{}"))
@@ -4679,7 +4716,13 @@ void MainWindow::dispatchPaperReview(const QStringList &pdfPaths)
         nameList += QStringLiteral("[论文%1] %2").arg(i + 1).arg(validNames.at(i));
     const int gen = ++m_litChatGen;
     m_assistant->beginAgentMessage();
-    m_assistant->setBusy(true, QStringLiteral("正在综述 %1 篇文献…").arg(validNames.size()));
+    // 免费档预期管理（审计小项）：长材料+低并发下 429 退避明显，明说避免误以为卡死
+    m_assistant->setBusy(true,
+                         LlmUtils::cloudTierPaid()
+                             ? QStringLiteral("正在综述 %1 篇文献…").arg(validNames.size())
+                             : QStringLiteral("正在综述 %1 篇文献…（免费档单请求较长材料，"
+                                              "可能需 30~90 秒）")
+                                   .arg(validNames.size()));
     LlmUtils::ChatParams params;
     params.maxNewTokens = 4096;
     params.temperature = 0.3;

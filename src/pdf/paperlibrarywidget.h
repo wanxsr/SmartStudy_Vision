@@ -41,11 +41,17 @@ private:
     void rebuild();          // 从 PdfDocStore::allPapers 重读列表
     void openPaper(int row); // 载入内嵌阅读器
     void updatePageUi();     // 页码 label / 跳页框 / 回跳 chip
+    void reloadAnnotations(); // 批注列表重读（P0a-4）
+    void flashAnnHint(const QString &msg); // 批注错误提示（引文未定位等）
 
     QLineEdit *m_search = nullptr;
     QPushButton *m_addBtn = nullptr;
     QPushButton *m_webBtn = nullptr;
     QPushButton *m_reviewBtn = nullptr; // 多篇综述（2~8 篇多选跨篇综述）
+    QLineEdit *m_annQuote = nullptr;    // 批注引文（逐字定位用）
+    QLineEdit *m_annNote = nullptr;     // 批注笔记
+    QPushButton *m_annAddBtn = nullptr;
+    QListWidget *m_annList = nullptr;
     QListWidget *m_list = nullptr;
     QStringList m_papers; // 全局文献路径表（列表行映射）
     QLabel *m_pageLabel = nullptr;

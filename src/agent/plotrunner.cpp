@@ -9,6 +9,7 @@
 #include <QFileInfo>
 #include <QPointer>
 #include <QProcess>
+#include <QRegularExpression>
 #include <QTimer>
 
 namespace {
@@ -52,6 +53,72 @@ QString PlotRunner::outputImageFor(const QString &scriptPath)
     const QFileInfo fi(scriptPath);
     const QString img = fi.absolutePath() + QStringLiteral("/plot_output.png");
     return QFileInfo::exists(img) ? img : QString();
+}
+
+QString PlotRunner::auditScript(const QString &script)
+{
+    // import 白名单：绘图必需集（matplotlib/numpy/math/os 路径部分/datetime 等）。
+    // os 全量放进来就带了 system/remove——os.system 单独黑名单硬拒。
+    static const QStringList kAllowed = {
+        QStringLiteral("matplotlib"), QStringLiteral("mpl_toolkits"),
+        QStringLiteral("numpy"),      QStringLiteral("math"),
+        QStringLiteral("os"),         QStringLiteral("datetime"),
+        QStringLiteral("statistics"), QStringLiteral("json"),
+        QStringLiteral("re"),         QStringLiteral("itertools"),
+        QStringLiteral("collections"), QStringLiteral("random"),
+        QStringLiteral("string"),     QStringLiteral("time")
+    };
+    // 黑名单模式（含注释形态规避）：命中即拒
+    static const QStringList kForbidden = {
+        QStringLiteral("socket"),    QStringLiteral("urllib"),
+        QStringLiteral("requests"),  QStringLiteral("http"),
+        QStringLiteral("subprocess"), QStringLiteral("shutil"),
+        QStringLiteral("ctypes"),    QStringLiteral("multiprocessing"),
+        QStringLiteral("tkinter"),   QStringLiteral("pickle"),
+        QStringLiteral("os.system"), QStringLiteral("os.popen"),
+        QStringLiteral("os.remove"), QStringLiteral("os.unlink"),
+        QStringLiteral("os.rename"), QStringLiteral("os.rmdir"),
+        QStringLiteral("eval("),     QStringLiteral("exec("),
+        QStringLiteral("__import__"), QStringLiteral("open(") // 读外部文件=投毒通道，写由 savefig 约定完成
+    };
+    QString violations;
+    // import 扫描：行首 import/from
+    static const QRegularExpression importRe(
+        QStringLiteral("^\\s*(?:import|from)\\s+([A-Za-z_][A-Za-z0-9_]*)"),
+        QRegularExpression::MultilineOption);
+    auto it = importRe.globalMatch(script);
+    while (it.hasNext()) {
+        const QString mod = it.next().captured(1);
+        if (!kAllowed.contains(mod))
+            violations += QStringLiteral("import %1（不在白名单）\n").arg(mod);
+    }
+    for (const QString &bad : kForbidden) {
+        if (script.contains(bad))
+            violations += QStringLiteral("包含受限调用/模块：%1\n").arg(bad);
+    }
+    return violations;
+}
+
+QString PlotRunner::environmentString()
+{
+    static QString cached;
+    if (!cached.isEmpty())
+        return cached;
+    if (!available())
+        return QStringLiteral("便携 Python 未就位");
+    QProcess p;
+    p.start(locatePortablePython(),
+            { QStringLiteral("-c"),
+              QStringLiteral("import sys, matplotlib; print(sys.version.split()[0],"
+                             " matplotlib.__version__)") });
+    // 探测一次性（首次调用同步等待 5s，之后缓存常驻——执行前必须拿到版本串）
+    if (!p.waitForFinished(5000)) {
+        p.kill();
+        return QStringLiteral("版本探测失败");
+    }
+    cached = QStringLiteral("Python %1 / matplotlib %2")
+                 .arg(QString::fromUtf8(p.readAllStandardOutput()).trimmed());
+    return cached;
 }
 
 void PlotRunner::stop()

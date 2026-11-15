@@ -51,6 +51,8 @@ set(PROJECT_SOURCES
         src/agent/deepreadcore.h
         src/agent/plotrunner.cpp
         src/agent/plotrunner.h
+        src/pdf/bibexporter.cpp
+        src/pdf/bibexporter.h
         src/llm/clipfinder.cpp
         src/llm/clipfinder.h
         src/llm/summarygenerator.cpp

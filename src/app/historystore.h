@@ -63,6 +63,33 @@ public:
     void setClips(const QString &path, const QString &clipsJson);
     void removeClips(const QString &path);
 
+    // ---- 文献阅读状态卡 + 跨会话记忆（P0a-3，2026-11-15："记得我、能累积"）----
+    // path 一篇文献；status 0=未读 1=在读 2=已读；progressPage 上次读到页；
+    // memoryJson = 最近深读问题摘要数组（跨会话注入深读提示词）
+    struct PaperReading
+    {
+        int status = 0;
+        int progressPage = 0;
+        QString memoryJson; // ["问句摘要", …] 最近 5 条
+    };
+    PaperReading readingFor(const QString &path) const;
+    void setReadingProgress(const QString &path, int status, int progressPage); // 打开/翻页即写
+    void appendPaperMemory(const QString &path, const QString &questionBrief); // 深读完成追加
+    void removeReading(const QString &path);
+
+    // ---- 文献批注 v1（P0a-4，零坐标依赖：引文文本搜索定位，行框高亮留 v1.1）----
+    struct PaperAnnotation
+    {
+        int id = 0;
+        int page = 0;
+        QString quote; // 用户粘贴/输入的引文（程序在该页文本里搜索定位）
+        QString note;
+    };
+    QVector<PaperAnnotation> annotationsFor(const QString &path) const; // created_at 升序
+    int addPaperAnnotation(const QString &path, int page, const QString &quote,
+                           const QString &note); // 返回 id（失败 -1）
+    void removePaperAnnotation(int id);
+
     // 内容总结成稿记录（云端生成后落库，随视频走；videoSize/videoMtime 做新鲜度校验）
     bool summaryTextFor(const QString &path, QString *out, qint64 *outVideoSize,
                         qint64 *outVideoMtime) const;

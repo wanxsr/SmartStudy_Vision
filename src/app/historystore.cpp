@@ -5,6 +5,8 @@
 #include <QDateTime>
 #include <QDir>
 #include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
 #include <QSqlDatabase>
 #include <QSqlError>
 #include <QSqlQuery>
@@ -98,6 +100,29 @@ bool HistoryStore::ensureDb()
                   "clips_json TEXT NOT NULL DEFAULT '[]',"
                   "updated_at INTEGER NOT NULL DEFAULT 0)"))) {
         Logger::instance().error(QStringLiteral("断点标签：建表失败：%1").arg(q.lastError().text()));
+        ok = false;
+    }
+    // 文献阅读状态卡 + 跨会话记忆（P0a-3："记得我、能累积"）
+    if (ok && !q.exec(QStringLiteral(
+                  "CREATE TABLE IF NOT EXISTS paper_reading("
+                  "path TEXT PRIMARY KEY,"
+                  "status INTEGER NOT NULL DEFAULT 0,"
+                  "progress_page INTEGER NOT NULL DEFAULT 0,"
+                  "memory_json TEXT NOT NULL DEFAULT '[]',"
+                  "updated_at INTEGER NOT NULL DEFAULT 0)"))) {
+        Logger::instance().error(QStringLiteral("阅读状态：建表失败：%1").arg(q.lastError().text()));
+        ok = false;
+    }
+    // 文献批注 v1（P0a-4）：引文文本定位（零坐标依赖）
+    if (ok && !q.exec(QStringLiteral(
+                  "CREATE TABLE IF NOT EXISTS paper_annotations("
+                  "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                  "path TEXT NOT NULL,"
+                  "page INTEGER NOT NULL,"
+                  "quote TEXT NOT NULL DEFAULT '',"
+                  "note TEXT NOT NULL DEFAULT '',"
+                  "created_at INTEGER NOT NULL DEFAULT 0)"))) {
+        Logger::instance().error(QStringLiteral("文献批注：建表失败：%1").arg(q.lastError().text()));
         ok = false;
     }
     // 内容总结成稿：云端生成后落库，随视频走（size/mtime 新鲜度与字幕成稿一致）
@@ -368,6 +393,134 @@ void HistoryStore::removeClips(const QString &path)
     q.addBindValue(path);
     if (!q.exec())
         Logger::instance().warn(QStringLiteral("断点标签：删除失败：%1").arg(q.lastError().text()));
+}
+
+// ---- 文献阅读状态卡 + 跨会话记忆（P0a-3）----
+
+HistoryStore::PaperReading HistoryStore::readingFor(const QString &path) const
+{
+    PaperReading out;
+    if (!m_dbOk || path.isEmpty())
+        return out;
+    QSqlQuery q(QSqlDatabase::database(QStringLiteral("history")));
+    q.prepare(QStringLiteral(
+        "SELECT status, progress_page, memory_json FROM paper_reading WHERE path = ?"));
+    q.addBindValue(path);
+    if (!q.exec() || !q.next())
+        return out;
+    out.status = q.value(0).toInt();
+    out.progressPage = q.value(1).toInt();
+    out.memoryJson = q.value(2).toString();
+    return out;
+}
+
+void HistoryStore::setReadingProgress(const QString &path, int status, int progressPage)
+{
+    if (!m_dbOk || path.isEmpty())
+        return;
+    QSqlQuery q(QSqlDatabase::database(QStringLiteral("history")));
+    // upsert 保旧记忆：不存在则插空记忆；存在只更新状态与页（ON CONFLICT 不动 memory_json）
+    q.prepare(QStringLiteral(
+        "INSERT INTO paper_reading(path, status, progress_page, memory_json, updated_at) "
+        "VALUES(?, ?, ?, '[]', ?) "
+        "ON CONFLICT(path) DO UPDATE SET status=excluded.status, "
+        "progress_page=excluded.progress_page, updated_at=excluded.updated_at"));
+    q.addBindValue(path);
+    q.addBindValue(status);
+    q.addBindValue(progressPage);
+    q.addBindValue(QDateTime::currentMSecsSinceEpoch());
+    if (!q.exec())
+        Logger::instance().warn(
+            QStringLiteral("阅读状态写入失败：%1").arg(q.lastError().text()));
+}
+
+void HistoryStore::appendPaperMemory(const QString &path, const QString &questionBrief)
+{
+    if (!m_dbOk || path.isEmpty() || questionBrief.trimmed().isEmpty())
+        return;
+    // 读旧 → 前插新摘要 → 截 5 条 → 写回（GUI 线程串行，无并发竞态）
+    const PaperReading cur = readingFor(path);
+    const QJsonDocument old = QJsonDocument::fromJson(cur.memoryJson.toUtf8());
+    QJsonArray arr = old.isArray() ? old.array() : QJsonArray();
+    arr.prepend(questionBrief.trimmed().left(120));
+    while (arr.size() > 5)
+        arr.removeAt(arr.size() - 1);
+    QSqlQuery q(QSqlDatabase::database(QStringLiteral("history")));
+    q.prepare(QStringLiteral(
+        "INSERT INTO paper_reading(path, status, progress_page, memory_json, updated_at) "
+        "VALUES(?, 1, 0, ?, ?) "
+        "ON CONFLICT(path) DO UPDATE SET memory_json=excluded.memory_json, "
+        "updated_at=excluded.updated_at"));
+    q.addBindValue(path);
+    q.addBindValue(QString::fromUtf8(QJsonDocument(arr).toJson(QJsonDocument::Compact)));
+    q.addBindValue(QDateTime::currentMSecsSinceEpoch());
+    if (!q.exec())
+        Logger::instance().warn(
+            QStringLiteral("阅读记忆写入失败：%1").arg(q.lastError().text()));
+}
+
+void HistoryStore::removeReading(const QString &path)
+{
+    if (!m_dbOk || path.isEmpty())
+        return;
+    QSqlQuery q(QSqlDatabase::database(QStringLiteral("history")));
+    q.prepare(QStringLiteral("DELETE FROM paper_reading WHERE path = ?"));
+    q.addBindValue(path);
+    if (!q.exec())
+        Logger::instance().warn(QStringLiteral("阅读状态删除失败：%1").arg(q.lastError().text()));
+}
+
+QVector<HistoryStore::PaperAnnotation> HistoryStore::annotationsFor(const QString &path) const
+{
+    QVector<PaperAnnotation> out;
+    if (!m_dbOk || path.isEmpty())
+        return out;
+    QSqlQuery q(QSqlDatabase::database(QStringLiteral("history")));
+    q.prepare(QStringLiteral(
+        "SELECT id, page, quote, note FROM paper_annotations WHERE path = ? "
+        "ORDER BY created_at"));
+    q.addBindValue(path);
+    if (!q.exec())
+        return out;
+    while (q.next()) {
+        PaperAnnotation a;
+        a.id = q.value(0).toInt();
+        a.page = q.value(1).toInt();
+        a.quote = q.value(2).toString();
+        a.note = q.value(3).toString();
+        out.append(a);
+    }
+    return out;
+}
+
+int HistoryStore::addPaperAnnotation(const QString &path, int page, const QString &quote,
+                                     const QString &note)
+{
+    if (!m_dbOk || path.isEmpty())
+        return -1;
+    QSqlQuery q(QSqlDatabase::database(QStringLiteral("history")));
+    q.prepare(QStringLiteral(
+        "INSERT INTO paper_annotations(path, page, quote, note, created_at) "
+        "VALUES(?, ?, ?, ?, ?)"));
+    q.addBindValue(path);
+    q.addBindValue(page);
+    q.addBindValue(quote);
+    q.addBindValue(note);
+    q.addBindValue(QDateTime::currentMSecsSinceEpoch());
+    if (!q.exec())
+        return -1;
+    return q.lastInsertId().toInt();
+}
+
+void HistoryStore::removePaperAnnotation(int id)
+{
+    if (!m_dbOk || id <= 0)
+        return;
+    QSqlQuery q(QSqlDatabase::database(QStringLiteral("history")));
+    q.prepare(QStringLiteral("DELETE FROM paper_annotations WHERE id = ?"));
+    q.addBindValue(id);
+    if (!q.exec())
+        Logger::instance().warn(QStringLiteral("批注删除失败：%1").arg(q.lastError().text()));
 }
 
 bool HistoryStore::summaryTextFor(const QString &path, QString *out, qint64 *outVideoSize,
