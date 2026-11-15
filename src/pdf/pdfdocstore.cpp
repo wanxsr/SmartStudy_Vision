@@ -151,8 +151,29 @@ bool PdfDocStore::replacePages(const QString &pdfPath, qint64 pdfSize, qint64 pd
         }
     }
     d.commit();
+    ftsReplacePath(pdfPath, pages); // 全文索引整份重建（FTS5 就绪时）
     emit pdfChanged(pdfPath);
     return true;
+}
+
+void PdfDocStore::ftsReplacePath(const QString &path, const QVector<PdfPageText> &pages)
+{
+    ensureFts();
+    if (!m_ftsOk)
+        return;
+    QSqlQuery q(db());
+    q.prepare(QStringLiteral("DELETE FROM paper_fts WHERE path = ?"));
+    q.addBindValue(path);
+    q.exec();
+    if (pages.isEmpty())
+        return;
+    q.prepare(QStringLiteral("INSERT INTO paper_fts(path, page, text) VALUES(?, ?, ?)"));
+    for (const PdfPageText &p : pages) {
+        q.addBindValue(path);
+        q.addBindValue(p.page);
+        q.addBindValue(p.text);
+        q.exec();
+    }
 }
 
 QVector<PdfPageText> PdfDocStore::pagesFor(const QString &pdfPath) const
@@ -197,6 +218,7 @@ QVector<PdfPageText> PdfDocStore::pagesFor(const QString &pdfPath) const
         del.exec();
         Logger::instance().info(
             QStringLiteral("PDF 解析已作废（文件已变更）：%1").arg(QFileInfo(pdfPath).fileName()));
+        const_cast<PdfDocStore *>(this)->ftsReplacePath(pdfPath, {}); // 全文索引同步清空
         out.clear();
     }
     return out;
@@ -206,6 +228,59 @@ bool PdfDocStore::hasFreshParse(const QString &pdfPath) const
 {
     return !pagesFor(pdfPath).isEmpty();
 }
+
+// ---- 全文检索（FTS5，W2 溯源底座；2026-11-16）----
+
+void PdfDocStore::ensureFts() const
+{
+    if (!ensureDb() || m_ftsOk)
+        return;
+    QSqlQuery q(db());
+    // fts5 可用性探测：建虚表失败（Qt SQLite 构建未启用 FTS5）→ 永久禁用并记日志
+    if (q.exec(QStringLiteral(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS paper_fts USING fts5("
+            "path UNINDEXED, page UNINDEXED, text)"))) {
+        m_ftsOk = true;
+        Logger::instance().info(QStringLiteral("文献全文检索：FTS5 就绪"));
+    } else {
+        m_ftsOk = false;
+        Logger::instance().warn(QStringLiteral(
+            "文献全文检索不可用（SQLite 无 FTS5）：%1").arg(q.lastError().text()));
+    }
+}
+
+bool PdfDocStore::fullTextAvailable() const
+{
+    ensureFts();
+    return m_ftsOk;
+}
+
+QVector<PdfDocStore::FtsHit> PdfDocStore::ftsSearch(const QString &query, int limit) const
+{
+    QVector<FtsHit> out;
+    ensureFts();
+    if (!m_ftsOk || query.trimmed().isEmpty())
+        return out;
+    QSqlQuery q(db());
+    // fts5 MATCH（用户词原样；snippet 加高亮标记，读侧按 HTML 转义后使用）
+    q.prepare(QStringLiteral(
+        "SELECT path, page, snippet(paper_fts, 2, '[', ']', '…', 16) "
+        "FROM paper_fts WHERE paper_fts MATCH ? ORDER BY rank LIMIT %1")
+        .arg(qBound(1, limit, 50)));
+    q.addBindValue(query.trimmed());
+    if (!q.exec())
+        return out;
+    while (q.next()) {
+        FtsHit h;
+        h.path = q.value(0).toString();
+        h.page = q.value(1).toInt();
+        h.snippet = q.value(2).toString();
+        out.append(h);
+    }
+    return out;
+}
+
+// FTS 索引同步维护由私有成员 ftsReplacePath 承担（replacePages/pagesFor 级联/removePdf 三处）
 
 int PdfDocStore::pageCountFor(const QString &pdfPath) const
 {
@@ -526,5 +601,6 @@ void PdfDocStore::removePdf(const QString &pdfPath)
     q.prepare(QStringLiteral("DELETE FROM page_blocks WHERE path = ?"));
     q.addBindValue(pdfPath);
     q.exec();
+    ftsReplacePath(pdfPath, {}); // 全文索引同步清空
     emit pdfChanged(pdfPath);
 }

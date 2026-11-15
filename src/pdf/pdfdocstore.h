@@ -61,6 +61,18 @@ public:
     // 作废删除只保留给消费型读取（pagesFor/blocksFor，读到旧数据必须丢弃）。
     int pageCountFor(const QString &pdfPath) const;
 
+    // ---- 全文检索（FTS5，W2 溯源底座；2026-11-16）----
+    // paper_fts 虚表随 replacePages/removePdf 自动维护（建表失败=Qt SQLite 无 FTS5 →
+    // 功能禁用并记日志，其余功能不受影响）。query 传 fts5 MATCH 语法词（空格=AND）。
+    bool fullTextAvailable() const;
+    struct FtsHit
+    {
+        QString path;
+        int page = 0;
+        QString snippet;
+    };
+    QVector<FtsHit> ftsSearch(const QString &query, int limit = 20) const;
+
     // ---- 行框几何（page_blocks：证据卡/批注锚点/视觉行查询的几何底座）----
     // 整份替换（先删该 path 全部旧行再整批插入，同一事务）；pdf_docs 与本表
     // 生命周期锁定同步——三处 pdf_docs 删除点（replacePages 清旧 / pagesFor
@@ -102,8 +114,11 @@ signals:
 private:
     explicit PdfDocStore(QObject *parent = nullptr);
     bool ensureDb() const;
+    void ensureFts() const; // FTS5 虚表（懒建；失败=禁用全文检索，只影响该功能）
+    void ftsReplacePath(const QString &path, const QVector<PdfPageText> &pages); // 整份重建索引
 
     mutable bool m_dbOk = false;
+    mutable bool m_ftsOk = false;
 };
 
 #endif // PDFDOCSTORE_H

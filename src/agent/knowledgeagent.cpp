@@ -18,30 +18,119 @@ namespace {
 // 云端可输出的动作全集（白名单校验，防模型编造）。
 // 双层架构（2026-11-13）：knowledge_points/cards/maintain 撤除——知识容器收敛为
 // documents，卡片/知识点不再作为独立对象生成/维护
+struct ActionSpec
+{
+    QString action;
+    QString zhName;
+    bool needsVideo;
+    QString promptLine; // 提示词动作表完整行（含 "- xxx：" 前缀与 params 说明）
+};
+
+const QVector<ActionSpec> &actionTable()
+{
+    static const QVector<ActionSpec> table = {
+        { QStringLiteral("summary"), QStringLiteral("内容总结"), true,
+          QStringLiteral("- summary：生成内容总结") },
+        { QStringLiteral("mindmap"), QStringLiteral("思维导图生成"), true,
+          QStringLiteral("- mindmap：生成思维导图") },
+        { QStringLiteral("generate_doc"), QStringLiteral("知识文档生成"), true,
+          QStringLiteral("- generate_doc：生成/更新该视频的知识文档（总结+标签+关键画面+导图统一组稿）") },
+        { QStringLiteral("quiz"), QStringLiteral("自测题生成"), true,
+          QStringLiteral("- quiz：生成自测题；params.count=题数（无则默认8）") },
+        { QStringLiteral("keyframes"), QStringLiteral("关键画面挑选"), true,
+          QStringLiteral("- keyframes：AI 挑选关键画面（需先有断点）") },
+        { QStringLiteral("frame"), QStringLiteral("画面截取"), true,
+          QStringLiteral("- frame：截取某一时刻画面给用户看；params.time=\"MM:SS\"（用户说\"现在/当前\"则省略，"
+                         "表示当前播放位置）") },
+        { QStringLiteral("ai_clips"), QStringLiteral("AI 自动标签"), true,
+          QStringLiteral("- ai_clips：AI 自动标签；params.guidance=用户点名的关注点（无则省略）") },
+        { QStringLiteral("ask"), QStringLiteral("答疑"), true,
+          QStringLiteral("- ask：就视频内容答疑，或按用户要求提炼/罗列全片内容（如「提炼各道题」并逐条"
+                         "带时间）；params.question=用户的问题原话") },
+        { QStringLiteral("search"), QStringLiteral("字幕搜索"), true,
+          QStringLiteral("- search：搜索字幕；params.keyword=搜索词") },
+        { QStringLiteral("find_papers"), QStringLiteral("文献检索"), false,
+          QStringLiteral("- find_papers：联网检索学术文献（Semantic Scholar/arXiv，返回标题/作者/年份/被引数"
+                         "/摘要，可一键下载 PDF 入讲义）；params.keyword=检索主题或论文名（用户说「查文献/找论文/"
+                         "推荐文献」时用）") },
+        { QStringLiteral("compare_papers"), QStringLiteral("文献对比"), false,
+          QStringLiteral("- compare_papers：联网获取两篇论文的元数据并对比哪个更精良（依据被引数/发表档次/"
+                         "年份/方法）；params.keyword=第一篇论文名，params.question=第二篇论文名") },
+        { QStringLiteral("paper_summarize"), QStringLiteral("速读笔记"), false,
+          QStringLiteral("- paper_summarize：对文献层正在阅读的文献生成速读笔记（背景/方法/结果/结论）；"
+                         "用户在文献层说「速读/总结这篇论文」时用（params 省略）") },
+        { QStringLiteral("paper_translate"), QStringLiteral("页翻译"), false,
+          QStringLiteral("- paper_translate：把正在阅读的文献当前页翻译成中文（原文/译文对照文档）；"
+                         "用户说「翻译这篇/翻译当前页」时用（params 省略）") },
+        { QStringLiteral("paper_plot"), QStringLiteral("绘图脚本生成"), false,
+          QStringLiteral("- paper_plot：根据正在阅读的文献中的数据/表格生成 Python 绘图脚本并实际执行出图；"
+                         "用户在文献层说「把 Table 2 画成柱状图/画个 BLEU 对比折线图/绘图/画图」时用；"
+                         "params.requirement=用户的绘图需求原话") },
+        { QStringLiteral("translate_subtitles"), QStringLiteral("字幕翻译（双语）"), true,
+          QStringLiteral("- translate_subtitles：把当前视频的整片字幕翻译成目标语言（双语字幕，译文写进"
+                         "「译文」列，播放时原声+译文双行）；用户说「翻译字幕/把字幕翻译成英文/做成双语"
+                         "字幕」时用（params 省略；目标语言取设置）") },
+        { QStringLiteral("toggle_denoise"), QStringLiteral("降噪开关"), true,
+          QStringLiteral("- toggle_denoise：开/关音频降噪；params.on=目标态（true=开 false=关，省略=切换）；"
+                         "用户说「打开降噪/关掉降噪/降噪一下」时用") },
+        { QStringLiteral("toggle_enhance"), QStringLiteral("画质增强开关"), true,
+          QStringLiteral("- toggle_enhance：开/关画质增强；params.on 同上；用户说「打开画质增强/关掉增强」时用") },
+        { QStringLiteral("export_video"), QStringLiteral("导出视频"), true,
+          QStringLiteral("- export_video：打开导出视频对话框（烧录字幕/降噪/画质等选项在框内确认）；"
+                         "用户说「导出视频/把这个视频导出」时用（params 省略）") },
+        { QStringLiteral("add_clip"), QStringLiteral("添加标签"), true,
+          QStringLiteral("- add_clip：在当前播放时刻添加一个标签（手动断点，进度条出现标记）；"
+                         "params.note=用户附的一句话说明（如「这里讲错了」）；用户说「添加标签/打个标签/"
+                         "标记一下这」时用") },
+        { QStringLiteral("detect_clips"), QStringLiteral("检测标签"), true,
+          QStringLiteral("- detect_clips：对整片字幕做关键词标签检测（段落断点，可反复执行）；"
+                         "params.guidance=用户指定的关键词（无则省略=段落空档切分）；用户说「检测标签/"
+                         "检测断点」时用") },
+        { QStringLiteral("review_papers"), QStringLiteral("多篇综述"), false,
+          QStringLiteral("- review_papers：对已入库的多篇文献生成跨篇对比矩阵+综述；params.papers=用户点名的"
+                         "篇名（逗号分隔，模糊匹配文献库，2~8 篇）；用户说「综述这几篇/把 A 和 B 做个综述」"
+                         "时用") },
+        { QStringLiteral("add_papers"), QStringLiteral("添加文献"), false,
+          QStringLiteral("- add_papers：打开文件选择导入文献 PDF（自动解析入库）；用户说「添加文献/"
+                         "导入几篇论文 PDF」时用（params 省略）") },
+        { QStringLiteral("search_papers"), QStringLiteral("文献全文检索"), false,
+          QStringLiteral("- search_papers：在已入库的全部文献里做全文检索（命中页+片段，可点跳页）；"
+                         "用户说「在文献里搜 X/文献里哪篇讲了 X/检索文献内容」时用；"
+                         "params.keyword=检索词") },
+        { QStringLiteral("open_video"), QStringLiteral("打开视频"), false,
+          QStringLiteral("- open_video：打开一个视频；params.name=视频名片段（模糊匹配课程列表；省略=打开"
+                         "最近播放的第一个）；用户说「打开 xx 那个视频/继续看 xx」时用") },
+        { QStringLiteral("seek"), QStringLiteral("跳转播放"), true,
+          QStringLiteral("- seek：跳转/快进/倒退播放；params.time=目标时间或进退量（\"HH:MM:SS\"/\"MM:SS\"/"
+                         "\"N分N秒\"；「快进30秒」给 30秒，「回到开头/跳到片尾」给 开头/结尾）") },
+        { QStringLiteral("subtitle"), QStringLiteral("识别字幕"), true,
+          QStringLiteral("- subtitle：识别字幕（仅当用户目标需要字幕而字幕缺失/未识别，或用户明确要求识别）") },
+        { QStringLiteral("open_knowledge"), QStringLiteral("打开知识中心"), true,
+          QStringLiteral("- open_knowledge：打开知识库/思维导图；params.view=summary|doc|mindmap") },
+        { QStringLiteral("chat"), QStringLiteral("对话"), false,
+          QStringLiteral("- chat：与操作无关的闲聊或用法咨询（params 省略）") },
+    };
+    return table;
+}
+
+const ActionSpec *findActionSpec(const QString &action)
+{
+    for (const ActionSpec &s : actionTable())
+        if (s.action == action)
+            return &s;
+    return nullptr;
+}
+
+
 const QSet<QString> &knownActions()
 {
-    static const QSet<QString> set = {
-        QStringLiteral("summary"),      QStringLiteral("mindmap"),
-        QStringLiteral("ai_clips"),     QStringLiteral("ask"),
-        QStringLiteral("search"),       QStringLiteral("seek"),
-        QStringLiteral("subtitle"),     QStringLiteral("open_knowledge"),
-        QStringLiteral("generate_doc"), QStringLiteral("quiz"),
-        QStringLiteral("keyframes"),    QStringLiteral("frame"),
-        QStringLiteral("chat"),         QStringLiteral("find_papers"),
-        QStringLiteral("compare_papers"),
-        QStringLiteral("paper_summarize"), QStringLiteral("paper_translate"),
-        QStringLiteral("paper_plot"), // 绘图脚本生成+执行（2026-11-14 赛题通道）
-        // ---- 2026-11-15 "agent 的手"：按钮能力对话化（不再以控件为先）----
-        QStringLiteral("translate_subtitles"), // 翻译字幕（双语）
-        QStringLiteral("toggle_denoise"),      // 降噪开关
-        QStringLiteral("toggle_enhance"),      // 画质增强开关
-        QStringLiteral("export_video"),        // 导出视频（打开导出对话框）
-        QStringLiteral("add_clip"),            // 添加标签（手动断点）
-        QStringLiteral("detect_clips"),        // 检测标签（关键词断点检测）
-        QStringLiteral("review_papers"),       // 多篇综述（文献域）
-        QStringLiteral("add_papers"),          // 添加文献 PDF
-        QStringLiteral("open_video")           // 打开视频（最近/课程列表匹配）
-    };
+    // 动作元数据单源表生成（2026-11-16 重构：加手只写一行 ActionSpec）
+    static const QSet<QString> set = [] {
+        QSet<QString> s;
+        for (const ActionSpec &spec : actionTable())
+            s.insert(spec.action);
+        return s;
+    }();
     return set;
 }
 
@@ -173,74 +262,21 @@ bool hasEditVerb(const QString &low)
 
 QString agentActionName(const QString &action)
 {
-    if (action == QLatin1String("summary"))
-        return QStringLiteral("内容总结");
-    if (action == QLatin1String("mindmap"))
-        return QStringLiteral("思维导图生成");
-    if (action == QLatin1String("generate_doc"))
-        return QStringLiteral("知识文档生成");
-    if (action == QLatin1String("quiz"))
-        return QStringLiteral("自测题生成");
-    if (action == QLatin1String("keyframes"))
-        return QStringLiteral("关键画面挑选");
-    if (action == QLatin1String("frame"))
-        return QStringLiteral("画面截取");
-    if (action == QLatin1String("terms_graph"))
-        return QStringLiteral("术语网"); // 已下线，仅用于优雅回执
-    if (action == QLatin1String("ai_clips"))
-        return QStringLiteral("AI 自动标签");
-    if (action == QLatin1String("ask"))
-        return QStringLiteral("答疑");
-    if (action == QLatin1String("search"))
-        return QStringLiteral("字幕搜索");
-    if (action == QLatin1String("find_papers"))
-        return QStringLiteral("文献检索");
-    if (action == QLatin1String("compare_papers"))
-        return QStringLiteral("文献对比");
-    if (action == QLatin1String("paper_plot"))
-        return QStringLiteral("绘图脚本生成");
-    if (action == QLatin1String("translate_subtitles"))
-        return QStringLiteral("字幕翻译（双语）");
-    if (action == QLatin1String("toggle_denoise"))
-        return QStringLiteral("降噪开关");
-    if (action == QLatin1String("toggle_enhance"))
-        return QStringLiteral("画质增强开关");
-    if (action == QLatin1String("export_video"))
-        return QStringLiteral("导出视频");
-    if (action == QLatin1String("add_clip"))
-        return QStringLiteral("添加标签");
-    if (action == QLatin1String("detect_clips"))
-        return QStringLiteral("检测标签");
-    if (action == QLatin1String("review_papers"))
-        return QStringLiteral("多篇综述");
-    if (action == QLatin1String("add_papers"))
-        return QStringLiteral("添加文献");
-    if (action == QLatin1String("open_video"))
-        return QStringLiteral("打开视频");
-    if (action == QLatin1String("seek"))
-        return QStringLiteral("跳转播放");
-    if (action == QLatin1String("subtitle"))
-        return QStringLiteral("识别字幕");
-    if (action == QLatin1String("open_knowledge"))
-        return QStringLiteral("打开知识中心");
-    if (action == QLatin1String("chat"))
-        return QStringLiteral("对话");
+    // 动作元数据单源表生成（查表，miss 原样返回）
+    if (const ActionSpec *spec = findActionSpec(action))
+        return spec->zhName;
     return action;
 }
 
 bool agentActionNeedsVideo(const QString &action)
 {
-    // 不依赖当前视频的域：文献域（联网/读解析数据，执行侧自查文献已打开）+
-    // 全局域（添加文献/打开视频/多篇综述——综述材料来自文献库，执行侧自查篇目）
-    static const QSet<QString> kNoVideo = {
-        QStringLiteral("chat"), QStringLiteral("unknown"),
-        QStringLiteral("find_papers"), QStringLiteral("compare_papers"),
-        QStringLiteral("paper_summarize"), QStringLiteral("paper_translate"),
-        QStringLiteral("paper_plot"),
-        QStringLiteral("review_papers"), QStringLiteral("add_papers"),
-        QStringLiteral("open_video")
-    };
-    return !kNoVideo.contains(action);
+    // 动作元数据单源表生成（查表 needsVideo 字段；unknown 兜底视为需要视频，
+    // 由 dispatch 的能力清单兜底处理）
+    if (action == QLatin1String("unknown"))
+        return true;
+    if (const ActionSpec *spec = findActionSpec(action))
+        return spec->needsVideo;
+    return true;
 }
 
 namespace AgentRules {
@@ -477,6 +513,15 @@ AgentCommand matchRule(const QString &utterance, const QString &lastAction)
         cmd.action = QStringLiteral("add_papers");
         return cmd;
     }
+    // 文献全文检索（FTS5，"在文献里搜 X/文献里哪篇讲了 X"）
+    if ((low.contains(QStringLiteral("文献")) || low.contains(QStringLiteral("论文")))
+        && (low.contains(QStringLiteral("里搜")) || low.contains(QStringLiteral("里找"))
+            || low.contains(QStringLiteral("里讲了")) || low.contains(QStringLiteral("全文检索"))
+            || low.contains(QStringLiteral("检索文献内容")))) {
+        cmd.action = QStringLiteral("search_papers");
+        cmd.keyword = extractSearchKeyword(s);
+        return cmd;
+    }
     // 打开视频（"打开 xx 视频/继续看 xx"——先于通用 seek）
     if (low.contains(QStringLiteral("视频"))
         && (low.contains(QStringLiteral("打开")) || low.contains(QStringLiteral("继续看"))
@@ -666,6 +711,10 @@ AgentCommand matchRule(const QString &utterance, const QString &lastAction)
 
 } // namespace AgentRules
 
+// ---- 动作元数据单源表（2026-11-16 架构重构："agent 的手"的单一事实源）----
+// 此前加一只手要改 4 处散写（knownActions / agentActionName / needsVideo / 提示词动作表），
+// 全部由本表生成——加手只写一行 ActionSpec。matchRule 的词面逻辑保持手写（快路径
+// 含提取器等特例），但词面命中目标仍以本表为准。
 // ==================== KnowledgeAgent ====================
 
 KnowledgeAgent::KnowledgeAgent(QObject *parent) : QObject(parent) { }
@@ -827,6 +876,12 @@ QString KnowledgeAgent::buildPrompt(const AgentContext &ctx, const QString &utte
     for (const QString &line : history)
         histBlock += line + QLatin1Char('\n');
 
+    // 动作表段由元数据单源表拼装（2026-11-16 重构：提示词动作描述与代码口径同源，
+    // 加手只写 ActionSpec 一行——提示词/knownActions/名称/needsVideo 四处自动跟随）
+    QString actionsBlock;
+    for (const ActionSpec &spec : actionTable())
+        actionsBlock += spec.promptLine + QLatin1Char('\n');
+
     // 提示词：动作表 + 上下文 + 最近对话 + 严格 JSON 输出要求。
     // 参数说明与规则放在动作表里，减少模型发挥空间。
     return QStringLiteral(
@@ -838,56 +893,7 @@ QString KnowledgeAgent::buildPrompt(const AgentContext &ctx, const QString &utte
                "请只输出一个 JSON 对象（禁止多余文字）：\n"
                "{\"action\":\"动作名\",\"params\":{...},\"reply\":\"给用户的一句话中文回执（不超过40字，"
                "说明你要做什么或结果在哪里看）\"}\n\n"
-               "可选 action 与 params：\n"
-               "- summary：生成内容总结\n"
-               "- mindmap：生成思维导图\n"
-               "- generate_doc：生成/更新该视频的知识文档（总结+标签+关键画面+导图统一组稿）\n"
-               "- quiz：生成自测题；params.count=题数（无则默认8）\n"
-               "- keyframes：AI 挑选关键画面（需先有断点）\n"
-               "- frame：截取某一时刻画面给用户看；params.time=\"MM:SS\"（用户说\"现在/当前\"则省略，"
-               "表示当前播放位置）\n"
-               "- ai_clips：AI 自动标签；params.guidance=用户点名的关注点（无则省略）\n"
-               "- ask：就视频内容答疑，或按用户要求提炼/罗列全片内容（如「提炼各道题」并逐条"
-               "带时间）；params.question=用户的问题原话\n"
-               "- search：搜索字幕；params.keyword=搜索词\n"
-               "- find_papers：联网检索学术文献（Semantic Scholar/arXiv，返回标题/作者/年份/被引数"
-               "/摘要，可一键下载 PDF 入讲义）；params.keyword=检索主题或论文名（用户说「查文献/找论文/"
-               "推荐文献」时用）\n"
-               "- compare_papers：联网获取两篇论文的元数据并对比哪个更精良（依据被引数/发表档次/"
-               "年份/方法）；params.keyword=第一篇论文名，params.question=第二篇论文名\n"
-               "- paper_summarize：对文献层正在阅读的文献生成速读笔记（背景/方法/结果/结论）；"
-               "用户在文献层说「速读/总结这篇论文」时用（params 省略）\n"
-               "- paper_translate：把正在阅读的文献当前页翻译成中文（原文/译文对照文档）；"
-               "用户说「翻译这篇/翻译当前页」时用（params 省略）\n"
-               "- paper_plot：根据正在阅读的文献中的数据/表格生成 Python 绘图脚本并实际执行出图；"
-               "用户在文献层说「把 Table 2 画成柱状图/画个 BLEU 对比折线图/绘图/画图」时用；"
-               "params.requirement=用户的绘图需求原话\n"
-               "- translate_subtitles：把当前视频的整片字幕翻译成目标语言（双语字幕，译文写进"
-               "「译文」列，播放时原声+译文双行）；用户说「翻译字幕/把字幕翻译成英文/做成双语"
-               "字幕」时用（params 省略；目标语言取设置）\n"
-               "- toggle_denoise：开/关音频降噪；params.on=目标态（true=开 false=关，省略=切换）；"
-               "用户说「打开降噪/关掉降噪/降噪一下」时用\n"
-               "- toggle_enhance：开/关画质增强；params.on 同上；用户说「打开画质增强/关掉增强」时用\n"
-               "- export_video：打开导出视频对话框（烧录字幕/降噪/画质等选项在框内确认）；"
-               "用户说「导出视频/把这个视频导出」时用（params 省略）\n"
-               "- add_clip：在当前播放时刻添加一个标签（手动断点，进度条出现标记）；"
-               "params.note=用户附的一句话说明（如「这里讲错了」）；用户说「添加标签/打个标签/"
-               "标记一下这」时用\n"
-               "- detect_clips：对整片字幕做关键词标签检测（段落断点，可反复执行）；"
-               "params.guidance=用户指定的关键词（无则省略=段落空档切分）；用户说「检测标签/"
-               "检测断点」时用\n"
-               "- review_papers：对已入库的多篇文献生成跨篇对比矩阵+综述；params.papers=用户点名的"
-               "篇名（逗号分隔，模糊匹配文献库，2~8 篇）；用户说「综述这几篇/把 A 和 B 做个综述」"
-               "时用\n"
-               "- add_papers：打开文件选择导入文献 PDF（自动解析入库）；用户说「添加文献/"
-               "导入几篇论文 PDF」时用（params 省略）\n"
-               "- open_video：打开一个视频；params.name=视频名片段（模糊匹配课程列表；省略=打开"
-               "最近播放的第一个）；用户说「打开 xx 那个视频/继续看 xx」时用\n"
-               "- seek：跳转/快进/倒退播放；params.time=目标时间或进退量（\"HH:MM:SS\"/\"MM:SS\"/"
-               "\"N分N秒\"；「快进30秒」给 30秒，「回到开头/跳到片尾」给 开头/结尾）\n"
-               "- subtitle：识别字幕（仅当用户目标需要字幕而字幕缺失/未识别，或用户明确要求识别）\n"
-               "- open_knowledge：打开知识库/思维导图；params.view=summary|doc|mindmap\n"
-               "- chat：与操作无关的闲聊或用法咨询（params 省略）\n\n"
+               "可选 action 与 params：\n%4\n\n"
                "规则：\n"
                "1. 用户在问视频内容本身（什么/为什么/怎么/哪里）→ ask；用户在指挥你做事 → 对应动作。\n"
                "1b. 用户要查/找/推荐学术文献 → find_papers；用户要比较两篇论文/文献哪个更好 → "
@@ -900,7 +906,7 @@ QString KnowledgeAgent::buildPrompt(const AgentContext &ctx, const QString &utte
                "5. 只输出 JSON，不要 Markdown 代码块。")
                .arg(ctxBlock,
                     histBlock.isEmpty() ? QString() : QStringLiteral("最近对话：\n") + histBlock,
-                    utterance);
+                    utterance, actionsBlock);
 }
 
 // 云端输出的意图 JSON → 指令（AgentRules 纯函数；类内只做转发调用）

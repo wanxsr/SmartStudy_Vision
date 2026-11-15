@@ -3437,6 +3437,43 @@ void MainWindow::dispatchAssistantCommand(const AgentCommand &cmd)
         reply(QStringLiteral("已打开文件选择：选好 PDF 即自动解析入库（进度见任务队列）。"));
         return;
     }
+    if (action == QLatin1String("search_papers")) {
+        // FTS5 全文检索（W2 溯源底座）：命中页+片段，[第N页] 可点跳转
+        QString kw = cmd.keyword;
+        if (kw.trimmed().isEmpty())
+            kw = cmd.params.value(QStringLiteral("keyword")).toString();
+        if (kw.trimmed().isEmpty()) {
+            reply(QStringLiteral("请说检索词（例：「在文献里搜 attention」）。"));
+            return;
+        }
+        if (!PdfDocStore::instance().fullTextAvailable()) {
+            reply(QStringLiteral("全文检索不可用（本机 SQLite 不带 FTS5），其余功能不受影响。"));
+            return;
+        }
+        const auto hits = PdfDocStore::instance().ftsSearch(kw, 20);
+        if (hits.isEmpty()) {
+            reply(QStringLiteral("文献库全文检索「%1」无命中。").arg(kw.toHtmlEscaped()));
+            return;
+        }
+        // 按篇聚合（每篇列命中页），片段取首个命中
+        QString body = QStringLiteral("全文检索「%1」命中 %2 处：<br>")
+                           .arg(kw.toHtmlEscaped(), QString::number(hits.size()));
+        QSet<QString> seen;
+        QStringList docs;
+        for (const auto &h : hits) {
+            body += QStringLiteral("· 《%1》第%2页：…%3…<br>")
+                        .arg(QFileInfo(h.path).completeBaseName().toHtmlEscaped())
+                        .arg(h.page)
+                        .arg(h.snippet.toHtmlEscaped());
+            if (!seen.contains(h.path)) {
+                seen.insert(h.path);
+                docs << h.path;
+            }
+        }
+        m_assistant->finishAgentMessage(true, AssistantDialog::linkifyAll(body, docs));
+        m_assistant->setBusy(false, QString());
+        return;
+    }
     if (action == QLatin1String("open_video")) {
         // 模糊匹配课程列表视频名；无参数=最近播放第一个
         QString hint = cmd.keyword;
