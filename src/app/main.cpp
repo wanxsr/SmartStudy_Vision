@@ -2,6 +2,8 @@
 #include "asrengine.h"
 #include "logger.h"
 #include "mainwindow.h"
+#include "remaster.h"
+#include <QtConcurrent>
 #include "protocollink.h"
 
 #include <QApplication>
@@ -20,6 +22,7 @@ void cleanupLegacySettings()
 {
     QSettings s;
     for (const char *k : {"llm/summaryModel", "llm/detectModel", "llm/provider",
+                          "llm/cli", "llm/polishModel", // 校对本地通道已移除（2026-11-10）
                           "whisper/cli", "whisper/model", "whisper/useVad",
                           "ui/panelExpanded", "enhance/pinVivid", "enhance/pinDenoise",
                           "enhance/pinTone", "enhance/pinSharpen", "subtitle/engine",
@@ -88,6 +91,8 @@ int main(int argc, char *argv[])
 
     // 加载内置免费可商用字体（tools/fonts/，思源黑体系），字幕默认字体与版权安全的基石
     FontLibrary::load();
+    // 硬件能力预热（画质审计 Bug5）：NVENC/Vulkan 探针后台先跑，GUI 首调不阻塞
+    (void)QtConcurrent::run([] { Remaster::warmupHardwareProbes(); });
 
     // 加载 Qt 自带的简体中文翻译，让 QColorDialog 等系统对话框显示中文
     // 优先用 exe 旁的 translations 目录（便于发布），回退到 Qt 安装目录

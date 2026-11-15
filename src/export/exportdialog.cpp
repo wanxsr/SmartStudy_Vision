@@ -3,10 +3,8 @@
 #include "logger.h"
 #include "settingsdialog.h"
 #include "fontlibrary.h"
-#include "silencedetector.h"
 #include "denoisepreset.h"
 #include "mediautils.h"
-#include "silencestore.h"
 #include "subtitletypes.h"
 #include "subtitlestore.h"
 
@@ -36,12 +34,6 @@
 #include <QtConcurrent>
 
 namespace {
-
-struct KeepSeg
-{
-    qint64 s;
-    qint64 e;
-};
 
 // 判断两条路径是否指向同一文件。Windows 下大小写不敏感；
 // 已存在的文件用 canonicalFilePath 解析 .. / 符号链接 / 盘符大小写，输出尚不存在时退化为绝对路径清洗比较。
@@ -129,73 +121,6 @@ QString burnStyleSuffix(int probedHeight)
     return suffix;
 }
 
-// 按静音区间反推要保留的画面段；每段向内缩 marginMs，过短段落并入静音
-QList<KeepSeg> keepSegments(const QVector<SilenceRange> &ranges, qint64 start, qint64 end,
-                            qint64 marginMs, qint64 minKeepMs)
-{
-    QList<KeepSeg> keeps;
-    qint64 pos = start;
-    for (const SilenceRange &r : ranges) {
-        const qint64 s = qMax(r.start, start);
-        const qint64 e = qMin(r.end, end);
-        if (e <= s)
-            continue;
-        if (pos < s)
-            keeps.append({pos, s});
-        pos = e;
-    }
-    if (pos < end)
-        keeps.append({pos, end});
-
-    QList<KeepSeg> trimmed;
-    for (const KeepSeg &k : keeps) {
-        const qint64 s = k.s + marginMs;
-        const qint64 e = k.e - marginMs;
-        if (e - s >= minKeepMs)
-            trimmed.append({s, e});
-    }
-    return trimmed;
-}
-
-// 按保留段把字幕时间轴重映射到合并输出（0 起始、无间隙）：
-// cue 与每个保留段求交，跨界句拆成多条；落在静音段内的部分自然丢弃。
-// 过短碎片（<150ms）丢弃，避免画面上一闪而过。返回 SRT 路径，空串=无有效字幕。
-QString makeTrimmedSubtitleFile(const QString &src, const QList<KeepSeg> &keeps,
-                                const QString &tmpDir)
-{
-    const QVector<Subtitle::Cue> all = SubtitleStore::instance().cues(src);
-    if (all.isEmpty())
-        return QString();
-    QVector<Subtitle::Cue> out;
-    qint64 beforeMs = 0;
-    for (const KeepSeg &k : keeps) {
-        const qint64 len = k.e - k.s;
-        for (const Subtitle::Cue &c : all) {
-            if (c.end <= k.s || c.start >= k.e)
-                continue;
-            const qint64 is = qMax(c.start, k.s);
-            const qint64 ie = qMin(c.end, k.e);
-            const qint64 ns = is - k.s + beforeMs;
-            const qint64 ne = ie - k.s + beforeMs;
-            if (ne - ns < 150)
-                continue; // 过短碎片（一闪而过）丢弃
-            Subtitle::Cue n = c;
-            n.start = ns;
-            n.end = ne;
-            out.append(n);
-        }
-        beforeMs += len;
-    }
-    if (out.isEmpty())
-        return QString();
-    const QString path = tmpDir + QStringLiteral("/subs_trimmed.srt");
-    QFile f(path);
-    if (!f.open(QIODevice::WriteOnly))
-        return QString();
-    f.write(Subtitle::toSrt(out));
-    return path;
-}
-
 } // namespace
 
 ExportDialog::ExportDialog(const QString &srcPath, qint64 durationMs, QWidget *parent)
@@ -207,7 +132,6 @@ ExportDialog::ExportDialog(const QString &srcPath, qint64 durationMs, QWidget *p
     setMinimumSize(540, 580);
 
     m_hasCues = SubtitleStore::instance().hasCues(srcPath);
-    m_hasRanges = SilenceStore::instance().hasRanges(srcPath);
 
     // 后台预探测视频分辨率：烧录字幕的字号/边距按画面高度换算，而同步 ffmpeg 探测
     // 最长 8s——不能等用户点「开始导出」时才在 GUI 线程跑。以 this 为上下文接收结果，
@@ -301,43 +225,24 @@ ExportDialog::ExportDialog(const QString &srcPath, qint64 durationMs, QWidget *p
     auto *olay = new QVBoxLayout(optBox);
     m_enhance = new QCheckBox(QStringLiteral("画质增强（OpenCV 真链重制，与播放所见一致）"), optBox);
     m_denoise = new QCheckBox(QStringLiteral("降噪（音频降噪，抑制背景噪声）"), optBox);
-    m_skipSilence = new QCheckBox(QStringLiteral("跳过静音段（按静音分析结果裁剪）"), optBox);
     m_burnSub = new QCheckBox(QStringLiteral("烧录字幕（把已有字幕写进画面）"), optBox);
     m_enhance->setToolTip(QStringLiteral("OpenCV 全分辨率逐帧重制（真链：软肩/CLAHE/运动自适应全保留），"
                                          "叠加时域降噪；效果与播放器所见一致且强于旧版滤镜串导出"));
     m_denoise->setToolTip(QStringLiteral("对音轨做降噪处理（算法与强度在 设置→通用→音频降噪），"
                                          "勾「画质增强」时降噪音轨直接进重制副本"));
-    if (!m_hasRanges) {
-        m_skipSilence->setEnabled(false);
-        m_skipSilence->setToolTip(QStringLiteral("当前视频还没有静音分析结果，请先在「静音分析」中分析"));
-    }
     if (!m_hasCues) {
         m_burnSub->setEnabled(false);
         m_burnSub->setToolTip(QStringLiteral("当前视频还没有字幕，请先生成或导入字幕"));
     }
     olay->addWidget(m_enhance);
     olay->addWidget(m_denoise);
-    olay->addWidget(m_skipSilence);
     olay->addWidget(m_burnSub);
     lay->addWidget(optBox);
 
-    m_hint = new QLabel(
-        QStringLiteral("「跳过静音段」会裁剪掉静音段，改变时间轴；处理依赖本机 ffmpeg。"), this);
+    m_hint = new QLabel(QStringLiteral("处理依赖本机 ffmpeg。"), this);
     m_hint->setWordWrap(true);
     m_hint->setStyleSheet(QStringLiteral("color:#9E9E9E;"));
     lay->addWidget(m_hint);
-    m_estimate = new QLabel(this);
-    m_estimate->setWordWrap(true);
-    m_estimate->setStyleSheet(QStringLiteral("color:#FFB020;"));
-    lay->addWidget(m_estimate);
-    connect(m_skipSilence, &QCheckBox::toggled, this, &ExportDialog::applyOptionsGuard);
-    connect(m_burnSub, &QCheckBox::toggled, this, &ExportDialog::applyOptionsGuard);
-    // 估算统计随选项/范围实时刷新
-    connect(m_skipSilence, &QCheckBox::toggled, this, &ExportDialog::updateEstimate);
-    connect(m_rangeRadio, &QRadioButton::toggled, this, &ExportDialog::updateEstimate);
-    connect(m_startEdit, &QTimeEdit::timeChanged, this, &ExportDialog::updateEstimate);
-    connect(m_endEdit, &QTimeEdit::timeChanged, this, &ExportDialog::updateEstimate);
-    updateEstimate();
 
     // ---- 进度与日志 ----
     m_progress = new QProgressBar(this);
@@ -487,55 +392,6 @@ void ExportDialog::cleanupTmp()
     if (!m_tmpDir.isEmpty()) {
         QDir(m_tmpDir).removeRecursively();
         m_tmpDir.clear();
-        m_mergeTmp.clear();
-    }
-}
-
-void ExportDialog::updateEstimate()
-{
-    if (!m_estimate)
-        return;
-    m_estimate->clear();
-    if (!m_skipSilence->isChecked() || !m_hasRanges)
-        return;
-    const bool custom = m_rangeRadio->isChecked();
-    const qint64 start = custom ? m_startEdit->time().msecsSinceStartOfDay() : 0;
-    qint64 end = m_srcDurationMs;
-    if (custom) {
-        end = m_endEdit->time().msecsSinceStartOfDay();
-        if (m_srcDurationMs > 0)
-            end = qMin(end, m_srcDurationMs);
-    }
-    if (end <= start)
-        return;
-
-    const QVector<SilenceRange> ranges = SilenceStore::instance().ranges(m_src);
-    const QList<KeepSeg> keeps = keepSegments(
-        ranges, start, end, AppSettings::silenceKeepMarginMs(), 200);
-    qint64 keptMs = 0;
-    for (const KeepSeg &k : keeps)
-        keptMs += k.e - k.s;
-    qint64 saved = (end - start) - keptMs;
-    if (saved < 0)
-        saved = 0;
-    int cutCount = 0;
-    for (const SilenceRange &r : ranges)
-        if (qMin(r.end, end) - qMax(r.start, start) >= 400)
-            ++cutCount;
-    m_estimate->setText(QStringLiteral("预计裁剪 %1 段静音，节省约 %2 分 %3 秒")
-                            .arg(cutCount)
-                            .arg(saved / 60000)
-                            .arg((saved % 60000) / 1000));
-}
-
-void ExportDialog::applyOptionsGuard()
-{
-    if (m_skipSilence->isChecked() && m_burnSub->isChecked()) {
-        m_hint->setText(
-            QStringLiteral("已同时勾选「跳过静音段」与「烧录字幕」：烧录的字幕将按保留段自动重映射到新时间轴。"));
-    } else {
-        m_hint->setText(
-            QStringLiteral("「跳过静音段」会裁剪掉静音段，改变时间轴；处理依赖本机 ffmpeg。"));
     }
 }
 
@@ -595,41 +451,19 @@ void ExportDialog::buildPlans()
         }
     }
 
-    const bool remove = m_skipSilence->isChecked() && m_hasRanges;
     const bool burn = m_burnSub->isChecked() && m_hasCues;
-    if ((remove || burn) && !ensureTmpDir()) {
+    if (burn && !ensureTmpDir()) {
         m_status->setText(QStringLiteral("创建临时目录失败（%TEMP% 不可写或磁盘已满？）"));
         Logger::instance().error(QStringLiteral("导出失败：临时目录创建失败 %1").arg(m_tmpDir));
         return;
     }
 
-    // 保留段在滤镜构造前统一算好：烧录字幕重映射与阶段一裁剪共用同一份
-    QList<KeepSeg> keeps;
-    if (remove) {
-        const QVector<SilenceRange> ranges = SilenceStore::instance().ranges(m_src);
-        keeps = keepSegments(ranges, startMs, endMs,
-                            AppSettings::silenceKeepMarginMs(), 200);
-        if (keeps.isEmpty()) {
-            m_status->setText(QStringLiteral("所选范围内没有可保留的画面，无法导出"));
-            cleanupTmp();
-            return;
-        }
-        qint64 keptMs = 0;
-        for (const KeepSeg &k : keeps)
-            keptMs += k.e - k.s;
-        const qint64 saved = qMax<qint64>(0, (endMs - startMs) - keptMs);
-        int cutCount = 0;
-        for (const SilenceRange &r : ranges)
-            if (qMin(r.end, endMs) - qMax(r.start, startMs) >= 400)
-                ++cutCount;
-        m_log->appendPlainText(QStringLiteral("将裁剪 %1 段静音，预计节省 %2 分 %3 秒")
-                                   .arg(cutCount)
-                                   .arg(saved / 60000)
-                                   .arg((saved % 60000) / 1000));
-    }
-
-    // 滤镜分两条链：vf 处理画面（画质增强/烧录字幕），af 处理声音（降噪 afftdn）
+    // 滤镜分两条链：vf 处理画面（画质增强/烧录字幕），af 处理声音（降噪 afftdn）。
+    // vfBurn = 仅烧录字幕（管线真链重制的编码侧）——增强由管线 OpenCV 真链逐帧做，
+    // 编码端再叠近似增强链会双重应用（画质审计 Bug1，2026-11-16 修）；近似链只留给
+    // 管线失败的兜底重编码（此时无真链，近似链是唯一增强手段）
     QStringList vf;
+    QStringList vfBurn;
     QStringList af;
     if (m_enhance->isChecked()) {
         // 导出联动：优先用播放器当前生效参数的等价滤镜串（智能模式=Agent 锁定参数，
@@ -640,12 +474,14 @@ void ExportDialog::buildPlans()
     if (m_denoise->isChecked())
         af << DenoisePreset::buildDenoiseChain(); // 统一降噪链（标准/AI 档 + 强度 + 带宽前置）
     if (burn) {
-        // 去静音时字幕按保留段重映射到合并输出（0 起始）；否则按自定义范围平移
-        const QString srt = remove ? makeTrimmedSubtitleFile(m_src, keeps, m_tmpDir)
-                                   : makeSubtitleFile(custom ? startMs : 0);
+        // 按自定义范围平移时间轴（整段导出从 0 起始）
+        const QString srt = makeSubtitleFile(custom ? startMs : 0);
         if (!srt.isEmpty()) {
-            vf << QStringLiteral("subtitles=%1%2")
-                      .arg(escapeFilterPath(srt), burnStyleSuffix(m_probedHeight)); // 样式与播放一致
+            const QString sub =
+                QStringLiteral("subtitles=%1%2")
+                    .arg(escapeFilterPath(srt), burnStyleSuffix(m_probedHeight)); // 样式与播放一致
+            vf << sub;
+            vfBurn << sub;
         } else {
             // 明确勾了烧录但没产出字幕文件（范围内无有效 cue/临时写入失败）：如实告知，
             // 不静默产出无字幕的"成功"成片
@@ -658,101 +494,13 @@ void ExportDialog::buildPlans()
 
     QString mergeSrc = m_src;
 
-    if (remove) {
-        // ---- 阶段一：按静音区间逐个 -ss/-t 复制保留段到 .ts，再拼接（不重压缩） ----
-        QStringList listLines;
-        qint64 keepsMs = 0;
-        for (int i = 0; i < keeps.size(); ++i) {
-            const KeepSeg &k = keeps.at(i);
-            const qint64 dur = k.e - k.s;
-            keepsMs += dur;
-            const QString segPath = QStringLiteral("%1/seg_%2.ts").arg(m_tmpDir).arg(i);
-            Plan p;
-            p.args = {QStringLiteral("-y"),
-                       QStringLiteral("-ss"), QString::number(k.s / 1000.0, 'f', 3),
-                       QStringLiteral("-i"), m_src,
-                       QStringLiteral("-t"), QString::number(dur / 1000.0, 'f', 3),
-                       QStringLiteral("-c"), QStringLiteral("copy"),
-                       QStringLiteral("-avoid_negative_ts"), QStringLiteral("make_zero"),
-                       segPath};
-            p.label = QStringLiteral("截取保留段 %1/%2").arg(i + 1).arg(keeps.size());
-            p.weightMs = dur; // 用于进度合计
-            m_plans.append(p);
-            // concat 清单用单引号包裹：路径里的单引号按 demuxer 规则转义成两个单引号
-            //（%TEMP% 含用户名，Windows 用户名允许单引号——不转义会解析破碎误走回退）
-            listLines << QStringLiteral("file '%1'")
-                          .arg(QString(segPath).replace(QLatin1Char('\''),
-                                                        QStringLiteral("''")));
-        }
-        m_mergeTmp = m_tmpDir + QStringLiteral("/merged.ts");
-        Plan concat;
-        concat.args = {QStringLiteral("-y"), QStringLiteral("-f"), QStringLiteral("concat"),
-                       QStringLiteral("-safe"), QStringLiteral("0"),
-                       QStringLiteral("-i"), m_tmpDir + QStringLiteral("/list.txt"),
-                       QStringLiteral("-c"), QStringLiteral("copy"), m_mergeTmp};
-        concat.label = QStringLiteral("拼接保留段");
-        concat.weightMs = 0;
-        m_plans.append(concat);
-        {
-            QFile lf(m_tmpDir + QStringLiteral("/list.txt"));
-            if (lf.open(QIODevice::WriteOnly))
-                lf.write(listLines.join('\n').toUtf8());
-        }
-        mergeSrc = m_mergeTmp;
-
-        // 回退方案：关键帧对齐的快速截段若失败（如源编码进不了 MPEG-TS），
-        // 用 filter_complex 在一次重编码里精确截段拼接（切点逐帧准确）
-        QStringList chains;
-        QStringList concatInputs;
-        for (int i = 0; i < keeps.size(); ++i) {
-            const KeepSeg &k = keeps.at(i);
-            chains << QStringLiteral("[0:v]trim=start=%1:end=%2,setpts=PTS-STARTPTS[v%3];"
-                                     "[0:a]atrim=start=%1:end=%2,asetpts=PTS-STARTPTS[a%3]")
-                          .arg(k.s / 1000.0, 0, 'f', 3)
-                          .arg(k.e / 1000.0, 0, 'f', 3)
-                          .arg(i);
-            concatInputs << QStringLiteral("[v%1][a%1]").arg(i);
-        }
-        chains << QStringLiteral("%1concat=n=%2:v=1:a=1[vc][ac]")
-                      .arg(concatInputs.join(QString()))
-                      .arg(keeps.size());
-        QString mapV = QStringLiteral("[vc]");
-        QString mapA = QStringLiteral("[ac]");
-        if (!vf.isEmpty()) {
-            chains << QStringLiteral("[vc]%1[outv]").arg(vf.join(QLatin1Char(',')));
-            mapV = QStringLiteral("[outv]");
-        }
-        if (!af.isEmpty()) {
-            chains << QStringLiteral("[ac]%1[outa]").arg(af.join(QLatin1Char(',')));
-            mapA = QStringLiteral("[outa]");
-        }
-        const QString graphPath = m_tmpDir + QStringLiteral("/graph.txt");
-        QFile gf(graphPath);
-        if (gf.open(QIODevice::WriteOnly))
-            gf.write(chains.join(QStringLiteral(";")).toUtf8());
-        QStringList fb{QStringLiteral("-y"), QStringLiteral("-i"), m_src,
-                       QStringLiteral("-filter_complex_script"), graphPath,
-                       QStringLiteral("-map"), mapV, QStringLiteral("-map"), mapA,
-                       QStringLiteral("-c:v"), QStringLiteral("libx264"),
-                       QStringLiteral("-preset"), QStringLiteral("veryfast"),
-                       QStringLiteral("-crf"), QStringLiteral("20"),
-                       QStringLiteral("-pix_fmt"), QStringLiteral("yuv420p"),
-                       QStringLiteral("-c:a"), QStringLiteral("aac"),
-                       QStringLiteral("-b:a"), QStringLiteral("192k"),
-                       QStringLiteral("-movflags"), QStringLiteral("+faststart"), m_out};
-        m_fallbackPlan.args = fb;
-        m_fallbackPlan.label = QStringLiteral("兼容模式：重编码并精确切除静音");
-        m_fallbackPlan.weightMs = keepsMs;
-        m_hasFallback = true;
-    }
-
-    // ---- 阶段二：最终写出 ----
+    // ---- 最终写出 ----
     // 两条路：① 勾了画质增强 → Remaster 管线（OpenCV 真链逐帧，NVENC 编码，所见即所得）；
     //   ② 普通 ffmpeg 重编码/复制（旧路径不变）。
     // 视频滤镜非空才重编码视频；只有音频滤镜时视频流直接复制（快且无损）。
     // 注意 -vf 绝不能带空串：ffmpeg 会报 "No filters specified"（自定义时间段必失败的老 bug）。
     const bool usePipe = m_enhance->isChecked();
-    const bool needsRangeCut = custom && !remove;
+    const bool needsRangeCut = custom;
     const bool plainCopy = !usePipe && vf.isEmpty() && af.isEmpty() && !needsRangeCut;
 
     // 旧 ffmpeg 路径（未勾增强/AI段）与兼容回退共用的参数构造
@@ -812,10 +560,18 @@ void ExportDialog::buildPlans()
             m_pipeReq.temporalDenoise = AppSettings::remasterTemporalOn();
             m_pipeReq.temporalStrength = AppSettings::remasterTemporalStrength() / 100.0;
         }
-        m_pipeReq.encodeVf = vf.join(QLatin1Char(',')); // 烧录字幕等画面滤镜落在编码侧
+        m_pipeReq.encodeVf = vfBurn.join(QLatin1Char(',')); // 仅字幕落编码侧（防双重增强）
         m_pipeReq.encodeAf = af.join(QLatin1Char(',')); // 音频降噪链
         m_pipeReq.nvenc = true;
         fin.label = QStringLiteral("真链重制输出");
+        // 管线失败的兜底：近似链（OpenCV 实时链参数 + 同样的 vf/af）从源重编码一次。
+        // 不补的话管线一失败（盘满/编码器中途异常）整单直接报失败
+        if (!m_hasFallback) {
+            m_fallbackPlan.args = encodeArgs(m_src, needsRangeCut, true);
+            m_fallbackPlan.label = QStringLiteral("兼容模式：从源重编码输出");
+            m_fallbackPlan.weightMs = needsRangeCut ? endMs - startMs : m_srcDurationMs;
+            m_hasFallback = true;
+        }
         m_log->appendPlainText(
             QStringLiteral("重制方式：OpenCV 真链逐帧%1（编码：%2）")
                 .arg(m_pipeReq.enhance ? QStringLiteral(" + 增强/时域") : QString())
@@ -825,10 +581,8 @@ void ExportDialog::buildPlans()
         fin.args = {QStringLiteral("-y"), QStringLiteral("-i"), mergeSrc,
                     QStringLiteral("-c"), QStringLiteral("copy"),
                     QStringLiteral("-movflags"), QStringLiteral("+faststart"), m_out};
-        fin.label = remove ? QStringLiteral("写出去除静音后的视频") : QStringLiteral("复制输出");
-        // 直接复制可能因源编码与 MP4 不兼容而失败（如 WMV/部分 AVI/特殊音轨）→ 重编码兜底。
-        // 去静音路径的兜底已在上文设为 filter_complex 精确重切（对源重编码会把静音带回来、
-        // 却报成功）——这里只在还没设过兜底时才覆盖。
+        fin.label = QStringLiteral("复制输出");
+        // 直接复制可能因源编码与 MP4 不兼容而失败（如 WMV/部分 AVI/特殊音轨）→ 重编码兜底
         if (!m_hasFallback) {
             m_fallbackPlan.args = encodeArgs(m_src, false, true);
             m_fallbackPlan.label = QStringLiteral("兼容模式：重新编码输出");
@@ -837,25 +591,21 @@ void ExportDialog::buildPlans()
         }
     } else {
         fin.args = encodeArgs(mergeSrc, needsRangeCut, false);
-        if (remove)
-            fin.label = QStringLiteral("写出去除静音后的视频");
-        else if (needsRangeCut && vf.isEmpty() && !af.isEmpty())
+        if (needsRangeCut && vf.isEmpty() && !af.isEmpty())
             fin.label = QStringLiteral("音频处理输出（画面流复制）");
         else
             fin.label = vf.isEmpty() ? QStringLiteral("音频处理输出") : QStringLiteral("编码输出");
         // 最终步失败兜底：带同样滤镜链从源一次性重编码（强制编码）。
-        // 仅失败时才跑，正常路径零开销；去静音路径已有 filter_complex 兜底，不覆盖
-        //（此前此处无兜底：最终步一失败，前面所有截段/拼接工作全部作废直接报失败）。
+        // 仅失败时才跑，正常路径零开销。
         if (!m_hasFallback) {
             m_fallbackPlan.args = encodeArgs(m_src, needsRangeCut, true);
             m_fallbackPlan.label = QStringLiteral("兼容模式：从源重编码输出");
-            m_fallbackPlan.weightMs = remove ? 0 : (needsRangeCut ? endMs - startMs
-                                                                  : m_srcDurationMs);
+            m_fallbackPlan.weightMs = needsRangeCut ? endMs - startMs : m_srcDurationMs;
             m_hasFallback = true;
         }
     }
-    // 进度：去静音路径已由各截取段累计，最终写出不再重复计算；否则按输出媒体时长估算
-    fin.weightMs = remove ? 0 : (needsRangeCut ? endMs - startMs : m_srcDurationMs);
+    // 进度按输出媒体时长估算
+    fin.weightMs = needsRangeCut ? endMs - startMs : m_srcDurationMs;
     m_plans.append(fin);
 
     // 范围裁剪但画面流走复制：-ss 输入寻址只能对齐到最近关键帧，开头会带 ≤GOP 的出入——透明化告知
@@ -978,8 +728,8 @@ void ExportDialog::startPipelineStep()
             return;
         const qint64 w = m_plans.at(m_step).weightMs;
         m_status->setText(QStringLiteral("%1 … %2%").arg(stage).arg(qBound(0, pct, 100)));
-        if (pct > 0)
-            m_outWriteSeen = true; // 管线已开写 .part（removeTouchedOutput 判据）
+        // 管线只写 .part、从不碰 m_out（.part 由管线自己清理）——不能置 m_outWriteSeen，
+        // 否则取消/失败时 removeTouchedOutput 会把目标路径上的旧成片误删
         if (m_totalMs > 0 && w > 0)
             m_progress->setValue(int((m_doneMs + w * qBound(0, pct, 100) / 100.0) * 100.0
                                          / m_totalMs

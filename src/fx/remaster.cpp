@@ -2,6 +2,7 @@
 
 #include "enhanceagent.h"
 #include "mediautils.h"
+#include "denoisepreset.h"
 
 #include <QCoreApplication>
 #include <QDateTime>
@@ -89,8 +90,13 @@ public:
             return bgr;
         }
         cv::addWeighted(m_smooth, beta, cur, 1.0 - beta, 0, m_smooth);
+        // 逐行拷贝：m_smooth 是 clone 的连续 Mat（行距=宽×3），QImage 行距按 4 字节
+        // 对齐——宽≡2 (mod 4)（854×480、1366×768…）时两者不等，整块 memcpy 会从
+        // 第 2 行起错位成斜切花屏且静默写进成片
         QImage out(m_smooth.cols, m_smooth.rows, QImage::Format_BGR888);
-        std::memcpy(out.bits(), m_smooth.data, size_t(m_smooth.rows) * size_t(m_smooth.step));
+        for (int y = 0; y < m_smooth.rows; ++y)
+            std::memcpy(out.scanLine(y), m_smooth.ptr(y),
+                        size_t(m_smooth.cols) * 3);
         return out;
     }
 
@@ -177,6 +183,16 @@ bool vulkanDenoiseAvailable()
     return cached == 1;
 }
 
+void warmupHardwareProbes()
+{
+    // 后台线程预热两枚探针（各 10~15s 上限）：GUI 线程首调命中缓存零阻塞。
+    // QtConcurrent 线程池容量足够，不与解码/编码任务抢池（预热在启动期完成）
+    (void)QtConcurrent::run([] {
+        nvencAvailable();
+        vulkanDenoiseAvailable();
+    });
+}
+
 // 副本配置指纹：与重制参数相关的全部设置——任一变化缓存键即变、旧副本自动失效
 static QString configurationSalt()
 {
@@ -213,9 +229,26 @@ static QString configurationSalt()
     return p.join(QLatin1Char('|'));
 }
 
-QString remasterCachePath(const QString &videoPath)
+// 副本缓存路径：配置指纹 + 音轨降噪维度（入队时降噪开关开着 → 副本音轨过降噪链，
+// 与不带的副本内容不同，必须分开缓存；播放器查找时两个可能路径都探测）。
+// a1 副本音轨烧的是 DenoisePreset::buildDenoiseChain()——依赖 denoise/mode|strength|
+// model 三键，必须并入指纹（画质审计 Bug4：缺了则改降噪设置后旧 a1 副本不失效，
+// findRemasterCopy 先探测 a1 → 永远播旧参数副本）
+QString remasterCachePath(const QString &videoPath, bool audioDenoise)
 {
-    const QString key = MediaUtils::cacheKey(videoPath, configurationSalt());
+    QString salt = configurationSalt();
+    if (audioDenoise) {
+        const QString chain = DenoisePreset::buildDenoiseChain(); // 含档位+模型回退口径
+        const QFileInfo modelFi(DenoisePreset::locateRnnoiseModel());
+        const QString modelStamp =
+            modelFi.exists() ? QString::number(modelFi.lastModified().toMSecsSinceEpoch())
+                             : QStringLiteral("nomodel");
+        salt += QStringLiteral("|a1|%1|%2")
+                    .arg(QString::number(qHash(chain)), modelStamp);
+    } else {
+        salt += QStringLiteral("|a0");
+    }
+    const QString key = MediaUtils::cacheKey(videoPath, salt);
     return QDir::temp().filePath(QStringLiteral("ssv_remaster_%1.mkv").arg(key));
 }
 
@@ -279,6 +312,8 @@ void Pipeline::start()
     m_cancelled = false;
     const Request req = m_req;
     m_future = QtConcurrent::run([this, req]() {
+        // 离线管线强制 L0（画质审计 Bug2）：副本增强不受播放器负载降级影响
+        VideoFx::setOfflinePipeline(true);
         m_error.clear();
         const QString ff = MediaUtils::findFfmpeg();
         if (ff.isEmpty()) {
@@ -330,6 +365,7 @@ void Pipeline::start()
             QDir(m_workDir).removeRecursively();
             m_workDir.clear();
         }
+        VideoFx::setOfflinePipeline(false); // 管线收尾：恢复播放器负载降级语义
         if (m_cancelled) {
             QFile::remove(req.outputPath + QStringLiteral(".part"));
             emit finished(false, QStringLiteral("已取消"));
@@ -439,7 +475,13 @@ void Pipeline::encodeLoop()
     // ---- 解码进程：源 → bgr24 pipe（-ss 前置快进；可选 GPU 非局部均值精降噪） ----
     const bool useNlmeans = req.nlmeansDenoise && vulkanDenoiseAvailable();
     QStringList dec { QStringLiteral("-v"), QStringLiteral("error"),
-                      QStringLiteral("-nostdin") };
+                      QStringLiteral("-nostdin"),
+                      // 按源速率输出（画质审计 Bug3，长视频 OOM 修复）：解码本可达数百
+                      // fps，远快于增强+编码消费；Qt QProcess 无读缓冲上限（QWindowsPipeReader
+                      // 持续抽干、setReadBufferSize 不存在），原始帧会以 GB/s 堆进内存。
+                      // -re 把解码压回源帧率（≈消费上限），堆积速率差降到近零——慢而不炸。
+                      // 副本生成本来就是实时级任务，总耗时不受影响
+                      QStringLiteral("-re") };
     if (useNlmeans) {
         // Vulkan 滤镜需要显式 hwdevice：解码帧上载 GPU 降噪后下载回 CPU 侧再出 pipe。
         // 插在超分之前（超分会放大噪声，先降噪收益最大）
@@ -486,12 +528,21 @@ void Pipeline::encodeLoop()
     QElapsedTimer progressT;
     progressT.start();
 
-    // 一帧出处理结果并写编码器；返回 false=应终止（取消/尺寸错误）
+    // 一帧出处理结果并写编码器；返回 false=应终止（取消/尺寸错误/编码器已死）
     auto emitFrame = [&](const QImage &f) -> bool {
+        if (m_enc->state() != QProcess::Running) {
+            // 编码器启动后即死（NVENC 中途异常/输出盘满/编码参数不被本机 ffmpeg
+            // 接受）：及时终止，不再把整部片子白解完才在收尾报错
+            m_errTail += m_enc->readAllStandardError();
+            m_error = QStringLiteral("编码进程提前退出，重制中止");
+            return false;
+        }
         QImage out;
         if (m_req.enhance) {
             if (agent)
-                out = agent->process(f, qint64((m_doneOutFrames / m_outFps) * 1000.0));
+                // maxDim=0 全分辨率：管线按源分辨率校验帧字节数，默认实时上限
+                // 会把长边 >1920 的源缩帧导致"帧字节数不匹配"整单失败
+                out = agent->process(f, qint64((m_doneOutFrames / m_outFps) * 1000.0), 0);
             else
                 out = VideoFx::apply(f, m_req.fx, 0); // 离线全分辨率
         } else {

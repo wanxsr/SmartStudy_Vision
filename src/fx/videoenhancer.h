@@ -23,6 +23,10 @@ struct Options
     Stage tone;    // 亮度：CLAHE(L通道) + 暗部优先提亮曲线（白底/高光不动）+ 暗部去色带
     Stage sharpen; // 锐化：unsharp mask（运动自适应抑制）
 
+    // 课件模式（平坦亮底主导）：跳过 CLAHE——白底上 CLAHE 会放大压缩块产生"脏感"，
+    // 只保留暗部 lift。发雾的课件（haze>0）由 Agent 侧不置此标志，CLAHE 仍是主药。
+    bool skipClahe = false;
+
     bool anyOn() const { return vivid.on || denoise.on || tone.on || sharpen.on; }
 };
 
@@ -39,6 +43,19 @@ QString toFfmpegChain(const Options &opt);
 // 滤镜链的长边工作上限（默认 1920）。处理跟不上丢帧时由 VideoFxWorker 临时降到
 // 1280（降质不降帧率），负载恢复后升回。线程安全（原子量）。
 void setWorkResolution(int longSide);
+
+// ---- 负载降级阶梯（2026-11-06）----
+// 丢帧时优先砍"最贵且最致糊"的段而不是先降分辨率——保帧率同时保清晰度：
+//   L0 全开 @工作档 1920
+//   L1 砍降噪（引导滤波最贵，且是"发糊感"主要来源）
+//   L2 工作档降 1280
+//   L3 再砍锐化
+//   L4 整链旁路（直通输出——播放器的底线是"不卡"，其次才是"更好看"）
+// 升降级由 VideoFxWorker 按丢帧/连续无丢帧驱动；离线管线不受影响（不设级）。
+void setDegradeLevel(int level);
+int degradeLevel();
+// 离线管线标记（画质审计 Bug2）：置真期间 apply 强制 L0——离线副本不受播放负载影响
+void setOfflinePipeline(bool on);
 
 } // namespace VideoFx
 

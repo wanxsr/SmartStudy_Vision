@@ -34,10 +34,14 @@ QString locateRife();
 bool nvencAvailable();
 // Vulkan 滤镜（nlmeans_vulkan GPU 非局部均值降噪）是否可用（试跑 0.2s 探针，进程内缓存）
 bool vulkanDenoiseAvailable();
+// 硬件能力预热（画质审计 Bug5）：两枚探针在后台线程先跑一遍——首次 GUI 调用命中
+// 缓存不再阻塞 10~15s（设置页构造/点导出时假死的根因）。main.cpp 启动时触发。
+void warmupHardwareProbes();
 
-// 副本缓存路径：%TEMP%/ssv_remaster_<键>.mkv；键=路径+大小+mtime+配置指纹。
-// 配置（增强参数/时域/去色带/超分/插帧）一变键即变，旧副本天然失效（与降噪副本同约定）。
-QString remasterCachePath(const QString &videoPath);
+// 副本缓存路径：%TEMP%/ssv_remaster_<键>.mkv；键=路径+大小+mtime+配置指纹+音轨降噪位。
+// 配置（增强参数/时域/去色带/超分/插帧/音轨降噪）一变键即变，旧副本天然失效（与降噪副本同约定）。
+// 查找副本时 audioDenoise 取"生成时降噪开关状态"未知，可两个取值各探测一次。
+QString remasterCachePath(const QString &videoPath, bool audioDenoise = false);
 
 // 从完整模型名推断实际放大倍率（-x2/-x3/-x4 后缀或 x4plus 系固定 4，默认 2）。
 // 供输出分辨率计算（管线 -s 与调用方预估一致）。
