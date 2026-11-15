@@ -66,6 +66,10 @@ const QVector<ActionSpec> &actionTable()
           QStringLiteral("- paper_plot：根据正在阅读的文献中的数据/表格生成 Python 绘图脚本并实际执行出图；"
                          "用户在文献层说「把 Table 2 画成柱状图/画个 BLEU 对比折线图/绘图/画图」时用；"
                          "params.requirement=用户的绘图需求原话") },
+        { QStringLiteral("paper_references"), QStringLiteral("引用下钻"), false,
+          QStringLiteral("- paper_references：拉取正在阅读的文献的参考文献列表（Semantic Scholar，"
+                         "标题/年份/被引数，可一键下载入库）；用户在文献层说「这篇的参考文献/"
+                         "它引用了谁/下钻引用」时用（params 省略）") },
         { QStringLiteral("translate_subtitles"), QStringLiteral("字幕翻译（双语）"), true,
           QStringLiteral("- translate_subtitles：把当前视频的整片字幕翻译成目标语言（双语字幕，译文写进"
                          "「译文」列，播放时原声+译文双行）；用户说「翻译字幕/把字幕翻译成英文/做成双语"
@@ -504,6 +508,12 @@ AgentCommand matchRule(const QString &utterance, const QString &lastAction)
     if (low.contains(QStringLiteral("综述")) && !mentionsPaper(low)) {
         cmd.action = QStringLiteral("review_papers");
         cmd.keyword = s; // 用户点名的篇名原文（dispatch 模糊匹配文献库）
+        return cmd;
+    }
+    // 引用下钻（文献域；"参考文献/引用了谁"特异性足够，先于 ask 宽分支）
+    if (low.contains(QStringLiteral("参考文献")) || low.contains(QStringLiteral("引用了谁"))
+        || (low.contains(QStringLiteral("引用")) && mentionsPaper(low))) {
+        cmd.action = QStringLiteral("paper_references");
         return cmd;
     }
     // 添加文献 PDF（"导入文献/添加论文"——先于"论文"相关宽分支）

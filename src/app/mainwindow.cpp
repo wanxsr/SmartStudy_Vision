@@ -3437,6 +3437,39 @@ void MainWindow::dispatchAssistantCommand(const AgentCommand &cmd)
         reply(QStringLiteral("已打开文件选择：选好 PDF 即自动解析入库（进度见任务队列）。"));
         return;
     }
+    if (action == QLatin1String("paper_references")) {
+        // 引用下钻（W4 前半）：当前文献标题 → S2 match → references 列表卡片（可入库）
+        const QString pdf = requireOpenPaper();
+        if (pdf.isEmpty()) {
+            reply(QStringLiteral("请先在文献层打开一篇文献，我才能下钻它的参考文献。"));
+            return;
+        }
+        if (!aiClipAvailable()) {
+            reply(QStringLiteral("引用下钻需要在线 API Key（设置 → 在线 API）——列表拉取本身免费，"
+                                 "配 Key 后即可入库闭环。"));
+            return;
+        }
+        if (m_litFinder && m_litFinder->busy()) {
+            reply(QStringLiteral("已有文献任务在跑，请稍候。"));
+            return;
+        }
+        if (m_litChatReply) {
+            ++m_litChatGen;
+            LlmUtils::cancelReply(m_litChatReply);
+            m_litChatReply = nullptr;
+        }
+        ensureLitFinder();
+        // 标题猜测复用 BibExporter::guessMeta（首页前两行拼合；fallback=文件基名）
+        const QString firstPage =
+            PdfDocStore::instance().pagesFor(pdf).value(0).text;
+        QString title = BibExporter::guessMeta(firstPage, pdf).title;
+        if (title.trimmed().isEmpty())
+            title = QFileInfo(pdf).completeBaseName();
+        ++m_litChatGen;
+        m_assistant->setBusy(true, QStringLiteral("正在拉取《%1》的参考文献…").arg(title.left(40)));
+        m_litFinder->referencesAsync(title);
+        return;
+    }
     if (action == QLatin1String("search_papers")) {
         // FTS5 全文检索（W2 溯源底座）：命中页+片段，[第N页] 可点跳转
         QString kw = cmd.keyword;
@@ -4063,6 +4096,37 @@ void MainWindow::ensureLitFinder()
                         if (m_assistant)
                             m_assistant->appendAgentDelta(soFar);
                     });
+    // 引用下钻完成（W4 前半，2026-11-16）：结果集填 m_litResults → 卡片链复用（可入库），
+    // 列表直出不加 LLM 点评（诚实简洁——引用列表本身就是结构化数据）
+    connect(m_litFinder, &LiteratureFinder::referencesFinished, this,
+            [this](const QString &title, const QVector<PaperInfo> &refs, const QString &reason) {
+                if (!m_assistant)
+                    return;
+                if (!reason.isEmpty()) {
+                    m_assistant->finishAgentMessage(
+                        false, QStringLiteral("《%1》引用下钻失败：%2")
+                                   .arg(title.toHtmlEscaped(), reason.toHtmlEscaped()));
+                    m_assistant->setBusy(false, QString());
+                    return;
+                }
+                if (refs.isEmpty()) {
+                    m_assistant->finishAgentMessage(
+                        true, QStringLiteral("《%1》在 Semantic Scholar 没有引用记录"
+                                             "（太新或收录不全）。")
+                                 .arg(title.toHtmlEscaped()));
+                    m_assistant->setBusy(false, QString());
+                    return;
+                }
+                m_litResults = refs; // 卡片链复用（paperdl:// 入库走同一管线）
+                const QString head =
+                    QStringLiteral("《%1》的参考文献 %2 篇（有 PDF 直链的可入库）：<br><br>")
+                        .arg(title.toHtmlEscaped(), QString::number(refs.size()));
+                m_assistant->finishAgentMessage(true, head + papersMaterialHtml());
+                m_assistant->setBusy(false, QString());
+                writeLiteratureCard(QStringLiteral("引用下钻：《%1》").arg(title.left(60)),
+                                    QStringLiteral("《%1》参考文献 %2 篇，详见对话结果卡片。")
+                                        .arg(title, QString::number(refs.size())));
+            });
             });
     // 下载完成 → 入库闭环（与 linkHandoutPdf 同管线：link + 解析任务）
     connect(m_litFinder, &LiteratureFinder::downloadFinished, this,

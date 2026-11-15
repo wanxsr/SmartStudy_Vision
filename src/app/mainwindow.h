@@ -11,7 +11,8 @@
 #include <atomic>
 
 #include "knowledgeagent.h" // AI 助手指令结构（AgentCommand）作为成员函数参数
-#include "literaturefinder.h" // PaperInfo（文献检索结果集，对话入库链接用）
+#include "literaturefinder.h"
+#include "bibexporter.h" // PaperInfo（文献检索结果集，对话入库链接用）
 #include "pdfdocstore.h"    // 讲义对齐区间（PdfAlignRange，播放器页码浮层缓存用）
 #include "settingsdialog.h" // openSettings 用 SettingsDialog::Page（设置页枚举索引）
 #include "subtitletypes.h"
