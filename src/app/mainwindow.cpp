@@ -2892,6 +2892,14 @@ void MainWindow::handleAssistantUtterance(const QString &text)
         m_agent = new KnowledgeAgent(this);
         connect(m_agent, &KnowledgeAgent::resolved, this,
                 &MainWindow::dispatchAssistantCommand);
+        // 意图解析云端失败如实报错（2026-11-15 定案：agent 不考虑断网使用，不再回退本地规则）
+        connect(m_agent, &KnowledgeAgent::failed, this, [this](const QString &reason) {
+            if (!m_assistant)
+                return;
+            m_assistant->finishAgentMessage(
+                false, QStringLiteral("AI 助手当前不可用：%1").arg(reason.toHtmlEscaped()));
+            m_assistant->setBusy(false, QString());
+        });
     }
     // 新一轮提问：作废在途的闲聊流式与意图解析（迟到回调经代次校验丢弃）
     ++m_assistChatGen;
@@ -3176,8 +3184,8 @@ QString MainWindow::assistantCapabilityHtml() const
         html += QStringLiteral("<br><br>试试直接说，例如：「帮我生成这节课的复习导图」");
     else
         html += QStringLiteral(
-            "<br><br>生成与答疑类功能需要在线 API Key（设置 → 在线 API，GLM-4-Flash-250414 免费注册即得）；"
-            "跳转/搜索/打开知识库等指令离线可用。");
+            "<br><br>生成/答疑/翻译/绘图类功能需要在线 API Key（设置 → 在线 API，"
+            "GLM-4-Flash-250414 免费注册即得）；开关/跳转/搜索/打开知识库等指令无需 Key。");
     return html;
 }
 

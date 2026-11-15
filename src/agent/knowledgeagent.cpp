@@ -719,8 +719,8 @@ void KnowledgeAgent::resolveAsync(const AgentContext &ctx, const QString &uttera
     const int gen = m_generation.load();
 
     if (!available()) {
-        finishWithRules(ctx, utterance); // 无 Key：直接走本地规则（离线兜底）
-        return;
+        finishWithRules(ctx, utterance); // 无 Key：本地可执行指令照跑（开关/跳转/搜索等），
+        return;                          // 含糊表达归 chat → 主窗口展示能力清单引导补 Key
     }
 
     const QString prompt = buildPrompt(ctx, utterance, m_history);
@@ -729,6 +729,7 @@ void KnowledgeAgent::resolveAsync(const AgentContext &ctx, const QString &uttera
     params.temperature = 0.1;
     params.timeoutMs = 20000; // 快路径兜底后这里只处理含糊表达，超时尽快降级
     params.stream = false;
+    m_parseRetry = 0; // JSON 不可解析的纠偏重试计数（本代次内至多一次）
 
     m_reply = LlmUtils::postChat(
         prompt, params,
@@ -742,23 +743,32 @@ void KnowledgeAgent::resolveAsync(const AgentContext &ctx, const QString &uttera
                 recordHistory(utterance, cmd);
                 m_busy = false;
                 emit resolved(cmd);
-            } else {
+            } else if (m_parseRetry++ == 0) {
+                // 模型输出格式偶发漂移：纠偏重试一次（云端语义优先，不回退本地）
                 Logger::instance().warn(
-                    QStringLiteral("AI 助手：意图 JSON 不可解析，回退离线规则：%1")
-                        .arg(out.left(120)));
-                finishWithRules(ctx, utterance);
+                    QStringLiteral("AI 助手：意图 JSON 不可解析，重试一次：%1").arg(out.left(120)));
+                resolveAsync(ctx, utterance);
+            } else {
+                Logger::instance().warn(QStringLiteral("AI 助手：意图 JSON 两次不可解析"));
+                m_busy = false;
+                emit failed(QStringLiteral("模型输出格式异常，请重试或换个说法"));
             }
         },
-        [this, gen, ctx, utterance](const QString &err) {
+        [this, gen, utterance](const QString &err) {
             if (gen != m_generation.load())
                 return;
             m_reply = nullptr;
+            // 断网/网络失败/超时不再回退本地规则（2026-11-15 用户定案：agent 不考虑
+            // 断网使用）——明确报错，可行动指引
             Logger::instance().warn(
-                QStringLiteral("AI 助手：云端意图解析失败（%1），回退离线规则").arg(err));
-            finishWithRules(ctx, utterance);
+                QStringLiteral("AI 助手：云端意图解析失败（%1），如实报错").arg(err));
+            m_busy = false;
+            emit failed(QStringLiteral("%1。请检查网络与 设置 → 在线 API 的 Key")
+                                   .arg(err));
         });
-    if (!m_reply) { // 请求未发出（配置异常等）——立即回退，绝不让对话悬着
-        finishWithRules(ctx, utterance);
+    if (!m_reply) { // 请求未发出（配置异常等）——立即报错，绝不让对话悬着
+        m_busy = false;
+        emit failed(QStringLiteral("在线请求未能发出，请检查网络与 API 配置"));
     }
 }
 

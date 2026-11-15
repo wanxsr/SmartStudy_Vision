@@ -1,8 +1,11 @@
 // ===== 知识助手意图引擎：把用户的一句自然语言解析成一个可执行指令 =====
 //        云端（glm-4-flash-250414，非流式低温）输出严格 JSON {"action","params","reply"}；
-//        断网 / 未配 Key / 输出不可解析时自动回退 AgentRules::matchRule 本地规则，
-//        保证比赛离线演示不掉线。本类只做"听懂"不做执行——执行由主窗口按 action
-//        分发到任务队列 / QaAgent / 播放器（与既有知识功能同一套入口）。
+//        0ms 本地规则快路径只承担"高频指令免云端往返"的提速（非断网兜底）——
+//        云端失败/超时如实报错（failed 信号），JSON 不可解析纠偏重试一次，仍失败报错
+//        （2026-11-15 用户定案：agent 不考虑断网使用）。无 Key 时本地可执行指令
+//        （开关/跳转/搜索等）照跑，含糊表达归 chat 由主窗口展示能力清单引导补 Key。
+//        本类只做"听懂"不做执行——执行由主窗口按 action 分发到任务队列 / QaAgent /
+//        播放器（与既有知识功能同一套入口）。
 #ifndef KNOWLEDGEAGENT_H
 #define KNOWLEDGEAGENT_H
 
@@ -14,7 +17,9 @@
 
 class QNetworkReply;
 
-// 供意图引擎感知的现场状态（主窗口收集；云端提示词与本地规则共用）
+// 供意图引擎感知的现场状态（主窗口收集；云端提示词与本地规则共用）。
+// 双层架构（2026-11-13）：卡片/知识点/导图计数撤除——知识容器收敛为 documents，
+// 上下文改为面向源（视频转写 + 文献库）。
 struct AgentContext
 {
     QString videoName;   // 当前视频文件名（空 = 未打开视频）
@@ -23,18 +28,20 @@ struct AgentContext
     int cueCount = 0;         // 字幕条数
     bool subtitlesComplete = false; // 识别+优化完毕（SubtitleStore::isComplete）
     bool hasSummary = false;
-    int cardCount = 0;
-    int pointCount = 0;
     int clipCount = 0;
-    bool hasMindMap = false;
+    int literatureCount = 0;      // 当前视频关联的文献数
+    bool hasKnowledgeDoc = false; // 是否已有整篇知识文档（generate_doc 产物）
+    QString activeLayer;          // "video" | "literature"（活动工作区；材料路由硬约束）
+    QString openPaperPath;        // 文献层当前打开文献（空=未打开）
+    int openPaperPage = 0;        // 当前阅读页（1-based）
 };
 
 // 解析出的一个可执行指令（全部字段对 action 可选；主窗口按 action 取用）
 struct AgentCommand
 {
-    QString action;   // summary / knowledge_points / cards / mindmap / terms_graph /
+    QString action;   // summary / mindmap / terms_graph /
                       // ai_clips / ask / search / seek / subtitle / open_knowledge /
-                      // generate_doc / maintain / chat / unknown
+                      // generate_doc / chat / find_papers / compare_papers / unknown
     QString reply;    // 给用户的一句话回执（云端生成；离线时可为空，由主窗口组织）
     QString question; // ask：问题原话
     QString keyword;  // search：搜索词
@@ -122,6 +129,7 @@ private:
     QString m_lastAction;       // 上一条指令（离线"再生成一次"延续用）
     bool m_busy = false;
     std::atomic<int> m_generation{0};
+    int m_parseRetry = 0; // JSON 不可解析的纠偏重试计数（云端语义优先，不回退本地）
     QNetworkReply *m_reply = nullptr;
 };
 
