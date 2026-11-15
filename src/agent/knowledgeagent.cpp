@@ -30,7 +30,17 @@ const QSet<QString> &knownActions()
         QStringLiteral("chat"),         QStringLiteral("find_papers"),
         QStringLiteral("compare_papers"),
         QStringLiteral("paper_summarize"), QStringLiteral("paper_translate"),
-        QStringLiteral("paper_plot") // 绘图脚本生成+执行（2026-11-14 赛题通道）
+        QStringLiteral("paper_plot"), // 绘图脚本生成+执行（2026-11-14 赛题通道）
+        // ---- 2026-11-15 "agent 的手"：按钮能力对话化（不再以控件为先）----
+        QStringLiteral("translate_subtitles"), // 翻译字幕（双语）
+        QStringLiteral("toggle_denoise"),      // 降噪开关
+        QStringLiteral("toggle_enhance"),      // 画质增强开关
+        QStringLiteral("export_video"),        // 导出视频（打开导出对话框）
+        QStringLiteral("add_clip"),            // 添加标签（手动断点）
+        QStringLiteral("detect_clips"),        // 检测标签（关键词断点检测）
+        QStringLiteral("review_papers"),       // 多篇综述（文献域）
+        QStringLiteral("add_papers"),          // 添加文献 PDF
+        QStringLiteral("open_video")           // 打开视频（最近/课程列表匹配）
     };
     return set;
 }
@@ -189,6 +199,24 @@ QString agentActionName(const QString &action)
         return QStringLiteral("文献对比");
     if (action == QLatin1String("paper_plot"))
         return QStringLiteral("绘图脚本生成");
+    if (action == QLatin1String("translate_subtitles"))
+        return QStringLiteral("字幕翻译（双语）");
+    if (action == QLatin1String("toggle_denoise"))
+        return QStringLiteral("降噪开关");
+    if (action == QLatin1String("toggle_enhance"))
+        return QStringLiteral("画质增强开关");
+    if (action == QLatin1String("export_video"))
+        return QStringLiteral("导出视频");
+    if (action == QLatin1String("add_clip"))
+        return QStringLiteral("添加标签");
+    if (action == QLatin1String("detect_clips"))
+        return QStringLiteral("检测标签");
+    if (action == QLatin1String("review_papers"))
+        return QStringLiteral("多篇综述");
+    if (action == QLatin1String("add_papers"))
+        return QStringLiteral("添加文献");
+    if (action == QLatin1String("open_video"))
+        return QStringLiteral("打开视频");
     if (action == QLatin1String("seek"))
         return QStringLiteral("跳转播放");
     if (action == QLatin1String("subtitle"))
@@ -202,12 +230,15 @@ QString agentActionName(const QString &action)
 
 bool agentActionNeedsVideo(const QString &action)
 {
-    // 文献域动作：联网/读文献解析数据，不依赖当前视频（执行侧自查文献已打开）
+    // 不依赖当前视频的域：文献域（联网/读解析数据，执行侧自查文献已打开）+
+    // 全局域（添加文献/打开视频/多篇综述——综述材料来自文献库，执行侧自查篇目）
     static const QSet<QString> kNoVideo = {
         QStringLiteral("chat"), QStringLiteral("unknown"),
         QStringLiteral("find_papers"), QStringLiteral("compare_papers"),
         QStringLiteral("paper_summarize"), QStringLiteral("paper_translate"),
-        QStringLiteral("paper_plot")
+        QStringLiteral("paper_plot"),
+        QStringLiteral("review_papers"), QStringLiteral("add_papers"),
+        QStringLiteral("open_video")
     };
     return !kNoVideo.contains(action);
 }
@@ -425,6 +456,76 @@ AgentCommand matchRule(const QString &utterance, const QString &lastAction)
             || mentionsPaper(low))) {
         cmd.action = QStringLiteral("paper_plot");
         cmd.keyword = s; // 绘图需求原话（提示词做需求理解）
+        return cmd;
+    }
+    // ---- "agent 的手"（2026-11-15 按钮能力对话化；顺序敏感处先于宽词分支）----
+    // 字幕翻译（先于文献翻译分支：paper_translate 要求 mentionsPaper 语境）
+    if (low.contains(QStringLiteral("翻译")) && low.contains(QStringLiteral("字幕"))) {
+        cmd.action = QStringLiteral("translate_subtitles");
+        return cmd;
+    }
+    // 多篇综述（文献域；先于"总结"分支——"做个综述"含综述词不含总结词，无冲突，早判更稳）
+    if (low.contains(QStringLiteral("综述")) && !mentionsPaper(low)) {
+        cmd.action = QStringLiteral("review_papers");
+        cmd.keyword = s; // 用户点名的篇名原文（dispatch 模糊匹配文献库）
+        return cmd;
+    }
+    // 添加文献 PDF（"导入文献/添加论文"——先于"论文"相关宽分支）
+    if ((low.contains(QStringLiteral("添加")) || low.contains(QStringLiteral("导入")))
+        && (low.contains(QStringLiteral("文献")) || low.contains(QStringLiteral("论文 pdf"))
+            || low.contains(QStringLiteral("论文pdf")))) {
+        cmd.action = QStringLiteral("add_papers");
+        return cmd;
+    }
+    // 打开视频（"打开 xx 视频/继续看 xx"——先于通用 seek）
+    if (low.contains(QStringLiteral("视频"))
+        && (low.contains(QStringLiteral("打开")) || low.contains(QStringLiteral("继续看"))
+            || low.contains(QStringLiteral("看那个")) || low.contains(QStringLiteral("播放那个")))) {
+        cmd.action = QStringLiteral("open_video");
+        cmd.keyword = s;
+        return cmd;
+    }
+    // 添加标签（手动断点；先于"标签"→ai_clips 宽分支：明确"添加/打个"是手动）
+    if (low.contains(QStringLiteral("标签"))
+        && (low.contains(QStringLiteral("添加")) || low.contains(QStringLiteral("打个"))
+            || low.contains(QStringLiteral("加个")) || low.contains(QStringLiteral("标记")))) {
+        cmd.action = QStringLiteral("add_clip");
+        cmd.guidance = extractGuidance(s);
+        return cmd;
+    }
+    // 检测标签/断点（整片检测；先于"标签/断点"→ai_clips 宽分支：明确"检测"是批量）
+    if (low.contains(QStringLiteral("标签")) && low.contains(QStringLiteral("检测"))) {
+        cmd.action = QStringLiteral("detect_clips");
+        cmd.guidance = extractGuidance(s);
+        return cmd;
+    }
+    if (low.contains(QStringLiteral("断点")) && low.contains(QStringLiteral("检测"))) {
+        cmd.action = QStringLiteral("detect_clips");
+        cmd.guidance = extractGuidance(s);
+        return cmd;
+    }
+    // 降噪 / 画质增强开关
+    if (low.contains(QStringLiteral("降噪"))) {
+        cmd.action = QStringLiteral("toggle_denoise");
+        cmd.view = low.contains(QStringLiteral("打开")) || low.contains(QStringLiteral("开启"))
+                       ? QStringLiteral("on")
+                       : low.contains(QStringLiteral("关闭")) || low.contains(QStringLiteral("关掉"))
+                             ? QStringLiteral("off")
+                             : QString(); // 空=切换
+        return cmd;
+    }
+    if (low.contains(QStringLiteral("画质增强")) || low.contains(QStringLiteral("增强画质"))) {
+        cmd.action = QStringLiteral("toggle_enhance");
+        cmd.view = low.contains(QStringLiteral("打开")) || low.contains(QStringLiteral("开启"))
+                       ? QStringLiteral("on")
+                       : low.contains(QStringLiteral("关闭")) || low.contains(QStringLiteral("关掉"))
+                             ? QStringLiteral("off")
+                             : QString();
+        return cmd;
+    }
+    // 导出视频
+    if (low.contains(QStringLiteral("导出"))) {
+        cmd.action = QStringLiteral("export_video");
         return cmd;
     }
     // ---- 内容总结 ----
@@ -751,6 +852,27 @@ QString KnowledgeAgent::buildPrompt(const AgentContext &ctx, const QString &utte
                "- paper_plot：根据正在阅读的文献中的数据/表格生成 Python 绘图脚本并实际执行出图；"
                "用户在文献层说「把 Table 2 画成柱状图/画个 BLEU 对比折线图/绘图/画图」时用；"
                "params.requirement=用户的绘图需求原话\n"
+               "- translate_subtitles：把当前视频的整片字幕翻译成目标语言（双语字幕，译文写进"
+               "「译文」列，播放时原声+译文双行）；用户说「翻译字幕/把字幕翻译成英文/做成双语"
+               "字幕」时用（params 省略；目标语言取设置）\n"
+               "- toggle_denoise：开/关音频降噪；params.on=目标态（true=开 false=关，省略=切换）；"
+               "用户说「打开降噪/关掉降噪/降噪一下」时用\n"
+               "- toggle_enhance：开/关画质增强；params.on 同上；用户说「打开画质增强/关掉增强」时用\n"
+               "- export_video：打开导出视频对话框（烧录字幕/降噪/画质等选项在框内确认）；"
+               "用户说「导出视频/把这个视频导出」时用（params 省略）\n"
+               "- add_clip：在当前播放时刻添加一个标签（手动断点，进度条出现标记）；"
+               "params.note=用户附的一句话说明（如「这里讲错了」）；用户说「添加标签/打个标签/"
+               "标记一下这」时用\n"
+               "- detect_clips：对整片字幕做关键词标签检测（段落断点，可反复执行）；"
+               "params.guidance=用户指定的关键词（无则省略=段落空档切分）；用户说「检测标签/"
+               "检测断点」时用\n"
+               "- review_papers：对已入库的多篇文献生成跨篇对比矩阵+综述；params.papers=用户点名的"
+               "篇名（逗号分隔，模糊匹配文献库，2~8 篇）；用户说「综述这几篇/把 A 和 B 做个综述」"
+               "时用\n"
+               "- add_papers：打开文件选择导入文献 PDF（自动解析入库）；用户说「添加文献/"
+               "导入几篇论文 PDF」时用（params 省略）\n"
+               "- open_video：打开一个视频；params.name=视频名片段（模糊匹配课程列表；省略=打开"
+               "最近播放的第一个）；用户说「打开 xx 那个视频/继续看 xx」时用\n"
                "- seek：跳转/快进/倒退播放；params.time=目标时间或进退量（\"HH:MM:SS\"/\"MM:SS\"/"
                "\"N分N秒\"；「快进30秒」给 30秒，「回到开头/跳到片尾」给 开头/结尾）\n"
                "- subtitle：识别字幕（仅当用户目标需要字幕而字幕缺失/未识别，或用户明确要求识别）\n"

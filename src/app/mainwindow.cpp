@@ -3162,14 +3162,16 @@ void MainWindow::handleLibraryRegenerate(const QString &type, const QString &sou
 QString MainWindow::assistantCapabilityHtml() const
 {
     QString html = QStringLiteral(
-        "我是你的 AI 知识助手，可以帮你：<br>"
+        "我是你的 AI 知识助手——我的能力就是你的「手」，直接说话即可：<br>"
         "· <b>生成文档</b>：内容总结 / 知识卡片 / 知识点 / 思维导图 / 自测题 / 关键画面"
         "（全部自动存入知识库）<br>"
-        "· <b>答疑</b>：就视频与文献内容提问，回答带可点击的时间/页码引用<br>"
-        "· <b>文献</b>：联网查文献（如「查一下 transformer 相关论文」）、对比论文哪个更精良、"
-        "结果可一键下载 PDF 入文献层<br>"
-        "· <b>检索与跳转</b>：搜索字幕（如「搜一下 二叉树」）、跳转播放（如「跳到 12:30」）<br>"
-        "· <b>整理</b>：AI 自动标签（可指定关注点）、打开知识库/思维导图");
+        "· <b>答疑与检索</b>：就视频与文献内容提问（带可点击时间/页码引用）、搜索字幕、跳转播放<br>"
+        "· <b>字幕操作</b>：「生成字幕」「把字幕翻译成英文（双语）」「搜一下 二叉树」<br>"
+        "· <b>播放器操作</b>：「打开/关闭降噪」「打开画质增强」「导出视频」「添加标签（可带说明）」"
+        "「检测标签（可给关键词）」<br>"
+        "· <b>文献</b>：联网查文献、对比论文、绘图（「把 Table 2 画成柱状图」）、多篇综述、"
+        "添加文献 PDF、速读/翻译/深读<br>"
+        "· <b>导航</b>：「打开 xx 那个视频」「打开知识库/思维导图」<br>");
     if (aiClipAvailable())
         html += QStringLiteral("<br><br>试试直接说，例如：「帮我生成这节课的复习导图」");
     else
@@ -3321,6 +3323,139 @@ void MainWindow::dispatchAssistantCommand(const AgentCommand &cmd)
         if (requirement.trimmed().isEmpty())
             requirement = cmd.params.value(QStringLiteral("requirement")).toString();
         dispatchPaperPlot(requirement);
+        return;
+    }
+    // ---- "agent 的手"（2026-11-15 按钮能力对话化）----
+    if (action == QLatin1String("translate_subtitles")) {
+        const QString path = m_playerWidget->currentFilePath();
+        if (SubtitleStore::instance().cues(path).isEmpty()) {
+            reply(QStringLiteral("这个视频还没有字幕，先说「生成字幕」，识别完成后我再翻译。"));
+            return;
+        }
+        if (!SubtitleTranslator::available()) {
+            reply(QStringLiteral("翻译不可用：请先在 设置 → 在线 API 填入 API Key。"));
+            return;
+        }
+        translateSubtitles({ path });
+        reply(QStringLiteral("已加入「翻译字幕」任务（目标语言取 设置 → 通用），"
+                            "完成后播放时原声+译文双行显示。"));
+        return;
+    }
+    if (action == QLatin1String("toggle_denoise") || action == QLatin1String("toggle_enhance")) {
+        // 注意：局部 action(=cmd.action) 遮蔽成员函数，经 this-> 取注册动作
+        QAction *act =
+            this->action(action == QLatin1String("toggle_denoise")
+                             ? QStringLiteral("toggle.denoise")
+                             : QStringLiteral("toggle.enhance"));
+        const QString want = cmd.view.isEmpty() ? cmd.params.value("on").toString() : cmd.view;
+        if (want == QStringLiteral("on") || want == QStringLiteral("true"))
+            act->setChecked(true);
+        else if (want == QStringLiteral("off") || want == QStringLiteral("false"))
+            act->setChecked(false);
+        else
+            act->setChecked(!act->isChecked()); // 未指明 → 切换
+        reply(QStringLiteral("%1已%2。")
+                  .arg(action == QLatin1String("toggle_denoise") ? QStringLiteral("音频降噪")
+                                                                 : QStringLiteral("画质增强"),
+                       act->isChecked() ? QStringLiteral("开启") : QStringLiteral("关闭")));
+        return;
+    }
+    if (action == QLatin1String("export_video")) {
+        if (m_playerWidget->currentFilePath().isEmpty()) {
+            reply(QStringLiteral("请先打开一个视频再导出。"));
+            return;
+        }
+        this->action(QStringLiteral("file.export"))->trigger(); // 导出对话框（选项在框内确认）
+        reply(QStringLiteral("已打开导出对话框：烧录字幕/降噪/画质等选项在框内确认后开始。"));
+        return;
+    }
+    if (action == QLatin1String("add_clip")) {
+        addManualClip(); // 当前播放时刻手动断点（B 键等效）
+        const QString note = cmd.guidance.isEmpty()
+                                 ? cmd.params.value(QStringLiteral("note")).toString()
+                                 : cmd.guidance;
+        reply(note.isEmpty() ? QStringLiteral("已在当前播放时刻添加标签，进度条上出现标记。")
+                             : QStringLiteral("已添加标签（说明：%1）。").arg(note));
+        return;
+    }
+    if (action == QLatin1String("detect_clips")) {
+        const QString path = m_playerWidget->currentFilePath();
+        if (path.isEmpty()) {
+            reply(QStringLiteral("请先打开一个视频再检测标签。"));
+            return;
+        }
+        QString guidance = cmd.guidance;
+        if (guidance.trimmed().isEmpty())
+            guidance = cmd.params.value(QStringLiteral("guidance")).toString();
+        runClipKeywords(path, guidance);
+        reply(QStringLiteral("已加入「检测标签」任务（进度见底部任务队列）。"));
+        return;
+    }
+    if (action == QLatin1String("review_papers")) {
+        // 篇名模糊匹配文献库：keyword 原话里含哪几篇名就匹配哪几篇（2~8 篇）
+        const QStringList all = PdfDocStore::instance().allPapers();
+        QString hint = cmd.keyword;
+        if (hint.trimmed().isEmpty())
+            hint = cmd.params.value(QStringLiteral("papers")).toString();
+        QStringList picked;
+        for (const QString &pdf : all) {
+            const QString base = QFileInfo(pdf).completeBaseName();
+            const QStringList tokens = hint.split(
+                QRegularExpression(QStringLiteral("[，,、;；\\s]+")), Qt::SkipEmptyParts);
+            for (const QString &t : tokens) {
+                const QString w = t.trimmed();
+                if (w.size() >= 3 && base.contains(w, Qt::CaseInsensitive)) {
+                    picked << pdf;
+                    break;
+                }
+            }
+        }
+        picked.removeDuplicates();
+        if (picked.size() < 2) {
+            reply(QStringLiteral("按你点名的篇名只匹配到 %1 篇——请说清 2~8 篇的篇名"
+                                 "（例：「把 Attention 和 BERT 做个综述」），"
+                                 "或在文献层按住 Ctrl 多选后点「多篇综述」。")
+                      .arg(picked.size()));
+            return;
+        }
+        dispatchPaperReview(picked.mid(0, 8));
+        reply(QStringLiteral("已开始对 %1 篇文献做跨篇综述，完成后存入知识库。").arg(picked.size()));
+        return;
+    }
+    if (action == QLatin1String("add_papers")) {
+        emit m_paperLibrary->addPapersRequested(); // 打开文件选择 → 自动解析入库
+        reply(QStringLiteral("已打开文件选择：选好 PDF 即自动解析入库（进度见任务队列）。"));
+        return;
+    }
+    if (action == QLatin1String("open_video")) {
+        // 模糊匹配课程列表视频名；无参数=最近播放第一个
+        QString hint = cmd.keyword;
+        if (hint.trimmed().isEmpty())
+            hint = cmd.params.value(QStringLiteral("name")).toString();
+        const QStringList all = m_courseList->paths();
+        QString hit;
+        if (hint.trimmed().isEmpty() && !all.isEmpty())
+            hit = all.first();
+        for (const QString &p : all) {
+            const QString base = QFileInfo(p).completeBaseName();
+            const QStringList tokens = hint.split(
+                QRegularExpression(QStringLiteral("[，,、\\s]+")), Qt::SkipEmptyParts);
+            for (const QString &t : tokens) {
+                if (t.size() >= 2 && base.contains(t, Qt::CaseInsensitive)) {
+                    hit = p;
+                    break;
+                }
+            }
+            if (!hit.isEmpty())
+                break;
+        }
+        if (hit.isEmpty()) {
+            reply(QStringLiteral("没找到匹配的视频——报个名字（例：「打开二叉树那节课」），"
+                                 "或直接在课程列表双击。"));
+            return;
+        }
+        openMediaPath(hit);
+        reply(QStringLiteral("已打开《%1》。").arg(QFileInfo(hit).completeBaseName()));
         return;
     }
     if (action == QLatin1String("terms_graph")) {
