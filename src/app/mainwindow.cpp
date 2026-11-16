@@ -4487,7 +4487,7 @@ void MainWindow::ensureFigureNotes(const QString &pdf, const std::function<void(
         "看不清或不确定处写「（不清晰）」，绝不编造数据。")
         .arg(QFileInfo(pdf).completeBaseName(), pageMarks.join(QStringLiteral("、")));
     LlmUtils::ChatParams vp;
-    vp.maxNewTokens = 2048;
+    vp.maxNewTokens = 1024; // glm-4v-flash 输出上限（2048 实测 HTTP 400——与 pdfocr 同款坑）
     vp.temperature = 0.1;
     QPointer<MainWindow> guard(this);
     const int gen = m_litChatGen;
