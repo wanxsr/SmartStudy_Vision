@@ -246,7 +246,7 @@ PaperLibraryWidget::PaperLibraryWidget(QWidget *parent)
             else if (op == QStringLiteral("translateWhole"))
                 emit translateWholeRequested(pdf);
             else if (op == QStringLiteral("remove"))
-                emit removePaperRequested(pdf);
+                emit removePaperRequested(pdf); // 三表清理（批注/阅读状态/术语表/图表）在主窗口 purge 侧统一做
         }
     });
     connect(m_pageJump, &QSpinBox::valueChanged, this, [this](int v) {

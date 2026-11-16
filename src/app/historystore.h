@@ -90,6 +90,11 @@ public:
                            const QString &note); // 返回 id（失败 -1）
     void removePaperAnnotation(int id);
 
+    // ---- 图表页理解缓存（P1：视觉模型产出的图表描述，深读附加材料；诚实标注"可能失真"）----
+    // pagesJson = [{"page":N,"desc":"…"}, …]（一篇一条记录，整批替换）
+    QString paperFiguresFor(const QString &path) const;
+    void setPaperFigures(const QString &path, const QString &pagesJson);
+
     // ---- 整篇翻译术语表（P1：跨页术语一致性的持久化底座）----
     // glossJson = {"英文术语":"定译中文", …}（首页材料一次生成，整篇翻译逐页注入）
     QString paperGlossaryFor(const QString &path) const;

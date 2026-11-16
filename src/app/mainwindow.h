@@ -182,6 +182,7 @@ private:
     // 云端生成 standalone matplotlib 脚本 → 便携 Python 执行 → 图+脚本展示对话并入知识库。
     // requirement = 用户绘图需求原话（空 = AI 自主选最有价值的图表）
     void dispatchPaperPlot(const QString &requirement);
+    void ensureFigureNotes(const QString &pdf, const std::function<void()> &onReady); // P1 图表页理解
     // 多篇综述（2026-11-14 P0b）：2~8 篇文献单请求跨篇对比矩阵+综述，[论文N] 引用可对照
     void dispatchPaperReview(const QStringList &pdfPaths);
     void handleAssistantUtterance(const QString &text); // 用户提交一句话 → 异步解析

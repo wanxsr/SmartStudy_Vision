@@ -113,6 +113,15 @@ bool HistoryStore::ensureDb()
         Logger::instance().error(QStringLiteral("阅读状态：建表失败：%1").arg(q.lastError().text()));
         ok = false;
     }
+    // 图表页理解缓存（P1）
+    if (ok && !q.exec(QStringLiteral(
+                  "CREATE TABLE IF NOT EXISTS paper_figures("
+                  "path TEXT PRIMARY KEY,"
+                  "pages_json TEXT NOT NULL DEFAULT '[]',"
+                  "updated_at INTEGER NOT NULL DEFAULT 0)"))) {
+        Logger::instance().error(QStringLiteral("图表缓存：建表失败：%1").arg(q.lastError().text()));
+        ok = false;
+    }
     // 整篇翻译术语表（P1）：跨页术语一致性
     if (ok && !q.exec(QStringLiteral(
                   "CREATE TABLE IF NOT EXISTS paper_glossary("
@@ -519,6 +528,35 @@ int HistoryStore::addPaperAnnotation(const QString &path, int page, const QStrin
     if (!q.exec())
         return -1;
     return q.lastInsertId().toInt();
+}
+
+QString HistoryStore::paperFiguresFor(const QString &path) const
+{
+    if (!m_dbOk || path.isEmpty())
+        return QStringLiteral("[]");
+    QSqlQuery q(QSqlDatabase::database(QStringLiteral("history")));
+    q.prepare(QStringLiteral("SELECT pages_json FROM paper_figures WHERE path = ?"));
+    q.addBindValue(path);
+    if (!q.exec() || !q.next())
+        return QStringLiteral("[]");
+    return q.value(0).toString();
+}
+
+void HistoryStore::setPaperFigures(const QString &path, const QString &pagesJson)
+{
+    if (!m_dbOk || path.isEmpty())
+        return;
+    QSqlQuery q(QSqlDatabase::database(QStringLiteral("history")));
+    q.prepare(QStringLiteral(
+        "INSERT INTO paper_figures(path, pages_json, updated_at) VALUES(?, ?, ?) "
+        "ON CONFLICT(path) DO UPDATE SET pages_json=excluded.pages_json, "
+        "updated_at=excluded.updated_at"));
+    q.addBindValue(path);
+    q.addBindValue(pagesJson);
+    q.addBindValue(QDateTime::currentMSecsSinceEpoch());
+    if (!q.exec())
+        Logger::instance().warn(
+            QStringLiteral("图表缓存写入失败：%1").arg(q.lastError().text()));
 }
 
 QString HistoryStore::paperGlossaryFor(const QString &path) const

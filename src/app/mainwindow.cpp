@@ -93,6 +93,10 @@
 #include <QToolButton>
 #include <QJsonArray>
 #include <QJsonDocument>
+#ifdef HAVE_QTPDF
+#include <QPdfDocument>
+#include <QPdfPageNavigator>
+#endif
 #include <QUrl>
 #include <QVBoxLayout>
 
@@ -457,6 +461,13 @@ void MainWindow::setupCentralLayout()
                         QMessageBox::No) != QMessageBox::Yes)
                     return;
                 PdfDocStore::instance().removePdf(pdf);
+                // 路径级附属数据一并清（批注/阅读状态/术语表/图表缓存——审计防残留）
+                for (const HistoryStore::PaperAnnotation &a :
+                     HistoryStore::instance().annotationsFor(pdf))
+                    HistoryStore::instance().removePaperAnnotation(a.id);
+                HistoryStore::instance().removeReading(pdf);
+                HistoryStore::instance().setPaperFigures(pdf, QStringLiteral("[]"));
+                HistoryStore::instance().setPaperGlossary(pdf, QStringLiteral("{}"));
                 Logger::instance().info(QStringLiteral("文献已从库中移除：%1").arg(pdf));
             });
     switchWorkLayer(false);
@@ -4419,6 +4430,112 @@ void MainWindow::finishPaperDoc(const QString &pdfPath, const QString &type,
     }
 }
 
+// 图表页理解（P1，2026-11-16）：扫含 Table/Figure 的页（≤4 页）→ 渲染页图（1000 宽）
+// → 视觉模型一次请求逐页产出"表格转 Markdown/图说明"（≤5 图/请求上限内）→
+// paper_figures 缓存持久化。失败/超时降级为无图表材料继续深读（诚实日志）。
+// 附加材料消费侧必带"可能失真"标注（用户硬约束①）。
+void MainWindow::ensureFigureNotes(const QString &pdf, const std::function<void()> &onReady)
+{
+#ifdef HAVE_QTPDF
+    struct PageCand { int page; QString text; };
+    QVector<PageCand> cand; // {页号, 页文本}
+    for (const PdfPageText &p : PdfDocStore::instance().pagesFor(pdf)) {
+        if (p.text.contains(QStringLiteral("Table ")) || p.text.contains(QStringLiteral("Figure ")))
+            cand.append({ p.page, p.text });
+        if (cand.size() >= 4)
+            break;
+    }
+    if (cand.isEmpty()) {
+        onReady();
+        return;
+    }
+#ifndef HAVE_QTPDF
+    onReady();
+    return;
+#else
+    QPdfDocument doc;
+    if (doc.load(pdf) != QPdfDocument::Error::None) {
+        onReady();
+        return;
+    }
+    const QString dir =
+        QStandardPaths::writableLocation(QStandardPaths::AppDataLocation)
+        + QStringLiteral("/figures/%1")
+              .arg(QString::fromUtf8(
+                  QCryptographicHash::hash(pdf.toUtf8(), QCryptographicHash::Md5).toHex().left(12)));
+    QDir().mkpath(dir);
+    QStringList jpgs, pageMarks;
+    for (const auto &c : cand) {
+        const QSizeF ps = doc.pagePointSize(c.page - 1);
+        const QSize target(1000, qMax(200, int(1000 * ps.height() / qMax<qreal>(ps.width(), 1))));
+        const QImage img = doc.render(c.page - 1, target);
+        const QString jpg = QDir(dir).filePath(QStringLiteral("p%1.jpg").arg(c.page));
+        if (!img.save(jpg, "JPG", 82))
+            continue;
+        jpgs << jpg;
+        pageMarks << QString::number(c.page);
+    }
+    if (jpgs.isEmpty()) {
+        onReady();
+        return;
+    }
+#endif // HAVE_QTPDF
+    const QString prompt = QStringLiteral(
+        "以下是论文《%1》第 %2 页的页图（按此顺序）。请逐页描述其中的表格与图："
+        "表格转成 Markdown 数据（表头+行，数值照抄），图说明类型/坐标轴/趋势。"
+        "每页一段，以「[第N页]」开头（N=对应页号）；只描述图上可见内容，"
+        "看不清或不确定处写「（不清晰）」，绝不编造数据。")
+        .arg(QFileInfo(pdf).completeBaseName(), pageMarks.join(QStringLiteral("、")));
+    LlmUtils::ChatParams vp;
+    vp.maxNewTokens = 2048;
+    vp.temperature = 0.1;
+    QPointer<MainWindow> guard(this);
+    const int gen = m_litChatGen;
+    m_litChatReply = LlmUtils::postVisionChat(
+        prompt, jpgs, vp,
+        [this, guard, gen, pdf, jpgs, onReady](const QString &full) {
+            m_litChatReply = nullptr;
+            for (const QString &j : jpgs)
+                QFile::remove(j); // 页图用完即弃（描述已持久化）
+            if (gen != m_litChatGen || !guard)
+                return;
+            // 解析「[第N页] 描述」行 → pages_json 持久化
+            QJsonArray arr;
+            static const QRegularExpression lineRe(
+                QStringLiteral("\\[第\\s*(\\d{1,4})\\s*页\\]\\s*([^\\n]+)"));
+            auto it = lineRe.globalMatch(full);
+            while (it.hasNext()) {
+                const auto m = it.next();
+                QJsonObject o;
+                o.insert(QStringLiteral("page"), m.captured(1).toInt());
+                o.insert(QStringLiteral("desc"), m.captured(2).trimmed());
+                arr.append(o);
+            }
+            HistoryStore::instance().setPaperFigures(
+                pdf, QString::fromUtf8(QJsonDocument(arr).toJson(QJsonDocument::Compact)));
+            Logger::instance().info(
+                QStringLiteral("图表理解完成：《%1》产出 %2 页描述")
+                    .arg(QFileInfo(pdf).completeBaseName())
+                    .arg(arr.size()));
+            onReady();
+        },
+        [this, guard, gen, pdf, jpgs, onReady](const QString &err) {
+            m_litChatReply = nullptr;
+            for (const QString &j : jpgs)
+                QFile::remove(j);
+            if (gen != m_litChatGen || !guard)
+                return;
+            // 降级：无图表材料继续深读（诚实日志，不打断用户）
+            Logger::instance().warn(
+                QStringLiteral("图表理解失败（降级为纯文本深读）：%1").arg(err));
+            onReady();
+        });
+#else
+    Q_UNUSED(pdf);
+    onReady();
+#endif
+}
+
 // L2 文献层深读问答（双路径路由 + 证据卡，P0a 第 2 块 2026-11-14）：
 //   · 材料路由走 paperDeepMaterial——短文全上下文，长文按问题检索页（诚实注明 N/M 页）；
 //   · 回答正文每条结论句末 [第N页] 锚点；正文之后要求模型附「依据片段」节（逐字引用），
@@ -4455,6 +4572,27 @@ void MainWindow::dispatchPaperAsk(const QString &question)
         if (!p.text.trimmed().isEmpty())
             pageText.insert(p.page, p.text);
 
+    // 图表理解子阶段（P1，2026-11-16）：问题/材料涉及图表且无缓存 → 先视觉理解产出
+    // 图表页附加材料（诚实标注"可能失真"），完成回调重入本函数（这次有缓存直接深读）
+    const QJsonDocument figDoc =
+        QJsonDocument::fromJson(HistoryStore::instance().paperFiguresFor(pdf).toUtf8());
+    const bool hasFigCache = figDoc.array().size() > 0;
+    const bool wantsFigures =
+        !hasFigCache
+        && (material.contains(QStringLiteral("Table ")) || material.contains(QStringLiteral("Figure "))
+            || material.contains(QStringLiteral("图")) || material.contains(QStringLiteral("表")));
+    if (wantsFigures) {
+        ++m_litChatGen;
+        const int genF = m_litChatGen;
+        showStatusMessage(QStringLiteral("正在理解图表页…（视觉模型，可能 10~30 秒）"), 30000);
+        ensureFigureNotes(pdf, [this, genF, pdf, question] {
+            if (genF != m_litChatGen || !m_assistant)
+                return;
+            dispatchPaperAsk(question); // 缓存就绪：正常重入深读
+        });
+        return;
+    }
+
     const QString name = QFileInfo(pdf).completeBaseName();
     ++m_litChatGen;
     const int gen = m_litChatGen;
@@ -4474,6 +4612,24 @@ void MainWindow::dispatchPaperAsk(const QString &question)
     const QString scopeNote = fullContext
                                   ? QStringLiteral("全文材料（按页分段）")
                                   : QStringLiteral("与问题最相关的页材料（按页分段）");
+    // 图表页附加材料（P1，缓存命中时注入）：诚实标注"来自视觉模型识别，可能失真"
+    QString figureBlock;
+    {
+        const QJsonDocument fd =
+            QJsonDocument::fromJson(HistoryStore::instance().paperFiguresFor(pdf).toUtf8());
+        if (fd.array().size() > 0) {
+            figureBlock +=
+                QStringLiteral("【图表页附加材料｜来自视觉模型识别，可能失真——"
+                               "涉及图表的结论请优先核对文字材料】\n");
+            for (const QJsonValue &v : fd.array()) {
+                const QJsonObject o = v.toObject();
+                figureBlock += QStringLiteral("[第%1页] %2\n")
+                                   .arg(o.value(QStringLiteral("page")).toInt())
+                                   .arg(o.value(QStringLiteral("desc")).toString());
+            }
+            figureBlock += QLatin1Char('\n');
+        }
+    }
     // 跨会话记忆注入（P0a-3："记得我、能累积"）：上次读到页 + 最近问题摘要进提示词
     const HistoryStore::PaperReading rd = HistoryStore::instance().readingFor(pdf);
     QString memoryBlock;
@@ -4499,8 +4655,8 @@ void MainWindow::dispatchPaperAsk(const QString &question)
         "依据片段：\n"
         "• [第N页] \"不超过 60 字的逐字引用\"\n"
         "（2~5 条；引用必须逐字抄自材料原文，不得改写或概括；材料不足时本节输出：依据片段：（材料未提供））\n\n"
-        "%3%4\n\n用户问题：%5")
-        .arg(name, scopeNote, memoryBlock, material, question);
+        "%3%4%5\n\n用户问题：%6")
+        .arg(name, scopeNote, memoryBlock, figureBlock + material, question);
     const int promptChars = prompt.size();
     m_litChatReply = LlmUtils::postChat(
         prompt, params,
