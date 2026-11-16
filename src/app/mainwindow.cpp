@@ -4546,6 +4546,9 @@ void MainWindow::dispatchPaperAsk(const QString &question)
     const QString pdf = requireOpenPaper();
     if (pdf.isEmpty())
         return;
+    // 防御：目前仅经意图链进入（助手必已开），但 beginAgentMessage 不容空实例
+    if (!m_assistant)
+        openAssistant();
     if (!aiClipAvailable()) {
         if (m_assistant) {
             m_assistant->appendSystemMessage(QStringLiteral("文献深读需要在线 API Key（设置 → 在线 API）。"));
@@ -4733,6 +4736,9 @@ void MainWindow::dispatchPaperSummarize()
         showStatusMessage(QStringLiteral("已有文献任务在跑，请稍候。"), 4000);
         return;
     }
+    // 同 dispatchPaperTranslate：窗未开过先建并弹出（beginAgentMessage 需要非空实例）
+    if (!m_assistant)
+        openAssistant();
     ensureLitFinder();
     const QString name = QFileInfo(pdf).completeBaseName();
     const int gen = ++m_litChatGen;
@@ -4780,6 +4786,9 @@ void MainWindow::dispatchPaperPlot(const QString &requirement)
     const QString pdf = requireOpenPaper();
     if (pdf.isEmpty())
         return;
+    // 防御：beginAgentMessage 不容空实例（同 dispatchPaperAsk）
+    if (!m_assistant)
+        openAssistant();
     if (!aiClipAvailable()) {
         if (m_assistant)
             m_assistant->appendSystemMessage(QStringLiteral("绘图生成需要在线 API Key（设置 → 在线 API）。"));
@@ -4950,7 +4959,11 @@ void MainWindow::dispatchPaperPlot(const QString &requirement)
 // （每条结论可回溯到具体篇目），材料全部来自解析页文本（同输入同输出）。
 void MainWindow::dispatchPaperReview(const QStringList &pdfPaths)
 {
-    if (!m_assistant || !aiClipAvailable()) {
+    // 结果渲染在助手对话里：窗未开过先建并弹出（原来 !m_assistant 与缺 Key 混在一个
+    // 提示里，从文献库右键触发时会误报「需要 API Key」且什么都不做）
+    if (!m_assistant)
+        openAssistant();
+    if (!aiClipAvailable()) {
         showStatusMessage(QStringLiteral("多篇综述需要在线 API Key（设置 → 在线 API）"), 5000);
         return;
     }
@@ -5070,6 +5083,10 @@ void MainWindow::dispatchPaperTranslate()
                           6000);
         return;
     }
+    // 进度/流式/成稿都渲染在助手对话里：窗从未打开过则先建并弹出（m_assistant 就绪，
+    // 否则 beginAgentMessage 空指针崩溃——2026-11-16 实锤 0xc0000005 崩溃根因）
+    if (!m_assistant)
+        openAssistant();
     ensureLitFinder();
     const QString name = QFileInfo(pdf).completeBaseName();
     const int gen = ++m_litChatGen;
