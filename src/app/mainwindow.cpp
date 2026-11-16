@@ -184,7 +184,7 @@ MainWindow::MainWindow(QWidget *parent)
 
     setupCentralLayout();
     buildMenus();
-    buildSideBar();
+    buildToolBar();
     buildStatusBar();
     wireActions();
     wireCourseSignals();
@@ -285,17 +285,9 @@ void MainWindow::setupCentralLayout()
     outerLay->setContentsMargins(0, 0, 0, 0);
     outerLay->setSpacing(0);
 
-    // ---- GPT 骨架（阶段1，2026-11-16）：左侧栏（层切换+导航+任务徽标）居左常驻，
-    //      双工具栏退役（27 手已对话化，按钮无存在必要）——主区跨全宽 ----
-    auto *bodyLay = new QHBoxLayout;
-    bodyLay->setContentsMargins(0, 0, 0, 0);
-    bodyLay->setSpacing(0);
-    buildSideBar();
-    bodyLay->addWidget(m_sideBar);
-    outerLay->addLayout(bodyLay, 1);
-
+    // 层选择器已并入工具栏行首（buildToolBar，2026-11-14 排版定案）——此处不再有独立切换条
     m_layerStack = new QStackedWidget(central);
-    bodyLay->addWidget(m_layerStack, 1);
+    outerLay->addWidget(m_layerStack, 1);
 
     auto *videoLayerPage = new QWidget(m_layerStack);
     auto *rootLayout = new QHBoxLayout(videoLayerPage); // 水平：视频列(拉伸) + 右栏(固定贴合宽)
@@ -703,12 +695,6 @@ void MainWindow::buildMenus()
     // 注：原「知识中心」菜单项已删——知识五视图并入「AI 助手」窗口（2026-10-07 用户定案取代）
     registerAction(QStringLiteral("tool.assistant"),
                    toolMenu->addAction(QStringLiteral("知识助手")));
-    // Ctrl+K 命令面板（GPT 骨架阶段1b）：助手浮窗前置聚焦——意图引擎 27 手一句话触发
-    {
-        QAction *ck = registerAction(QStringLiteral("tool.palette"),
-                                     toolMenu->addAction(QStringLiteral("命令面板（Ctrl+K）")));
-        ck->setShortcut(QKeySequence(QStringLiteral("Ctrl+K")));
-    }
     registerAction(QStringLiteral("tool.library"),
                    toolMenu->addAction(QStringLiteral("知识库")));
     // 右栏显示/隐藏：与右缘细条同一条管线（toggleRightPanel）；勾选态由其双向同步。
@@ -755,104 +741,164 @@ void MainWindow::buildMenus()
     registerAction(QStringLiteral("help.about"), aboutAct);
 }
 
-void MainWindow::buildSideBar()
+void MainWindow::buildToolBar()
 {
-    // GPT 骨架左侧栏（阶段1，2026-11-16）：层切换（顶部胶囊）+ 导航按钮 + 底部工具，
-    // 双工具栏退役——27 只手已对话化（按钮能力全部可说），Ctrl+K 命令面板兜底。
-    // 栏可折叠（«/»），折叠后主区全宽（视频/文献吃满）。
-    m_sideBar = new QWidget(centralWidget());
-    m_sideBar->setObjectName(QStringLiteral("sideBar"));
-    m_sideBar->setFixedWidth(172);
-    auto *lay = new QVBoxLayout(m_sideBar);
-    lay->setContentsMargins(8, 8, 8, 8);
-    lay->setSpacing(6);
+    // 双层工具栏（类 Web：工具项随层切换整体替换，位置稳定不跳）：
+    //   行首层选择器（▶视频层/📄文献层，当前层高亮）+ 层域工具 + 行尾公共区。
+    //   ▶视频层工具栏 = 视频域专属（打开/画质/降噪/标签/导出）
+    //   📄文献层工具栏 = 文献域专属（添加PDF/联网检索/速读笔记/翻译本页）
+    //   公共区（知识助手/知识库）两条都带——跨层能力。
+    //   层选择器并入行首（2026-11-14 排版定案）：层与工具的从属关系一眼可见，
+    //   原工具栏下方独立切换条取消（省一行竖向空间）。
+    auto makeBar = [this](const QString &title, const QString &objectName) {
+        auto *bar = addToolBar(title);
+        bar->setObjectName(objectName);
+        bar->setMovable(false);
+        return bar;
+    };
+    m_videoToolBar = makeBar(QStringLiteral("视频工具栏"), QStringLiteral("videoToolBar"));
+    m_litToolBar = makeBar(QStringLiteral("文献工具栏"), QStringLiteral("litToolBar"));
 
-    // ---- 层切换胶囊（自工具栏行首迁入，样式沿用）----
-    auto *seg = new QWidget(m_sideBar);
-    seg->setObjectName(QStringLiteral("layerSeg"));
-    seg->setStyleSheet(QStringLiteral("#layerSeg { background: transparent; }"));
-    auto *segLay = new QHBoxLayout(seg);
-    segLay->setContentsMargins(0, 0, 0, 0);
-    segLay->setSpacing(0);
-    const QString segStyle = QStringLiteral(
-        "QToolButton { border:1px solid #3F3F3F; padding:5px 10px;"
-        " color:#9E9E9E; background:transparent; font-weight:500; }"
-        "QToolButton:hover:!checked { color:#DADADA; background:#3C3F45; }"
-        "QToolButton:checked { color:#FFD98A; background:rgba(230,180,90,16%);"
-        " border-color:#B98E4A; font-weight:600; }");
-    auto *videoBtn = new QToolButton(seg);
-    auto *litBtn = new QToolButton(seg);
-    for (auto *btn : std::initializer_list<QToolButton *>{ videoBtn, litBtn }) {
-        btn->setCheckable(true);
-        btn->setToolButtonStyle(Qt::ToolButtonTextOnly);
-        btn->setStyleSheet(segStyle);
-        btn->setMinimumSize(74, 30);
-    }
-    videoBtn->setStyleSheet(segStyle + QStringLiteral(
-        "QToolButton { border-right:none; border-radius:4px 0 0 4px; }"));
-    litBtn->setStyleSheet(segStyle + QStringLiteral(
-        "QToolButton { border-left:none; border-radius:0 4px 4px 0; }"));
-    videoBtn->setText(QStringLiteral("▶ 视频"));
-    litBtn->setText(QStringLiteral("📄 文献"));
-    videoBtn->setToolTip(QStringLiteral("切换到视频层（播放/识别/标注/导出）"));
-    litBtn->setToolTip(QStringLiteral("切换到文献层（文献库/深读/速读/翻译）"));
-    connect(videoBtn, &QToolButton::clicked, this, [this] { switchWorkLayer(false); });
-    connect(litBtn, &QToolButton::clicked, this, [this] { switchWorkLayer(true); });
-    segLay->addWidget(videoBtn);
-    segLay->addWidget(litBtn);
-    lay->addWidget(seg);
-    m_layerSwitchPairs.append(qMakePair(videoBtn, litBtn));
+    // ---- 行首层选择器：胶囊分段控件（两钮贴合、左圆右圆、选中金底），
+    //      两条栏各一对，状态双向同步（switchWorkLayer 统一回写）----
+    auto makeLayerSwitch = [this](QToolBar *bar) {
+        // 容器聚拢 spacing=0，两钮贴合成一体（QToolBar spacing 6px 会拆散它们）
+        auto *seg = new QWidget(bar);
+        seg->setObjectName(QStringLiteral("layerSeg")); // 收窄选择器作用域（R5 UI 审读）
+        seg->setStyleSheet(QStringLiteral("#layerSeg { background: transparent; }"));
+        auto *segLay = new QHBoxLayout(seg);
+        segLay->setContentsMargins(0, 0, 0, 0);
+        segLay->setSpacing(0);
+        const QString style = QStringLiteral(
+            "QToolButton { border:1px solid #3F3F3F; padding:3px 14px;"
+            " color:#9E9E9E; background:transparent; font-weight:500; }"
+            "QToolButton:hover:!checked { color:#DADADA; background:#3C3F45; }"
+            "QToolButton:checked { color:#FFD98A; background:rgba(230,180,90,16%);"
+            " border-color:#B98E4A; font-weight:600; }");
+        auto *videoBtn = new QToolButton(seg);
+        auto *litBtn = new QToolButton(seg);
+        for (auto *btn : std::initializer_list<QToolButton *>{ videoBtn, litBtn }) {
+            btn->setCheckable(true);
+            btn->setToolButtonStyle(Qt::ToolButtonTextOnly);
+            btn->setMinimumSize(88, 30); // 与同行工具按钮 30px 基线对齐（UI 规整）
+            btn->setStyleSheet(style);
+        }
+        videoBtn->setStyleSheet(style + QStringLiteral(
+            "QToolButton { border-right:none; border-radius:4px 0 0 4px; }"
+            "QToolButton:checked { border-radius:4px 0 0 4px; }"));
+        litBtn->setStyleSheet(style + QStringLiteral(
+            "QToolButton { border-left:none; border-radius:0 4px 4px 0; }"
+            "QToolButton:checked { border-radius:0 4px 4px 0; }"));
+        videoBtn->setText(QStringLiteral("▶ 视频层"));
+        litBtn->setText(QStringLiteral("📄 文献层"));
+        videoBtn->setToolTip(QStringLiteral("切换到视频层（播放/识别/标注/导出）"));
+        litBtn->setToolTip(QStringLiteral("切换到文献层（文献库/深读/速读/翻译）"));
+        connect(videoBtn, &QToolButton::clicked, this, [this] { switchWorkLayer(false); });
+        connect(litBtn, &QToolButton::clicked, this, [this] { switchWorkLayer(true); });
+        segLay->addWidget(videoBtn);
+        segLay->addWidget(litBtn);
+        bar->addWidget(seg);
+        bar->addSeparator();
+        m_layerSwitchPairs.append(qMakePair(videoBtn, litBtn));
+    };
+    makeLayerSwitch(m_videoToolBar);
+    makeLayerSwitch(m_litToolBar);
 
-    // ---- 导航区（原双工具栏+菜单高频项收拢，图标+文字竖排）----
-    auto navBtn = [this, lay](const QString &text, const QString &tip,
-                              std::function<void()> onClick) {
-        auto *btn = new QToolButton(m_sideBar);
+    auto textButton = [this](QToolBar *bar, const QString &text, const QString &tip,
+                             std::function<void()> onClick) {
+        auto *btn = new QToolButton(bar);
         btn->setText(text);
         btn->setToolTip(tip);
+        btn->setMinimumSize(80, 30);
         btn->setToolButtonStyle(Qt::ToolButtonTextOnly);
-        btn->setMinimumSize(0, 30);
-        btn->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
         connect(btn, &QToolButton::clicked, this, onClick);
-        lay->addWidget(btn);
+        bar->addWidget(btn);
         return btn;
     };
-    navBtn(QStringLiteral("📂 打开/导入视频"),
-           QStringLiteral("打开本地视频或批量导入到课程列表"),
-           [this] { action(QStringLiteral("file.open"))->trigger(); });
-    navBtn(QStringLiteral("🌐 联网检索文献"),
-           QStringLiteral("打开 AI 助手检索 arXiv / Semantic Scholar 文献"),
-           [this] { emit m_paperLibrary->webSearchRequested(); });
-    navBtn(QStringLiteral("➕ 添加文献 PDF"),
-           QStringLiteral("导入文献到全局文献库（自动解析入库）"),
-           [this] { emit m_paperLibrary->addPapersRequested(); });
-    navBtn(QStringLiteral("✦ 知识助手"),
-           QStringLiteral("AI 助手：一句话驱动 27 种能力（随所在层自动取材）"),
-           [this] { openAssistant(); });
-    navBtn(QStringLiteral("📚 知识库"),
-           QStringLiteral("全部知识文档的列表与阅读"),
-           [this] { openKnowledgeLibrary(); });
-    lay->addStretch();
 
-    // ---- 底部工具区 ----
-    navBtn(QStringLiteral("⚙ 设置"), QStringLiteral("打开设置"), [this] { openSettings(); });
-    navBtn(QStringLiteral("❓ 帮助"), QStringLiteral("使用说明"), [this] { openHelp(); });
-    m_sideBar->show();
-}
+    // ---- ▶ 视频层工具栏 ----
+    auto *openBtn = new QToolButton(m_videoToolBar);
+    openBtn->setMinimumSize(90, 30);
+    openBtn->setDefaultAction(action(QStringLiteral("file.open")));
+    m_videoToolBar->addWidget(openBtn);
+    m_videoToolBar->addSeparator();
 
-// ---- Ctrl+K 命令面板（GPT 骨架阶段1b）：意图引擎直连——一句话触发 27 手 ----
-void MainWindow::openCommandPalette()
-{
-    if (!m_assistant) {
-        openAssistant();
-        return;
+    auto addToggle = [this](const QString &name, const QString &text) {
+        auto *act = new QAction(text, this);
+        act->setObjectName(name);
+        act->setCheckable(true);
+        registerAction(name, act);
+        connect(act, &QAction::toggled, this, [text](bool on) {
+            Logger::instance().info(QStringLiteral("%1 开关：%2")
+                                        .arg(text, on ? QStringLiteral("ON")
+                                                      : QStringLiteral("OFF")));
+        });
+        // 工具栏按钮在 buildToolBar 尾部统一挂（m_videoToolBar 可见性切换不影响 action）
+        return act;
+    };
+    QAction *enhanceAct = addToggle(QStringLiteral("toggle.enhance"), QStringLiteral("画质增强"));
+    QAction *denoiseAct = addToggle(QStringLiteral("toggle.denoise"), QStringLiteral("降噪"));
+    for (QAction *act : { enhanceAct, denoiseAct }) {
+        auto *btn = new QToolButton(m_videoToolBar);
+        btn->setDefaultAction(act);
+        btn->setToolButtonStyle(Qt::ToolButtonTextOnly);
+        m_videoToolBar->addWidget(btn);
     }
-    m_assistant->show();
-    m_assistant->raise();
-    m_assistant->activateWindow();
-    // 面板形态=助手浮窗前置聚焦（对话即命令入口——意图引擎就是面板的大脑），
-    // 独立输入窗属阶段2（对话中央化）范围
-}
 
+    auto *addTagBtn = new QToolButton(m_videoToolBar);
+    addTagBtn->setText(QStringLiteral("添加标签"));
+    addTagBtn->setToolTip(QStringLiteral("在当前播放时刻添加一个标签（快捷键 B），可写一句话说明"
+                                         "为什么记它；进度条上出现同色标记"));
+    addTagBtn->setMinimumSize(80, 30);
+    addTagBtn->setToolButtonStyle(Qt::ToolButtonTextOnly);
+    connect(addTagBtn, &QToolButton::clicked, this, &MainWindow::addManualClip);
+    m_videoToolBar->addWidget(addTagBtn);
+    m_videoToolBar->addSeparator();
+
+    auto *exportBtn = new QToolButton(m_videoToolBar);
+    exportBtn->setText(QStringLiteral("导出视频"));
+    exportBtn->setMinimumSize(80, 30);
+    exportBtn->setDefaultAction(action(QStringLiteral("file.export")));
+    m_videoToolBar->addWidget(exportBtn);
+
+    // ---- 📄 文献层工具栏 ----
+    textButton(m_litToolBar, QStringLiteral("添加 PDF"),
+               QStringLiteral("导入文献到全局文献库（自动解析入库）"),
+               [this] { emit m_paperLibrary->addPapersRequested(); });
+    textButton(m_litToolBar, QStringLiteral("🌐 联网检索"),
+               QStringLiteral("打开 AI 助手检索 arXiv / Semantic Scholar 文献"),
+               [this] { emit m_paperLibrary->webSearchRequested(); });
+    m_litToolBar->addSeparator();
+    textButton(m_litToolBar, QStringLiteral("速读笔记"),
+               QStringLiteral("对当前打开的文献生成结构化速读笔记（背景/方法/结果/结论）"),
+               [this] { dispatchPaperSummarize(); });
+    textButton(m_litToolBar, QStringLiteral("翻译本页"),
+               QStringLiteral("把当前阅读页翻译成中文，生成原文/译文对照文档"),
+               [this] { dispatchPaperTranslate(); });
+    m_litToolBar->addSeparator();
+
+    // ---- 公共区（两栏都带）：知识助手 / 知识库 ----
+    for (QToolBar *bar : { m_videoToolBar, m_litToolBar }) {
+        auto *aiBtn = new QToolButton(bar);
+        aiBtn->setText(QStringLiteral("知识助手"));
+        aiBtn->setToolTip(QStringLiteral("知识助手：对话（随所在层自动取材）+ 知识库"));
+        aiBtn->setMinimumSize(80, 30);
+        aiBtn->setToolButtonStyle(Qt::ToolButtonTextOnly);
+        connect(aiBtn, &QToolButton::clicked, this, &MainWindow::openAssistant);
+        bar->addWidget(aiBtn);
+
+        auto *libBtn = new QToolButton(bar);
+        libBtn->setText(QStringLiteral("知识库"));
+        libBtn->setToolTip(QStringLiteral("知识库：全部知识文档的列表与阅读"));
+        libBtn->setMinimumSize(80, 30);
+        libBtn->setToolButtonStyle(Qt::ToolButtonTextOnly);
+        connect(libBtn, &QToolButton::clicked, this, &MainWindow::openKnowledgeLibrary);
+        bar->addWidget(libBtn);
+    }
+
+    // 默认显视频层工具栏；层切换（switchWorkLayer）负责整体替换
+    m_litToolBar->hide();
+}
 
 void MainWindow::buildStatusBar()
 {
@@ -1147,9 +1193,6 @@ void MainWindow::wireSubtitleSignals()
         }
         optimizeSubtitles({path});
     });
-    // Ctrl+K 命令面板（阶段1b）：与 tool.assistant 同源但独立入口（快捷键语义）
-    connect(action(QStringLiteral("tool.palette")), &QAction::triggered, this,
-            [this] { openCommandPalette(); });
     // 工具菜单：翻译字幕（双语）——入队 Translate 任务（可反复重跑）
     connect(action(QStringLiteral("tool.translate")), &QAction::triggered, this, [this]() {
         const QString path = m_playerWidget->currentFilePath();
@@ -3052,7 +3095,10 @@ void MainWindow::switchWorkLayer(bool literature)
             pair.second->setChecked(literature);
     }
     // 工具栏整体替换（QMainWindow 布局自动回收隐藏栏的空间）
-
+    if (m_videoToolBar)
+        m_videoToolBar->setVisible(!literature);
+    if (m_litToolBar)
+        m_litToolBar->setVisible(literature);
     // 右栏弹出条只属于视频层；文献层全宽使用
     if (m_panelToggle)
         m_panelToggle->setVisible(!literature);

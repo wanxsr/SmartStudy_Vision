@@ -203,22 +203,6 @@ QStatusBar::item { border: none; }
 #rightPanel QTableWidget { gridline-color: #333333; }
 #rightPanel QHeaderView::section { padding: 2px 6px; font-size: 12px; }
 #rightPanel { border-left: 1px solid #555555; }
-
-/* ---- GPT 骨架左侧栏（#sideBar）：导航按钮扁平全宽，hover 浮出 ---- */
-#sideBar {
-    background: #2A2A2A;
-    border-right: 1px solid #3A3A3A;
-}
-#sideBar QToolButton {
-    background: transparent;
-    border: none;
-    border-radius: 6px;
-    padding: 6px 10px;
-    color: #D6D6D6;
-    text-align: left;
-}
-#sideBar QToolButton:hover { background: #3C3F45; color: #FFFFFF; }
-#sideBar QToolButton:pressed { background: #383B40; }
 )");
 }
 
