@@ -75,7 +75,8 @@ protected:
 private:
     void setupCentralLayout();
     void buildMenus();
-    void buildToolBar();
+    void buildSideBar();
+    void openCommandPalette(); // Ctrl+K：助手浮窗前置（意图引擎直连 27 手）
     void buildStatusBar();
     void wireActions();
     void wireCourseSignals();
@@ -259,8 +260,7 @@ private:
     // 层与工具的从属关系一眼可见，原工具栏下方独立切换条取消）。每栏一对，状态同步。
     QVector<QPair<QToolButton *, QToolButton *>> m_layerSwitchPairs;
     PaperLibraryWidget *m_paperLibrary = nullptr;
-    QToolBar *m_videoToolBar = nullptr; // 视频层工具栏（视频域工具项）
-    QToolBar *m_litToolBar = nullptr;   // 文献层工具栏（文献域工具项）；按层互斥可见
+    QWidget *m_sideBar = nullptr;       // GPT 骨架左侧栏（层切换+导航+底部工具）
     QSplitter *m_verticalSplit = nullptr;
     QTabWidget *m_rightTabs = nullptr;
     QToolButton *m_panelToggle = nullptr;    // 右栏左缘的弹出/收回按钮（浮层，贴合面板/窗口右缘）
