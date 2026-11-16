@@ -1,7 +1,8 @@
-// ===== AI 助手对话窗（千问式无边框；左=对话列，右=知识五视图，永远合并单窗）=====
+// ===== AI 助手对话窗（千问式无边框；左=对话列，右=知识五视图，合并单窗可折叠）=====
 //        知识不再是独立窗口：本窗创建后由主窗口把知识面板挂进右侧（attachKnowledge），
 //        主窗口所有"打开知识"的入口都落到本窗（自动合并，无合并/拆分开关、无置顶）。
-//        对话内对知识内容的增删改查经意图指令（maintain/generate 等）由主窗口执行。
+//        右侧知识区可经标题条「知识库」钮折叠到左侧（对话列占满、窗口可收窄，
+//        折叠态跨会话记忆）；对话内对知识内容的增删改查经意图指令由主窗口执行。
 //        无边框：自绘标题条（拖动/最小化/关闭），右下角 QSizeGrip 缩放。
 //        对话区：用户气泡 / 助手流式气泡 / 系统提示 / 画面缩略图嵌帧；时间戳可点。
 #ifndef ASSISTANTDIALOG_H
@@ -18,6 +19,7 @@ class QPushButton;
 class QTextBrowser;
 class QToolButton;
 class QSizeGrip;
+class QSplitter;
 
 class AssistantDialog : public QDialog
 {
@@ -85,8 +87,12 @@ private:
     void render();                 // 全量重绘聊天区（会话消息量小，重绘最稳）
     void saveGeometry_() const;    // 尾缀 _ 避免与 QDialog::saveGeometry 重名
     QWidget *buildChatColumn(QWidget *parent); // 对话列（视频行/聊天区/状态/短语/输入）
-    QWidget *buildTitleBar();                  // 自绘标题条（拖动/置顶/知识/最小化/关闭）
+    QWidget *buildTitleBar();                  // 自绘标题条（拖动/知识库折叠/最小化/关闭）
     void positionPanelGrip();                  // 右下角缩放柄贴角
+    // 右侧知识区折叠/展开（2026-11-16）：折叠=整块收入左侧、对话列占满窗口，
+    // 并允许窗口收窄成纯对话小窗（最小宽放松）；状态记忆到 QSettings，跨会话保留
+    void applyKnowledgePanel(bool visible);
+    void toggleKnowledgePanel();
 
     enum Role
     {
@@ -108,8 +114,11 @@ private:
 
     QWidget *m_titleBar = nullptr;
     QSizeGrip *m_grip = nullptr;        // 右下角拖拽缩放
-    QWidget *m_rightPlace = nullptr;    // 右侧分栏容器（知识面板常驻）
+    QWidget *m_rightPlace = nullptr;    // 右侧分栏容器（知识面板常驻，可折叠）
     QWidget *m_knowledgeSlot = nullptr; // 知识面板挂载点
+    QToolButton *m_knowledgeToggle = nullptr; // 标题条「知识库」折叠钮（checked=展开态）
+    QSplitter *m_split = nullptr;       // 左右分栏体（折叠前存列宽，展开时还原）
+    QList<int> m_lastSplitSizes;        // 折叠前的分栏宽度（空=用默认 400/700）
     qint64 m_stopGuardMs = 0;           // 刚点过暂停的时间戳：双击暂停的第二击不转发送
 
     QTextBrowser *m_chat = nullptr;

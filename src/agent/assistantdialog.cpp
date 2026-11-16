@@ -97,8 +97,9 @@ AssistantDialog::AssistantDialog(QWidget *parent)
     rootLay->setSpacing(0);
     rootLay->addWidget(buildTitleBar());
 
-    // 分栏体：左=对话列，右=知识面板挂载点（attachKnowledge 常驻挂入，无拆分态）
+    // 分栏体：左=对话列，右=知识面板挂载点（attachKnowledge 常驻挂入；可折叠见下）
     auto *split = new QSplitter(Qt::Horizontal, this);
+    m_split = split;
     split->setChildrenCollapsible(false);
     split->addWidget(buildChatColumn(split));
 
@@ -115,6 +116,10 @@ AssistantDialog::AssistantDialog(QWidget *parent)
     split->setStretchFactor(0, 0);
     split->setStretchFactor(1, 1);
     split->setSizes({400, 700});
+    // 记忆折叠态：上次关窗时右侧知识区是收起的 → 本次直接收起（对话列占满窗口）。
+    // 放在 setSizes 之后（applyKnowledgePanel 展开路径要用到分栏宽度）
+    applyKnowledgePanel(
+        !QSettings().value(QStringLiteral("assistant/knowledgeCollapsed"), false).toBool());
     auto *bodyWrap = new QWidget(this);
     auto *bl = new QHBoxLayout(bodyWrap);
     bl->setContentsMargins(6, 6, 6, 6);
@@ -176,6 +181,12 @@ QWidget *AssistantDialog::buildTitleBar()
         lay->addWidget(btn);
         return btn;
     };
+    // 知识区折叠钮（2026-11-16）：‹=点一下收进左侧（对话列占满）；收起态箭头朝右=展开。
+    // checked 态蓝底=当前展开。applyKnowledgePanel 在构造末尾会按记忆态刷文案
+    m_knowledgeToggle = mkBtn(QStringLiteral("‹ 知识库"), QStringLiteral("折叠右侧知识区"));
+    m_knowledgeToggle->setCheckable(true);
+    connect(m_knowledgeToggle, &QToolButton::clicked, this,
+            &AssistantDialog::toggleKnowledgePanel);
     auto *minBtn = mkBtn(QStringLiteral("—"), QStringLiteral("最小化"));
     connect(minBtn, &QToolButton::clicked, this, &QWidget::showMinimized);
     auto *closeBtn = mkBtn(QStringLiteral("✕"), QStringLiteral("关闭"));
@@ -192,6 +203,40 @@ void AssistantDialog::attachKnowledge(QWidget *w)
         return;
     m_knowledgeSlot->layout()->addWidget(w);
     w->show();
+}
+
+// 右侧知识区折叠/展开（2026-11-16）。visible=false 折叠：m_rightPlace hide() 后
+// QSplitter 自动把空间让给对话列（childrenCollapsible(false) 只约束拖拽收拢，
+// 不拦程序化 hide）；visible=true 展开：还原折叠前的列宽（无记录用默认 400/700）。
+// 折叠态写 QSettings（跨会话记忆），并同步标题条钮的选中态/箭头文案与窗口最小宽
+// （折叠后允许收窄成纯对话小窗——对话列最小 340 + 左右 12px 边距 + 余量；展开恢复 960）。
+void AssistantDialog::applyKnowledgePanel(bool visible)
+{
+    if (!m_split || !m_rightPlace)
+        return;
+    // isVisibleTo：构造期（窗未 show 过）也要能识别"当前处于展开态"，才能存列宽
+    const bool currentlyExpanded = m_rightPlace->isVisibleTo(m_split);
+    if (!visible && currentlyExpanded)
+        m_lastSplitSizes = m_split->sizes(); // 折叠前记住列宽（展开时原样还原）
+    m_rightPlace->setVisible(visible);
+    if (visible)
+        m_split->setSizes(m_lastSplitSizes.isEmpty() ? QList<int>{400, 700}
+                                                     : m_lastSplitSizes);
+    setMinimumSize(visible ? 960 : 420, 560);
+    if (m_knowledgeToggle) {
+        m_knowledgeToggle->setChecked(visible);
+        m_knowledgeToggle->setText(visible ? QStringLiteral("‹ 知识库")
+                                           : QStringLiteral("知识库 ›"));
+        m_knowledgeToggle->setToolTip(visible ? QStringLiteral("折叠右侧知识区（对话列占满窗口）")
+                                              : QStringLiteral("展开右侧知识区"));
+    }
+    QSettings().setValue(QStringLiteral("assistant/knowledgeCollapsed"), !visible);
+}
+
+void AssistantDialog::toggleKnowledgePanel()
+{
+    if (m_rightPlace)
+        applyKnowledgePanel(!m_rightPlace->isVisibleTo(m_split));
 }
 
 // 左侧对话列：视频状态行 + 聊天区 + 状态行 + 快捷短语 + 输入行（单一构建点，
