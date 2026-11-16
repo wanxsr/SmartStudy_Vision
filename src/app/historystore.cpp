@@ -113,6 +113,15 @@ bool HistoryStore::ensureDb()
         Logger::instance().error(QStringLiteral("阅读状态：建表失败：%1").arg(q.lastError().text()));
         ok = false;
     }
+    // 整篇翻译术语表（P1）：跨页术语一致性
+    if (ok && !q.exec(QStringLiteral(
+                  "CREATE TABLE IF NOT EXISTS paper_glossary("
+                  "path TEXT PRIMARY KEY,"
+                  "gloss_json TEXT NOT NULL DEFAULT '{}',"
+                  "updated_at INTEGER NOT NULL DEFAULT 0)"))) {
+        Logger::instance().error(QStringLiteral("术语表：建表失败：%1").arg(q.lastError().text()));
+        ok = false;
+    }
     // 文献批注 v1（P0a-4）：引文文本定位（零坐标依赖）
     if (ok && !q.exec(QStringLiteral(
                   "CREATE TABLE IF NOT EXISTS paper_annotations("
@@ -510,6 +519,35 @@ int HistoryStore::addPaperAnnotation(const QString &path, int page, const QStrin
     if (!q.exec())
         return -1;
     return q.lastInsertId().toInt();
+}
+
+QString HistoryStore::paperGlossaryFor(const QString &path) const
+{
+    if (!m_dbOk || path.isEmpty())
+        return QStringLiteral("{}");
+    QSqlQuery q(QSqlDatabase::database(QStringLiteral("history")));
+    q.prepare(QStringLiteral("SELECT gloss_json FROM paper_glossary WHERE path = ?"));
+    q.addBindValue(path);
+    if (!q.exec() || !q.next())
+        return QStringLiteral("{}");
+    return q.value(0).toString();
+}
+
+void HistoryStore::setPaperGlossary(const QString &path, const QString &glossJson)
+{
+    if (!m_dbOk || path.isEmpty())
+        return;
+    QSqlQuery q(QSqlDatabase::database(QStringLiteral("history")));
+    q.prepare(QStringLiteral(
+        "INSERT INTO paper_glossary(path, gloss_json, updated_at) VALUES(?, ?, ?) "
+        "ON CONFLICT(path) DO UPDATE SET gloss_json=excluded.gloss_json, "
+        "updated_at=excluded.updated_at"));
+    q.addBindValue(path);
+    q.addBindValue(glossJson);
+    q.addBindValue(QDateTime::currentMSecsSinceEpoch());
+    if (!q.exec())
+        Logger::instance().warn(
+            QStringLiteral("术语表写入失败：%1").arg(q.lastError().text()));
 }
 
 void HistoryStore::removePaperAnnotation(int id)

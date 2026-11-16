@@ -212,6 +212,8 @@ PaperLibraryWidget::PaperLibraryWidget(QWidget *parent)
         menu.addAction(QStringLiteral("打开"))->setData(QStringLiteral("open"));
         // 文献出口（P0b 收尾）：BibTeX/RIS 从首页文本猜元数据（抽不到的字段不写，
         // 条目 note 指回 PDF 路径便于人工补全——绝不编造）
+        menu.addAction(QStringLiteral("整篇翻译（术语表一致）"))->setData(QStringLiteral("translateWhole"));
+        menu.addAction(QStringLiteral("整篇翻译（术语表一致）"))->setData(QStringLiteral("translateWhole"));
         menu.addAction(QStringLiteral("导出 BibTeX"))->setData(QStringLiteral("bib"));
         menu.addAction(QStringLiteral("导出 RIS"))->setData(QStringLiteral("ris"));
         menu.addAction(QStringLiteral("移除文献（含解析）"))->setData(QStringLiteral("remove"));
@@ -239,7 +241,11 @@ PaperLibraryWidget::PaperLibraryWidget(QWidget *parent)
                         Logger::instance().info(QStringLiteral("文献导出（%1）：%2").arg(op, path));
                     }
                 }
-            } else if (op == QStringLiteral("remove"))
+            } else if (op == QStringLiteral("translateWhole"))
+                emit translateWholeRequested(pdf);
+            else if (op == QStringLiteral("translateWhole"))
+                emit translateWholeRequested(pdf);
+            else if (op == QStringLiteral("remove"))
                 emit removePaperRequested(pdf);
         }
     });

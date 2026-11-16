@@ -58,7 +58,11 @@ enum class TaskOp
     // 已识别字幕整片分块交云端大模型翻译，译文按条写回字幕存储（Cue.translation，
     // 空串=该条保留原声单语）。等字幕识别完整才可执行（needsCompleteSubtitles）。
     // 只读原文型，不参与播放互斥
-    Translate // 翻译字幕（双语）
+    Translate, // 翻译字幕（双语）
+    // PaperTranslateWhole 为"生成型"任务（整篇翻译+术语表，P1）：已解析文献逐页
+    // 云端翻译（首页先生成术语表持久化 paper_glossary，后续页注入保持跨页术语一致），
+    // 产物为原文/译文对照文档入知识库。只读 PDF 型，不参与播放互斥
+    PaperTranslateWhole // 整篇翻译（术语表持久化）
 };
 
 inline QString taskOpName(TaskOp op)
@@ -92,6 +96,8 @@ inline QString taskOpName(TaskOp op)
         return QStringLiteral("解析 PDF");
     case TaskOp::Translate:
         return QStringLiteral("翻译字幕");
+    case TaskOp::PaperTranslateWhole:
+        return QStringLiteral("整篇翻译");
     }
     return QString();
 }
@@ -122,6 +128,7 @@ inline bool isBatchOp(TaskOp op)
 //  · 解析 PDF：幂等的缓存生成（PDF 未变则秒完成，同降噪副本语义）；PDF 文件被
 //    重新导出后（size/mtime 变）旧解析作废，必须允许重新入队解析。
 //  · 翻译字幕：改完文本/换目标语言后须可重翻（重跑=整片译文重算替换），已完成也放行。
+//  · 整篇翻译：术语表/模型变化后须可重翻（重跑=整篇译文重算替换），已完成也放行。
 inline bool repeatableAfterDone(TaskOp op)
 {
     return op == TaskOp::Clip || op == TaskOp::AiClip || op == TaskOp::Summary

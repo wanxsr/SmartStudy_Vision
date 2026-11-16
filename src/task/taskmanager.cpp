@@ -28,6 +28,7 @@
 #include "segmenter.h"
 #include "settingsdialog.h"
 #include "subtitlestore.h"
+#include "documentstore.h"
 #include "quizgenerator.h"
 #include "summarygenerator.h"
 #include "subtitletranslator.h"
@@ -433,6 +434,9 @@ void TaskManager::runTask(int id)
         break;
     case TaskOp::ParsePdf:
         beginParsePdf(item);
+        break;
+    case TaskOp::PaperTranslateWhole:
+        beginPaperTranslateWhole(item);
         break;
     case TaskOp::Knowledge:
         beginKnowledge(item);
@@ -1410,6 +1414,182 @@ void TaskManager::runPolishNext()
         m_polisher->polishAsync(m_tasks.at(pidx).path, chunk);
 }
 
+// ---- 整篇翻译（P1，2026-11-16）：已解析文献逐页云端翻译 ----
+// 流程：术语表阶段（首页 6000 字 → LLM 产 {"en":"zh"} JSON 持久化 paper_glossary，
+// 已有则直接复用）→ 逐页翻译（提示词带术语表强制跨页一致）→ 逐页追加对照正文
+// → 完成入知识库（type=paper_translate_whole）。页间检查取消标志；页数 ≤80 封顶
+//（免费模型长任务边界，与扫描页 OCR 上限同口径）
+void TaskManager::beginPaperTranslateWhole(const TaskItem &item)
+{
+    const int id = item.id;
+    const QString pdf = item.arg.isEmpty() ? item.path : item.arg;
+    if (!QFileInfo::exists(pdf)) {
+        finishTask(id, false, QStringLiteral("PDF 文件不存在（可能已被移动/删除）"));
+        return;
+    }
+    if (!PdfDocStore::instance().hasFreshParse(pdf)) {
+        finishTask(id, false, QStringLiteral("请先解析该文献（右键 → 重新解析），再整篇翻译"));
+        return;
+    }
+    if (!SubtitleTranslator::available()) {
+        finishTask(id, false,
+                   QStringLiteral("整篇翻译不可用（未配置在线 API Key，见 设置→在线 API）"));
+        return;
+    }
+    QVector<PdfPageText> pages;
+    for (const PdfPageText &p : PdfDocStore::instance().pagesFor(pdf))
+        if (!p.text.trimmed().isEmpty())
+            pages.append(p);
+    if (pages.isEmpty()) {
+        finishTask(id, false, QStringLiteral("该文献没有可翻译的文本（纯扫描件请先视觉 OCR）"));
+        return;
+    }
+    if (pages.size() > 80) {
+        finishTask(id, false,
+                   QStringLiteral("有文字页 %1 页超出整篇翻译上限 80 页").arg(pages.size()));
+        return;
+    }
+    m_ptwTaskId = id;
+    m_ptwPath = pdf;
+    m_ptwPages = pages;
+    m_ptwIndex = 0;
+    m_ptwBody.clear();
+    m_ptwCancelled = false;
+    ptwNext();
+}
+
+void TaskManager::ptwNext()
+{
+    if (m_ptwCancelled) {
+        const int id = m_ptwTaskId;
+        m_ptwTaskId = -1;
+        finishCancelled(id, QStringLiteral("用户取消"));
+        return;
+    }
+    const QString pdf = m_ptwPath;
+    const QString name = QFileInfo(pdf).completeBaseName();
+    setStatus(m_ptwTaskId, TaskState::Running,
+              m_ptwIndex == 0 ? QStringLiteral("生成术语表…")
+                              : QStringLiteral("翻译第 %1/%2 页…")
+                                    .arg(m_ptwIndex)
+                                    .arg(m_ptwPages.size()));
+    QPointer<TaskManager> guard(this);
+    const int gen = m_ptwGen;
+
+    if (m_ptwIndex == 0) {
+        // ---- 术语表阶段（已有则跳过）----
+        const QString existing = HistoryStore::instance().paperGlossaryFor(pdf);
+        if (!existing.isEmpty() && existing != QStringLiteral("{}")) {
+            m_ptwIndex = 1;
+            ptwNext();
+            return;
+        }
+        const QString material = m_ptwPages.first().text.left(6000);
+        const QString prompt = QStringLiteral(
+            "你是学术翻译术语官。以下是论文《%1》的首页材料。请提取全文翻译时必须保持"
+            "一致的 15~30 个关键术语（专业名词/模型名/算法名），只输出一个 JSON 对象："
+            "{\"term\":\"定译中文\", …}（键=英文原词，值=定译中文；不要其它文字）。\n\n%2")
+            .arg(name, material);
+        LlmUtils::ChatParams p;
+        p.maxNewTokens = 1024;
+        p.temperature = 0.1;
+        m_ptwReply = LlmUtils::postChat(
+            prompt, p,
+            [this, guard, gen, pdf](const QString &out) {
+                if (!guard || gen != m_ptwGen)
+                    return;
+                m_ptwReply = nullptr;
+                const int b = out.indexOf(QLatin1Char('{'));
+                const int e = out.lastIndexOf(QLatin1Char('}'));
+                const QJsonDocument gloss =
+                    QJsonDocument::fromJson(out.mid(b, e - b + 1).toUtf8());
+                HistoryStore::instance().setPaperGlossary(
+                    pdf, gloss.isObject()
+                             ? QString::fromUtf8(gloss.toJson(QJsonDocument::Compact))
+                             : QStringLiteral("{}"));
+                m_ptwIndex = 1;
+                ptwNext();
+            },
+            [this, guard, gen](const QString &err) {
+                if (!guard || gen != m_ptwGen)
+                    return;
+                m_ptwReply = nullptr;
+                const int id = m_ptwTaskId;
+                m_ptwTaskId = -1;
+                finishTask(id, false, QStringLiteral("术语表生成失败：%1").arg(err));
+            });
+        return;
+    }
+
+    // ---- 逐页翻译阶段 ----
+    const int idx = m_ptwIndex - 1; // 0-based 页
+    if (idx >= m_ptwPages.size()) {
+        // 收尾：对照文档入知识库
+        const QString title = QStringLiteral("《%1》· 整篇翻译").arg(name).left(80);
+        const int docId = DocumentStore::instance().upsertDocument(
+            title, QStringLiteral("paper_translate_whole"), pdf, m_ptwBody,
+            QStringLiteral("{}"));
+        const int id = m_ptwTaskId;
+        m_ptwTaskId = -1;
+        if (docId > 0)
+            finishTask(id, true,
+                       QStringLiteral("整篇翻译完成：%1 页对照文档已入知识库")
+                           .arg(m_ptwPages.size()));
+        else
+            finishTask(id, false, QStringLiteral("翻译完成但文档写入知识库失败"));
+        return;
+    }
+    const PdfPageText &pg = m_ptwPages.at(idx);
+    const QString gloss = HistoryStore::instance().paperGlossaryFor(pdf);
+    QString glossBlock;
+    if (gloss != QStringLiteral("{}")) {
+        // 术语表展开成行（跨页一致性的关键注入）
+        const QJsonDocument gd = QJsonDocument::fromJson(gloss.toUtf8());
+        QStringList pairs;
+        if (gd.isObject()) {
+            for (auto it = gd.object().constBegin(); it != gd.object().constEnd(); ++it)
+                pairs << QStringLiteral("%1=%2").arg(it.key(), it.value().toString());
+        }
+        if (!pairs.isEmpty())
+            glossBlock = QStringLiteral("术语表（必须按此定译，不得另译）：\n%1\n")
+                             .arg(pairs.join(QStringLiteral("；")));
+    }
+    const QString prompt = QStringLiteral(
+        "你是学术翻译。把下面这页论文文本翻译成中文：\n"
+        "1. 逐段输出：每个英文原文段落后紧跟其中文翻译段落（译文以「译文：」开头）；\n"
+        "2. 专业术语首次出现时括号保留英文原词；公式、引用标记 [N]、变量名原样保留；\n"
+        "3. 不增译、不漏段、不总结；只输出译文内容，不要解释。\n%1\n%2")
+        .arg(glossBlock, pg.text.left(8000));
+    LlmUtils::ChatParams p;
+    p.maxNewTokens = 2048;
+    p.temperature = 0.2;
+    m_ptwReply = LlmUtils::postChat(
+        prompt, p,
+        [this, guard, gen, idx, pg](const QString &full) {
+            if (!guard || gen != m_ptwGen)
+                return;
+            m_ptwReply = nullptr;
+            if (m_ptwCancelled) {
+                ptwNext();
+                return;
+            }
+            m_ptwBody += QStringLiteral("## 第 %1 页\n\n%2\n\n").arg(pg.page).arg(full);
+            ++m_ptwIndex;
+            ptwNext();
+        },
+        [this, guard, gen, idx](const QString &err) {
+            if (!guard || gen != m_ptwGen)
+                return;
+            m_ptwReply = nullptr;
+            const int id = m_ptwTaskId;
+            m_ptwTaskId = -1;
+            finishTask(id, false,
+                       QStringLiteral("第 %1 页翻译失败：%2（此前页已产出，重跑将从术语表续起）")
+                           .arg(idx + 1)
+                           .arg(err));
+        });
+}
+
 // ---- 翻译字幕（双语，2026-11-13 自子项目移植）----
 // 读整片已识别字幕交 SubtitleTranslator 云端分块翻译（档位感知：免费 45 条/块+2 并发 /
 // 收费 90+6），译文按条写回 SubtitleStore（Cue.translation），完成后由主窗口固化成稿。
@@ -1548,6 +1728,16 @@ void TaskManager::cancelTask(int id)
             m_translator->stop();
         m_translateTaskId = -1;
         m_translateFailedCues = 0;
+        finishCancelled(id, QStringLiteral("用户取消"));
+        return;
+    case TaskOp::PaperTranslateWhole:
+        // 页间取消：置标志 + 作废在途页请求（ptwNext 回调代次校验后不再推进）
+        m_ptwCancelled = true;
+        if (m_ptwReply) {
+            LlmUtils::cancelReply(m_ptwReply);
+            m_ptwReply = nullptr;
+        }
+        ++m_ptwGen;
         finishCancelled(id, QStringLiteral("用户取消"));
         return;
     case TaskOp::AiClip:

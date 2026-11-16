@@ -18,6 +18,7 @@
 #include "clipstore.h" // 断点结构 Clip（断点检测结果挂起等云端命名）
 
 class QProcess;
+class QNetworkReply;
 class SummaryGenerator;
 class AiClipFinder;
 class KnowledgeExtractor;
@@ -30,6 +31,7 @@ class MindMapGenerator;
 class KeyframePicker;
 class QuizGenerator;
 class PdfParser;
+struct PdfPageText; // 整篇翻译页集（pdfdocstore.h 全型在 cpp）
 namespace Remaster {
 class Pipeline;
 }
@@ -125,6 +127,8 @@ private:
     void beginDenoise(const TaskItem &item); // 生成降噪音频副本（视频流复制，仅处理音轨）
     void beginRemaster(const TaskItem &item); // 生成AI画质副本（离线重制管线：真链增强/时域/超分/插帧）
     void beginParsePdf(const TaskItem &item); // 解析讲义/论文 PDF：文本层+扫描页 OCR → pdf_docs
+    void beginPaperTranslateWhole(const TaskItem &item); // 整篇翻译（P1）：逐页云端翻译+术语表持久化
+    void ptwNext(); // 整篇翻译推进（术语表→逐页→收尾入知识库）
     void runPolishNext();                   // 提交下一块（GUI 线程）
     void finishTask(int id, bool ok, const QString &message,
                     const QString &resultText = QString());
@@ -157,6 +161,14 @@ private:
     SummaryGenerator *m_summaryGen = nullptr; // 内容总结专用（同一时刻至多一个）
     AiClipFinder *m_clipFinder = nullptr;     // 断点云端识别/命名专用（同一时刻至多一个）
     SubtitleTranslator *m_translator = nullptr; // 翻译字幕专用（2026-11-13 自子项目移植；同一时刻至多一个）
+    int m_ptwTaskId = -1;                     // 在跑整篇翻译任务（回调守卫）
+    QString m_ptwPath;                        // 当前整篇翻译的 PDF
+    QVector<PdfPageText> m_ptwPages;          // 待翻译页（有文本层）
+    int m_ptwIndex = 0;                       // 阶段游标（0=术语表，1..N=页）
+    QString m_ptwBody;                        // 已产出对照正文
+    bool m_ptwCancelled = false;              // 取消标志（页间检查）
+    QNetworkReply *m_ptwReply = nullptr;      // 在途请求（页间/取消时 cancelReply）
+    int m_ptwGen = 0;                         // 代次（stopAll/取消作废在途回调）
     int m_translateTaskId = -1;               // 在跑翻译任务的 id（回调守卫）
     int m_translateFailedCues = 0;            // 翻译失败保留单语的条数（完成文案如实汇报）
     QVector<Subtitle::Cue> m_translateSnapshot; // 翻译快照（收尾按 start+text 匹配落位，防并发错序）

@@ -441,6 +441,12 @@ void MainWindow::setupCentralLayout()
             [this] { openAssistant(); });
     connect(m_paperLibrary, &PaperLibraryWidget::reviewRequested, this,
             [this](const QStringList &paths) { dispatchPaperReview(paths); });
+    // 整篇翻译（P1）：右键直入队列（逐页翻译+术语表跨页一致）
+    connect(m_paperLibrary, &PaperLibraryWidget::translateWholeRequested, this,
+            [this](const QString &pdf) {
+                enqueueTasks({ pdf }, TaskOp::PaperTranslateWhole, pdf);
+                showStatusMessage(QStringLiteral("已加入「整篇翻译」任务（进度见任务队列）"), 5000);
+            });
     connect(m_paperLibrary, &PaperLibraryWidget::removePaperRequested, this,
             [this](const QString &pdf) {
                 if (QMessageBox::question(
@@ -3468,6 +3474,18 @@ void MainWindow::dispatchAssistantCommand(const AgentCommand &cmd)
         ++m_litChatGen;
         m_assistant->setBusy(true, QStringLiteral("正在拉取《%1》的参考文献…").arg(title.left(40)));
         m_litFinder->referencesAsync(title);
+        return;
+    }
+    if (action == QLatin1String("translate_whole")) {
+        const QString pdf = requireOpenPaper();
+        if (pdf.isEmpty()) {
+            reply(QStringLiteral("请先在文献层打开一篇文献，我才能整篇翻译。"));
+            return;
+        }
+        const int added = enqueueTasks({ pdf }, TaskOp::PaperTranslateWhole, pdf);
+        reply(added > 0 ? QStringLiteral("已加入「整篇翻译」任务（逐页翻译+术语表跨页一致，"
+                                         "进度见底部任务队列，完成后入知识库）。")
+                        : QStringLiteral("整篇翻译任务已在队列中。"));
         return;
     }
     if (action == QLatin1String("search_papers")) {

@@ -36,6 +36,7 @@ signals:
     void seekRequested(qint64 ms);             // chip 点击 → 视频层 seek
     void removePaperRequested(const QString &pdfPath); // 右键移除（含解析页）
     void reviewRequested(const QStringList &pdfPaths); // 「多篇综述」→ 主窗口跨篇综述（2~8 篇）
+    void translateWholeRequested(const QString &pdfPath); // 「整篇翻译」→ 主窗口入队（P1）
 
 private:
     void rebuild();          // 从 PdfDocStore::allPapers 重读列表

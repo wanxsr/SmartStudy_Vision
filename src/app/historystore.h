@@ -90,6 +90,11 @@ public:
                            const QString &note); // 返回 id（失败 -1）
     void removePaperAnnotation(int id);
 
+    // ---- 整篇翻译术语表（P1：跨页术语一致性的持久化底座）----
+    // glossJson = {"英文术语":"定译中文", …}（首页材料一次生成，整篇翻译逐页注入）
+    QString paperGlossaryFor(const QString &path) const;
+    void setPaperGlossary(const QString &path, const QString &glossJson);
+
     // 内容总结成稿记录（云端生成后落库，随视频走；videoSize/videoMtime 做新鲜度校验）
     bool summaryTextFor(const QString &path, QString *out, qint64 *outVideoSize,
                         qint64 *outVideoMtime) const;

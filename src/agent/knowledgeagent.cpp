@@ -97,6 +97,9 @@ const QVector<ActionSpec> &actionTable()
         { QStringLiteral("add_papers"), QStringLiteral("添加文献"), false,
           QStringLiteral("- add_papers：打开文件选择导入文献 PDF（自动解析入库）；用户说「添加文献/"
                          "导入几篇论文 PDF」时用（params 省略）") },
+        { QStringLiteral("translate_whole"), QStringLiteral("整篇翻译"), false,
+          QStringLiteral("- translate_whole：把正在阅读的文献整篇逐页翻译成中文（术语表跨页一致，"
+                         "原文/译文对照文档入知识库）；用户说「整篇翻译/全文翻译这篇」时用（params 省略）") },
         { QStringLiteral("search_papers"), QStringLiteral("文献全文检索"), false,
           QStringLiteral("- search_papers：在已入库的全部文献里做全文检索（命中页+片段，可点跳页）；"
                          "用户说「在文献里搜 X/文献里哪篇讲了 X/检索文献内容」时用；"
@@ -508,6 +511,13 @@ AgentCommand matchRule(const QString &utterance, const QString &lastAction)
     if (low.contains(QStringLiteral("综述")) && !mentionsPaper(low)) {
         cmd.action = QStringLiteral("review_papers");
         cmd.keyword = s; // 用户点名的篇名原文（dispatch 模糊匹配文献库）
+        return cmd;
+    }
+    // 整篇翻译（P1；先于单页翻译/字幕翻译——"整篇/全文"修饰词决定粒度）
+    if ((low.contains(QStringLiteral("整篇翻译")) || low.contains(QStringLiteral("全文翻译")))
+        && (mentionsPaper(low) || low.contains(QStringLiteral("整篇"))
+            || low.contains(QStringLiteral("全文")))) {
+        cmd.action = QStringLiteral("translate_whole");
         return cmd;
     }
     // 引用下钻（文献域；"参考文献/引用了谁"特异性足够，先于 ask 宽分支）
