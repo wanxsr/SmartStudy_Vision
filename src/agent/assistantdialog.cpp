@@ -116,10 +116,14 @@ AssistantDialog::AssistantDialog(QWidget *parent)
     split->setStretchFactor(0, 0);
     split->setStretchFactor(1, 1);
     split->setSizes({400, 700});
-    // 记忆折叠态：上次关窗时右侧知识区是收起的 → 本次直接收起（对话列占满窗口）。
-    // 放在 setSizes 之后（applyKnowledgePanel 展开路径要用到分栏宽度）
-    applyKnowledgePanel(
-        !QSettings().value(QStringLiteral("assistant/knowledgeCollapsed"), false).toBool());
+    // 折叠态记忆（2026-11-16 用户定案：默认收起）：键存在=用户点过折叠钮，按其选择；
+    // 键不存在=从未切换 → 默认收起且不落键（保持"未设置"语义，persist=false 只应用）
+    const QString kCollapse = QStringLiteral("assistant/knowledgeCollapsed");
+    QSettings cfg;
+    if (cfg.contains(kCollapse))
+        applyKnowledgePanel(!cfg.value(kCollapse).toBool());
+    else
+        applyKnowledgePanel(false, false);
     auto *bodyWrap = new QWidget(this);
     auto *bl = new QHBoxLayout(bodyWrap);
     bl->setContentsMargins(6, 6, 6, 6);
@@ -210,7 +214,7 @@ void AssistantDialog::attachKnowledge(QWidget *w)
 // 不拦程序化 hide）；visible=true 展开：还原折叠前的列宽（无记录用默认 400/700）。
 // 折叠态写 QSettings（跨会话记忆），并同步标题条钮的选中态/箭头文案与窗口最小宽
 // （折叠后允许收窄成纯对话小窗——对话列最小 340 + 左右 12px 边距 + 余量；展开恢复 960）。
-void AssistantDialog::applyKnowledgePanel(bool visible)
+void AssistantDialog::applyKnowledgePanel(bool visible, bool persist)
 {
     if (!m_split || !m_rightPlace)
         return;
@@ -230,7 +234,10 @@ void AssistantDialog::applyKnowledgePanel(bool visible)
         m_knowledgeToggle->setToolTip(visible ? QStringLiteral("折叠右侧知识区（对话列占满窗口）")
                                               : QStringLiteral("展开右侧知识区"));
     }
-    QSettings().setValue(QStringLiteral("assistant/knowledgeCollapsed"), !visible);
+    // 只在用户主动切换（toggle 路径）时持久化；默认收起的构造期不写键，
+    // 否则默认值一写死，将来改默认就对老用户失效（键缺失才走默认）
+    if (persist)
+        QSettings().setValue(QStringLiteral("assistant/knowledgeCollapsed"), !visible);
 }
 
 void AssistantDialog::toggleKnowledgePanel()

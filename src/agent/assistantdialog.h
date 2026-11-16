@@ -90,8 +90,9 @@ private:
     QWidget *buildTitleBar();                  // 自绘标题条（拖动/知识库折叠/最小化/关闭）
     void positionPanelGrip();                  // 右下角缩放柄贴角
     // 右侧知识区折叠/展开（2026-11-16）：折叠=整块收入左侧、对话列占满窗口，
-    // 并允许窗口收窄成纯对话小窗（最小宽放松）；状态记忆到 QSettings，跨会话保留
-    void applyKnowledgePanel(bool visible);
+    // 并允许窗口收窄成纯对话小窗（最小宽放松）；状态记忆到 QSettings，跨会话保留。
+    // persist=false（默认收起的构造期路径）只应用不落键——键缺失保持"未设置"语义
+    void applyKnowledgePanel(bool visible, bool persist = true);
     void toggleKnowledgePanel();
 
     enum Role
