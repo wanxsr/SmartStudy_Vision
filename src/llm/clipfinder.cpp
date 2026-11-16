@@ -171,6 +171,8 @@ void AiClipFinder::stop()
     m_chunks.clear();
     m_found.clear();
     m_chunkIndex = 0;
+    if (m_queueCancel)
+        m_queueCancel->store(true); // 撤回还在云端闸里排队的请求（不真实发出）
     if (m_reply) {
         QNetworkReply *r = m_reply;
         m_reply = nullptr;
@@ -197,6 +199,7 @@ void AiClipFinder::findAsync(const QString &videoPath, const QVector<Subtitle::C
     m_busy = true;
     m_generation.invalidate(); // 作废上一次的迟到结果
     m_reply = nullptr;
+    m_queueCancel = std::make_shared<std::atomic<bool>>(false); // 本轮排队请求的取消句柄
     m_path = videoPath;
     m_guidance = guidance;
     m_cues = cues;
@@ -241,6 +244,9 @@ void AiClipFinder::requestChunk(int index)
     LlmUtils::ChatParams params;
     params.maxNewTokens = 2048;
     params.temperature = 0.2;
+    // 云端并发闸：与总结/卡片/导图并跑时排队而非连环 429；stop 可撤回排队请求
+    params.queueIfBusy = true;
+    params.cancelFlag = m_queueCancel;
 
     QNetworkReply *reply = LlmUtils::postChat(
         buildFindPrompt(m_cues, base, count, m_guidance, share), params,
@@ -325,6 +331,7 @@ void AiClipFinder::labelAsync(const QString &videoPath, const QVector<Subtitle::
     m_busy = true;
     m_generation.invalidate();
     m_reply = nullptr;
+    m_queueCancel = std::make_shared<std::atomic<bool>>(false); // 本轮排队请求的取消句柄
     m_path = videoPath;
     m_cues = cues;
     emit stateChanged(QStringLiteral("本地检测到 %1 个断点，正在让 AI 起名…").arg(indices.size()));
@@ -333,6 +340,8 @@ void AiClipFinder::labelAsync(const QString &videoPath, const QVector<Subtitle::
     LlmUtils::ChatParams params;
     params.maxNewTokens = 2048;
     params.temperature = 0.2;
+    params.queueIfBusy = true; // 云端并发闸；stop 可撤回排队请求
+    params.cancelFlag = m_queueCancel;
 
     QNetworkReply *reply = LlmUtils::postChat(
         buildLabelPrompt(cues, indices), params,

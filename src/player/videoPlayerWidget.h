@@ -88,7 +88,7 @@ public:
     void setClipMarkers(const QVector<ClipMarker> &markers); // 标记颜色随类型（ClipMarker.color）
     // 场景帧差采样常开：断点候选 + 画质 Agent 场景通知共用（无开关）
 
-    // ---- M5 画质增强 / 智能去静音 ----
+    // ---- M5 画质增强 ----
     void setEnhanceEnabled(bool on);
     QWidget *videoSurfaceWidget() const; // 视频画面区域（切换按钮与其等高对齐用）
     int lowerBarHeight() const;          // 浮层控制栏（进度条+控制栏）高度（面板底边对齐用）
@@ -102,10 +102,10 @@ public:
     void applyRemasterCopyIfActive(const QString &logicalPath); // 副本就绪后应用（任务队列回调）
     void removeRemasterCopy(const QString &logicalPath);        // 删除该视频的重制副本（清理数据用）
     bool remasterCopyActive() const { return !m_remasterActiveFile.isEmpty(); }
-    void setSilenceSkipEnabled(bool on);
-    void setSilenceRegions(const QVector<QPair<qint64, qint64>> &ranges);
     void setBadgeText(const QString &text);
     void setBadgeToolTip(const QString &tip); // 徽章悬浮详情（画质 Agent 摘要）
+    // 讲义页码浮层（右上角；空文本隐藏）："此刻讲到讲义第 N 页"（pdf_align 对齐数据由主窗口注入）
+    void setHandoutPageText(const QString &text);
 
     // ---- 画质 Agent（增强模式/协作接口，见 EnhanceAgent）----
     void setEnhanceAgentMode(bool on); // 智能模式开：滤镜线程经 Agent 自动调参
@@ -152,6 +152,9 @@ signals:
     void clipJumpRequested(bool next);
     // 画质 Agent 状态流转（工作线程经队列回 GUI）：0 评估中 / 1 已锁定 + 参数摘要
     void enhanceAgentStateChanged(int state, const QString &summary);
+    // 播放位置节流回报（500ms；讲义页码浮层等外部消费——QMediaPlayer 的
+    // positionChanged 只接内部槽，外部此前只能轮询，这里补一个公开出口）
+    void positionMsChanged(qint64 ms);
 
 protected:
     bool eventFilter(QObject *obj, QEvent *event) override; // 含 qApp 级快捷键路由
@@ -207,6 +210,8 @@ private:
     QWidget *m_lowerBar = nullptr;   // 窗口模式底部控制栏（进度条+控制栏），常显
     VideoFrameView *m_view = nullptr;    QLabel *m_labelSubtitle = nullptr;
     QLabel *m_labelBadge = nullptr;
+    QLabel *m_labelHandoutPage = nullptr; // 讲义页码浮层（右上角，对齐数据驱动）
+    qint64 m_lastPosSignalMs = -1;        // positionMsChanged 节流游标
     QSlider *m_seek = nullptr;
     QLabel *m_seekPosLabel = nullptr; // 进度条左侧：当前观看时间
     QLabel *m_seekDurLabel = nullptr; // 进度条右侧：总时长
@@ -273,9 +278,6 @@ private:
     EnhanceAgent m_enhanceAgent;
     bool m_enhanceAgentMode = false;
     QString m_enhanceAgentSummary; // 最近一次状态流转的摘要（徽章 tooltip）
-    bool m_silenceSkip = false;
-    QVector<QPair<qint64, qint64>> m_silenceRanges;
-    qint64 m_lastSilenceSeekMs = -100000;
 };
 
 #endif // VIDEOPLAYERWIDGET_H

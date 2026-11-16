@@ -287,6 +287,104 @@ int main()
               meanLum(wOut) <= meanLum(white) + 2.0, meanLum(wOut) - meanLum(white));
     }
 
+    // ===== 负载降级阶梯（2026-11-06）：L1 砍降噪 / L2 降 1280 / L3 砍锐化 / L4 整链旁路 =====
+    {
+        VideoFx::Options opt;
+        opt.vivid = {true, 50};
+        opt.denoise = {true, 50};
+        opt.tone = {true, 50};
+        opt.sharpen = {true, 50};
+        // L4：整链旁路——播放器的底线是"不卡"
+        VideoFx::setDegradeLevel(4);
+        check("阶梯 L4：整链旁路输出=原图", VideoFx::apply(scene, opt) == scene);
+        // L1：降噪被砍——只开降噪时等于直通
+        VideoFx::setDegradeLevel(1);
+        VideoFx::Options denOnly;
+        denOnly.denoise = {true, 80};
+        check("阶梯 L1：降噪被砍（只开降噪→原图）", VideoFx::apply(scene, denOnly) == scene);
+        // L2：1920 宽源被压到 1280 工作档
+        VideoFx::setDegradeLevel(2);
+        QImage wide = makeScene(1920, 400);
+        const QImage outL2 = VideoFx::apply(wide, opt);
+        check("阶梯 L2：工作档降到 1280", outL2.width() == 1280, outL2.width());
+        // L3：锐化也被砍——只开锐化时等于直通
+        VideoFx::setDegradeLevel(3);
+        VideoFx::Options sharpOnly;
+        sharpOnly.sharpen = {true, 80};
+        check("阶梯 L3：锐化被砍（只开锐化→原图）", VideoFx::apply(scene, sharpOnly) == scene);
+        // 复位后恢复
+        VideoFx::setDegradeLevel(0);
+        check("阶梯 复位：级数归零", VideoFx::degradeLevel() == 0,
+              VideoFx::degradeLevel());
+        const QImage outS = VideoFx::apply(scene, sharpOnly);
+        check("阶梯 复位：锐化恢复真实处理", !(outS == scene));
+    }
+
+    // ===== 空域/时域分工（2026-11-06）：静止确认后空域收缩，降噪能力由时域接棒 =====
+    {
+        QImage base(320, 240, QImage::Format_BGR888);
+        for (int y = 0; y < base.height(); ++y) {
+            uchar *l = base.scanLine(y);
+            for (int x = 0; x < base.width(); ++x)
+                l[x * 3 + 0] = l[x * 3 + 1] = l[x * 3 + 2] = 128;
+        }
+        VideoFx::Options opt;
+        opt.denoise = {true, 100};
+        unsigned s2 = 555u;
+        double hfLast = 0, hfRaw = 0;
+        for (int i = 0; i < 100; ++i) {
+            QImage f = base; // 同底不同噪声
+            for (int y = 0; y < 240; ++y) {
+                uchar *l = f.scanLine(y);
+                for (int x = 0; x < 320; ++x) {
+                    s2 = s2 * 1664525u + 1013904223u;
+                    const int v = 128 + int((s2 >> 16) % 13) - 6;
+                    l[x * 3 + 0] = l[x * 3 + 1] = l[x * 3 + 2] = uchar(qBound(0, v, 255));
+                }
+            }
+            if (i == 0)
+                hfRaw = highFreqNoise(f); // 含噪输入做基准（纯平底是 0，不能当分母）
+            hfLast = highFreqNoise(VideoFx::apply(f, opt));
+        }
+        // 100 帧静止：时域平均已收敛，空域虽收缩到 35% 仍应把噪声压到 0.55× 以下
+        check("空域/时域分工：静止 100 帧后噪声 ≤0.55×（降噪能力不丢）",
+              hfLast < hfRaw * 0.55, hfLast / hfRaw);
+    }
+
+    // ===== 时域幻影回归（2026-11-06）：移动人物块不得拖旧位置残影 =====
+    // 旧版全局均值 gate：人物只占画面几个百分点，动得再明显均值也几乎不变 → 时域
+    // 把人拖在旧位置叠出双重影像。像素级门控后：人物块跟当前帧，旧位置照常恢复背景。
+    {
+        auto paint = [](QImage &img, int px) {
+            for (int y = 0; y < img.height(); ++y) {
+                uchar *l = img.scanLine(y);
+                for (int x = 0; x < img.width(); ++x) {
+                    const int v = (x >= px && x < px + 32 && y >= 100 && y < 132) ? 200 : 100;
+                    l[x * 3 + 0] = l[x * 3 + 1] = l[x * 3 + 2] = uchar(v);
+                }
+            }
+        };
+        QImage f(320, 240, QImage::Format_BGR888);
+        VideoFx::Options opt;
+        opt.denoise = {true, 100}; // β=0.45，时域分量拉满
+        paint(f, 40);
+        for (int i = 0; i < 30; ++i) {
+            paint(f, 40 + i * 8); // 人物每帧右移 8px（1/8 图上 1 块/帧）
+            VideoFx::apply(f, opt); // 就地处理（BGR888 无缩放时返回同一缓冲）
+        }
+        paint(f, 40 + 30 * 8);
+        const QImage out = VideoFx::apply(f, opt).convertToFormat(QImage::Format_Grayscale8);
+        const int freshTrail = out.pixel(266, 115) & 0xFF; // 人物 1 帧前刚离开（264~271）：新旧行为分岔点
+        const int oldPos = out.pixel(44, 115) & 0xFF;      // 30 帧前的起点（远期残影）
+        const int person = out.pixel(280, 115) & 0xFF;     // 人物当前位置内部
+        const int farBg = out.pixel(160, 50) & 0xFF;       // 远处静止背景
+        check("幻影回归：人物刚离开的位置无残影（≤108，旧全局 gate≈120 会挂）",
+              freshTrail <= 108, freshTrail);
+        check("幻影回归：人物远期旧位置无残影（≤115）", oldPos <= 115, oldPos);
+        check("幻影回归：人物当前位置保持清晰（≥185）", person >= 185, person);
+        check("幻影回归：远处背景正常（95~105）", farBg >= 95 && farBg <= 105, farBg);
+    }
+
     if (g_fail == 0)
         std::printf("\n全部用例通过\n");
     else

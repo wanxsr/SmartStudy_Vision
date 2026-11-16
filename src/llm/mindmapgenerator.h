@@ -13,6 +13,7 @@
 #include <QString>
 #include <QVector>
 #include <atomic>
+#include <memory>
 
 #include "cardstore.h" // KnowledgeCard（buildMaterialLines 形参）
 
@@ -63,6 +64,8 @@ private:
     bool m_busy = false;
     std::atomic<int> m_generation{0};
     QNetworkReply *m_reply = nullptr; // 在跑请求（供 stop 中止；对象由 LlmUtils 释放）
+    // 云端并发闸排队请求的取消句柄（startRequest 换新；stop 置位撤回还没出队的请求）
+    std::shared_ptr<std::atomic<bool>> m_queueCancel;
     // 第一轮已解析成功、被质量体检退回重试时的成果暂存：重试轮若彻底失败
     //（解析无效）则回落采用它，不让"更好的尝试"毁掉已有的可用结果
     MindMap::Node m_retryFallback;

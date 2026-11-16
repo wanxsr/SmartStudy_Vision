@@ -4,7 +4,6 @@
 
 #include "logger.h"
 #include "processregistry.h"
-#include "silencedetector.h"
 
 #include <QCryptographicHash>
 #include <QDateTime>

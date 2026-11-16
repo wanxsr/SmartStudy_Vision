@@ -15,6 +15,7 @@
 #include <QString>
 #include <QVector>
 #include <atomic>
+#include <memory>
 
 class QNetworkReply;
 
@@ -44,6 +45,8 @@ private:
     bool m_busy = false;
     std::atomic<int> m_generation{0};
     QNetworkReply *m_reply = nullptr; // 在跑请求（供 stop 中止；对象由 LlmUtils 释放）
+    // 云端并发闸排队请求的取消句柄（extractAsync 换新；stop 置位撤回还没出队的请求）
+    std::shared_ptr<std::atomic<bool>> m_queueCancel;
 };
 
 #endif // KNOWLEDGEEXTRACTOR_H

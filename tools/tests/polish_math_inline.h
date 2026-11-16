@@ -185,14 +185,14 @@ static QString applySpokenFractions(const QString &text)
 
 static QString applySpokenDegrees(const QString &text)
 {
-    static const QRegularExpression re(QStringLiteral("([一二三四五六七八九十百]{1,4})度"));
+    static const QRegularExpression re(QStringLiteral("(?<!第)([一二三四五六七八九十百]{1,4})度"));
     QString out;
     int last = 0;
     QRegularExpressionMatchIterator it = re.globalMatch(text);
     while (it.hasNext()) {
         const QRegularExpressionMatch m = it.next();
         const int v = parseSmallNum(m.captured(1));
-        if (v < 2)
+        if (v < 10)
             continue;
         out += text.mid(last, m.capturedStart() - last);
         out += QStringLiteral("%1°").arg(v);

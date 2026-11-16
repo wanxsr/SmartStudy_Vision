@@ -3,7 +3,10 @@
 #include <opencv2/core.hpp>
 #include <opencv2/imgproc.hpp>
 
+#include <QImage>
+
 #include <algorithm>
+#include <cmath>
 #include <vector>
 
 // ===== 帧统计分析实现 =====
@@ -116,6 +119,21 @@ FrameFeatures analyze(const QImage &frame, BlockGrid *blocks)
     cv::Scalar s3 = cv::mean(lapAbs, flat);
     f.noise = cv::countNonZero(flat) > 0 ? s3[0] : 0.0;
 
+    // ---- 模糊度：边缘像素的平均峰值梯度（复用上方 Sobel 幅度图 mag8，实测标定）----
+    // 模糊把边缘能量摊薄：锐利文字边缘 em≈255，轻度糊 ≈110，重糊 ≈65（标定数据见
+    // tools/tests/blurcal_probe.cpp）。高对比硬边（黑白棋盘）会饱和在 255 附近、轻度
+    // 模糊仍偏高——那类内容本来也不需要据 blur 锐化，漏报无害。边缘像素不足 0.2%
+    // （纯色/渐变画面）→ 保持 0：决策不据"测不出"锐化，宁可欠修正。
+    {
+        cv::Mat edgeMask;
+        cv::threshold(mag8, edgeMask, 24, 255, cv::THRESH_BINARY);
+        const double edgePix = static_cast<double>(cv::countNonZero(edgeMask));
+        if (edgePix >= static_cast<double>(L.total()) * 0.002) {
+            const cv::Scalar em = cv::mean(mag8, edgeMask);
+            f.blur = std::clamp(1.0 - (em[0] - 38.0) / 115.0, 0.0, 1.0);
+        }
+    }
+
     // 饱和度：HSV 的 S 通道均值；彩色像素占比（黑白内容判定用）
     cv::Mat hsv;
     cv::cvtColor(bgr, hsv, cv::COLOR_BGR2HSV);
@@ -176,6 +194,14 @@ FrameFeatures analyze(const QImage &frame, BlockGrid *blocks)
             cv::meanStdDev(L, cm, cs, contentMask);
             f.contentBright = cm[0];
             f.contentContrast = cs[0];
+            // 色偏（信息区口径）：Lab a/b 均值偏离中性 128 的程度，|Δ|≈20 起可感知。
+            // 目前仅感知上报（执行层尚无白平衡模块），供诊断与将来接 WB 用。
+            const cv::Scalar aM = cv::mean(labCh[1], contentMask);
+            const cv::Scalar bM = cv::mean(labCh[2], contentMask);
+            f.colorCast = std::clamp(std::sqrt((aM[0] - 128.0) * (aM[0] - 128.0)
+                                               + (bM[0] - 128.0) * (bM[0] - 128.0))
+                                         / 40.0,
+                                     0.0, 1.0);
         } else {
             // 信息像素不足（整屏近白/近黑）：退回全帧值，决策语义不变
             f.contentBright = f.brightness;
@@ -236,6 +262,82 @@ FrameFeatures analyze(const QImage &frame, BlockGrid *blocks)
         f.blackLevel = p1;
         f.medianLevel = p50;
         f.whiteLevel = p99;
+    }
+
+    // ---- 块效应检测（640px 专用分析图，主 320px 图会把 16px 块降到亚像素测不了）----
+    // 压缩块（H.264 宏块 16px / HEVC 变换块 8~32px）在块边界留下周期性梯度条带，
+    // 且**行列两个方向在同一周期上同时对齐**（方形网格）——这是与文字结构（只有
+    // 行方向周期，列向是字间距/笔画的不规则分布）的本质区别。标定探针实测：PPT
+    // 文字行的单轴比值会冲到满格，但双轴取 min 后归零；棋盘式合成块则双轴全高。
+    // 做法：行列梯度投影 → 对 8/16/32px 网格按缩放比换算周期 → 相位搜索取各轴最大
+    // 比值 → 每格取双轴 min → 跨格取 max。比值 ≤1.15 视为无块效应，2.0 拉满。
+    {
+        constexpr int kMidDim = 640;
+        QImage mid = frame;
+        if (qMax(mid.width(), mid.height()) > kMidDim)
+            mid = mid.scaled(kMidDim, kMidDim, Qt::KeepAspectRatio, Qt::FastTransformation);
+        mid = mid.convertToFormat(QImage::Format_BGR888);
+        cv::Mat midBgr(mid.height(), mid.width(), CV_8UC3, mid.bits(), mid.bytesPerLine());
+        cv::Mat midGray;
+        cv::cvtColor(midBgr, midGray, cv::COLOR_BGR2GRAY);
+        cv::Mat gx, gy;
+        cv::Sobel(midGray, gx, CV_16S, 1, 0, 3);
+        cv::Sobel(midGray, gy, CV_16S, 0, 1, 3);
+        cv::Mat ax, ay;
+        cv::convertScaleAbs(gx, ax);
+        cv::convertScaleAbs(gy, ay);
+        cv::Mat colSum, rowSum;
+        cv::reduce(ax, colSum, 0, cv::REDUCE_SUM, CV_64F); // 1×N 列梯度投影
+        cv::reduce(ay, rowSum, 1, cv::REDUCE_SUM, CV_64F); // M×1 行梯度投影
+        const int wMid = midGray.cols, hMid = midGray.rows;
+        std::vector<double> col(wMid), row(hMid);
+        for (int x = 0; x < wMid; ++x)
+            col[x] = colSum.at<double>(0, x) / std::max(1, hMid);
+        for (int y = 0; y < hMid; ++y)
+            row[y] = rowSum.at<double>(y, 0) / std::max(1, wMid);
+        // 单轴最优相位比值：网格线梯度均值 / 非网格线梯度均值
+        auto axisBest = [](const std::vector<double> &v, int T) {
+            const int n = static_cast<int>(v.size());
+            if (n < 3 * T)
+                return 1.0; // 网格线不足 3 条：样本太少不可信
+            double all = 0;
+            for (double x : v)
+                all += x / n;
+            if (all < 0.5)
+                return 1.0; // 近乎纯色：无梯度可聚集，不评
+            double best = 1.0;
+            for (int p = 0; p < T; ++p) {
+                double gSum = 0, rSum = 0;
+                int gN = 0, rN = 0;
+                for (int x = 0; x < n; ++x) {
+                    if ((x - p) % T == 0) {
+                        gSum += v[x];
+                        ++gN;
+                    } else {
+                        rSum += v[x];
+                        ++rN;
+                    }
+                }
+                const double ratio = (gSum / gN) / std::max(1e-6, rSum / std::max(1, rN));
+                if (ratio > best)
+                    best = ratio;
+            }
+            return best;
+        };
+        double best = 1.0;
+        const double colScale = double(wMid) / double(qMax(1, frame.width()));
+        const double rowScale = double(hMid) / double(qMax(1, frame.height()));
+        for (const int g : { 8, 16, 32 }) {
+            const int tc = int(std::lround(double(g) * colScale));
+            const int tr = int(std::lround(double(g) * rowScale));
+            if (tc >= 3 && tr >= 3) {
+                // 双轴取 min：只有两个方向都对齐同一周期才认块效应（防文字行误报）
+                const double both = std::min(axisBest(col, tc), axisBest(row, tr));
+                if (both > best)
+                    best = both;
+            }
+        }
+        f.blockiness = std::clamp((best - 1.15) / 0.85, 0.0, 1.0);
     }
 
     return f;

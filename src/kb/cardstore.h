@@ -77,6 +77,9 @@ public:
                 QString *out) const;
     void setOcr(const QString &path, qint64 timeMs, qint64 videoSize, qint64 videoMtimeMs,
                 const QString &text);
+    // 枚举该视频全部有效帧 OCR（对齐「视频时刻↔讲义页」用）：指纹不符的行跳过不返回
+    QVector<QPair<qint64, QString>> ocrListFor(const QString &path, qint64 videoSize,
+                                               qint64 videoMtimeMs) const;
     void removeOcrFor(const QString &path);
 
 signals:

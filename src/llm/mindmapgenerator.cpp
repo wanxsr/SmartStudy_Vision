@@ -101,6 +101,8 @@ void MindMapGenerator::stop()
 {
     ++m_generation;
     m_busy = false;
+    if (m_queueCancel)
+        m_queueCancel->store(true); // 撤回还在云端闸里排队的请求（不真实发出）
     if (m_reply) {
         QNetworkReply *r = m_reply;
         m_reply = nullptr;
@@ -218,6 +220,7 @@ void MindMapGenerator::generateAsync(const QString &videoPath,
     const int gen = ++m_generation;
     m_reply = nullptr;
     m_hasRetryFallback = false;
+    m_queueCancel = std::make_shared<std::atomic<bool>>(false); // 本轮排队请求的取消句柄
 
     emit stateChanged(QStringLiteral("整理思维导图…"));
     startRequest(gen, videoPath, lines, 0, QString());
@@ -238,6 +241,7 @@ void MindMapGenerator::startRequest(int gen, const QString &videoPath,
     params.presencePenalty = 0.8;
     // 云端并发闸：与其他批量管线（总结/卡片/知识点）并跑时排队而非连环 429
     params.queueIfBusy = true;
+    params.cancelFlag = m_queueCancel; // stop() 可撤回还在闸里排队的请求
 
     // 被质量体检退回的第二次请求：把不达标原因写进提示词纠偏
     QString retryNote;

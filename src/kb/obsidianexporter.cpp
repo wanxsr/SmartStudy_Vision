@@ -506,6 +506,17 @@ int purgeFiles(const QString &videoPath)
              courseDirObj.entryInfoList({QStringLiteral("*.md")}, QDir::Files)) {
             if (!oursPat.match(fi.fileName()).hasMatch())
                 continue; // 不像本程序导出的文件：绝不碰
+            // 内容二次确认（与 exportVideo 孤儿清理同一双保险）：本程序导出的卡片
+            // frontmatter 一定含 card_id: 键——用户自己的日期式命名笔记
+            //（如 10-11-30_会议.md）即便落在课程目录也绝不动
+            bool ours = false;
+            {
+                QFile f(fi.absoluteFilePath());
+                if (f.open(QIODevice::ReadOnly))
+                    ours = f.read(512).contains(QByteArrayLiteral("card_id:"));
+            }
+            if (!ours)
+                continue;
             if (QFile::remove(fi.absoluteFilePath()))
                 ++removed;
         }

@@ -11,8 +11,12 @@
 #define DOCEXPORTER_H
 
 #include <QString>
+#include <QStringList>
 
+#include "cardstore.h"
 #include "docassettypes.h"
+#include "knowledgestore.h"
+#include "mindmap.h"
 
 namespace DocExport {
 
@@ -35,6 +39,17 @@ int exportKeyframeAssets(const QString &videoPath, const QString &mdDir);
 
 // 写文件（用户经文件对话框选定路径；失败返回 false，由调用方提示）
 bool writeFile(const QString &filePath, const QString &markdown);
+
+// ---- 组稿纯函数（原匿名空间，2026-11-13 收敛为导出：DocumentStore 迁移/派生文档
+// ---- 刷新与离线自测共用同一实现，不再各抄一份）----
+QString tsLabel(qint64 ms);
+QString tsLink(qint64 ms, const QString &videoName);
+QString cardToMarkdown(const KnowledgeCard &card, const QString &videoName);
+QString pointToMarkdown(const KnowledgePoint &p, const QString &videoName);
+QString keyframesToMd(const QVector<KeyframeItem> &items, const QString &videoName);
+QString quizToMd(const QVector<QuizItem> &items);
+void appendOutlineLines(const MindMap::Node &node, int depth, QStringList *out,
+                        const QString &videoName);
 
 } // namespace DocExport
 

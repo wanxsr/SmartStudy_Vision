@@ -96,13 +96,18 @@ int main()
             ++g_fail;
         }
     }
-    // 9. 长重叠（>2 字）
+    // 9. 长重叠（>2 字）：重叠 5 字语音 ≥1s，prev.end（含 0.8s 垫尾）明显越过
+    // first.start + 900ms 才是真跨界的时间证据
     {
-        const auto r = Subtitle::mergeBoundaryCues(cue(40000, 45500, "今天我们讲"),
+        const auto r = Subtitle::mergeBoundaryCues(cue(40000, 46300, "今天我们讲"),
                                                    cue(45000, 48000, "今天我们讲二叉树"));
         checkMerge("长重叠合并", r.has_value(), r.value_or(cue(0, 0, "")),
                    "今天我们讲二叉树", 40000, 48000);
     }
+    // 11. 短停顿的真实口语重复（prev.end 盖过 first.start 但没越过垫尾量级）：
+    // 是用户自己重复说的话，不是跨界重复转写——绝不合并（删词=丢用户的字）
+    checkNoMerge("短停顿口语重复不并", cue(43000, 45600, "我们看第一小题"),
+                 cue(45000, 48000, "第一小题很重要"));
     // 10. 重叠取最大匹配
     {
         const auto r = Subtitle::mergeBoundaryCues(cue(43000, 47200, "一二三四"),

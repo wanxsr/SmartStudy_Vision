@@ -15,9 +15,10 @@
 #include <QStringList>
 #include <QUrl>
 
-namespace {
+namespace DocExport {
 
-// ---- 纯函数区（不碰 Store/DB，供 tools/docexporter_selftest.sh 从源码抽取自测）----
+// ---- 纯函数区（不碰 Store/DB，供 tools/docexporter_selftest.sh 从源码抽取自测；
+// ---- 2026-11-13 起收编进 DocExport 命名空间导出——知识文档迁移/派生刷新共用）----
 
 // 时间戳标签：MM:SS / H:MM:SS（与卡片列表、Obsidian 导出同口径：小时位不补零）
 QString tsLabel(qint64 ms)
@@ -168,7 +169,7 @@ QString quizToMd(const QVector<QuizItem> &items)
     return blocks.join(QStringLiteral("\n")) + QStringLiteral("\n");
 }
 
-} // namespace
+} // namespace DocExport（纯函数区结束）
 
 namespace DocExport {
 

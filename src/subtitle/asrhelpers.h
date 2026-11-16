@@ -8,8 +8,6 @@
 #include <QPair>
 #include <QVector>
 
-#include "silencestore.h" // SilenceRange
-
 namespace AsrHelpers {
 
 // 探测媒体是否含有音频流（ffmpeg -i 输出解析 "Audio:"）。识别入口预检用：

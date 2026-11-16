@@ -101,9 +101,9 @@ QVector<QString> parseNumberedLines(const QString &out, int expected)
     // 恢复失败 → 严格路径部分采纳：找到的行照常修正，缺失行留空（保留原文）。
     // 但**行内还嵌着行号标记**的严格行不可信——无换行长行里行首锚定会把后续行
     // 并进第 1 行（实测 "1. 甲乙丙丁3. 戊己庚辛" 吞成一行），整行丢弃保原文。
-    // 正则与 parseNumberedLineMap 的分隔符集保持一致
+    // 分隔符后紧跟数字的不算（3.14、12:30、25.3 这类数值是正文，不是行号）
     static const QRegularExpression inlineMarker(
-        QStringLiteral("\\d\\s*[.、:：)）]"));
+        QStringLiteral("\\d\\s*[.、:：)）](?!\\s*\\d)"));
     for (int i = 0; i < expected; ++i)
         if (!result[i].isEmpty() && inlineMarker.match(result[i]).hasMatch())
             result[i].clear();

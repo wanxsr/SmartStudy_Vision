@@ -42,7 +42,10 @@ public:
     EnhanceAgent(); // 速率限制基准清零（Stage 默认强度是 50，不能直接当基准）
 
     // ---- 执行循环入口（工作线程）----
-    QImage process(const QImage &in, qint64 positionMs);
+    // maxDim：传给 VideoFx::apply 的工作分辨率上限。缺省 -1 = 跟随全局实时上限
+    //（实时链负载自适应）；离线管线必须传 0（全分辨率）——管线按源分辨率校验输出
+    // 帧字节数，默认上限会把 >1920 的源缩帧导致"帧字节数不匹配"整单失败
+    QImage process(const QImage &in, qint64 positionMs, int maxDim = -1);
 
     // ---- 协作接口 / 外部触发（线程安全，GUI 线程可调）----
     void setKeySegments(const QVector<QPair<qint64, qint64>> &segments); // 重点片段(ms)
@@ -62,6 +65,9 @@ public:
     void setStateCallback(StateCallback cb);
     int state() const { return m_state.load(); } // 当前状态（徽章查询用）
     VideoFx::Options lastApplied() const; // 最近一帧实际应用的参数（测试/展示用，无锁快照）
+    // 最近一次退化诊断（检出块效应/低清模糊时给"建议生成 AI 画质副本"引导），空=无。
+    // 工作线程在评估/心跳时刷新；GUI 线程读（互斥锁保护）。
+    QString diagnosis() const;
 
 private:
     // 子步骤（仅工作线程调用，除非另注）
@@ -74,7 +80,8 @@ private:
     VideoFx::Options constrain(const VideoFx::Options &raw,
                                const FrameAnalysis::FrameFeatures &f,
                                bool rangeOnly = false) const;
-    void transitLocked(const VideoFx::Options &params, double score); // →已锁定
+    // deltaIn = 锁定帧的自检分 − 该帧原始分（"增强了几分"，进锁定原因展示）
+    void transitLocked(const VideoFx::Options &params, double score, double deltaIn);
     void transitEvaluating(const QString &reason);                    // →评估中
     void emitState(const QString &reason);
 
@@ -92,6 +99,7 @@ private:
     int m_feedbackCut = 0;         // 过处理负反馈累计回退量（增强恶化过曝/噪声时上调）
     FrameAnalysis::FrameFeatures m_lastFeatures; // 最近评估帧的感知特征（记忆/偏好键）
     bool m_hasLastFeatures = false;
+    QString m_diagnosis;           // 最近退化诊断（块效应/低清模糊引导，空=无；m_cfgMtx 保护）
     float m_lockedFeats[6] = { 0, 0, 0, 0, 0, 0 }; // 锁定/微调基准特征（输入帧口径，与心跳比较同口径）
     // 用户微调偏移（用户值 − AI 基调值）；大变重检测后叠加到新基调
     int m_userOffsets[4] = { 0, 0, 0, 0 };

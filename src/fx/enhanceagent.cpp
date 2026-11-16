@@ -52,10 +52,13 @@ constexpr float kMonoColorfulRatio = 0.03f; // 彩色像素(S>50)占比低于此
 constexpr double kIdealBrightLo = 100.0;
 constexpr double kIdealContrastLo = 40.0;
 constexpr double kIdealSatLo = 0.20;
-constexpr double kNoiseLow = 3.0;   // 噪点低于此值不降噪
+constexpr double kNoiseLow = 5.0;   // 噪点低于此值不降噪（旧值 3：干净压缩源也恒开降噪 → 抹软）
 constexpr double kNoiseFull = 16.0; // 噪点达到此值降噪拉满
 constexpr double kSharpLow = 120.0; // 锐度低于此值才锐化
-constexpr double kSharpNoiseGuard = 5.0; // 噪点高于此值决策侧就不锐化
+constexpr double kSharpNoiseGuard = 5.0; // 噪点高于此值，仅在本帧降噪启用时才放行锐化
+constexpr double kBlockyThresh = 0.30;   // 块效应 ≥ 此值：降噪目标抬到下限以上
+constexpr int kBlockyDenoiseFloor = 22;  // 检出块效应时的降噪目标下限
+constexpr double kBlurThresh = 0.45;     // 边缘峰值模糊度 ≥ 此值：第二证据链启动锐化
 
 // ---- 决策防过头（"效果不自然"的三道闸）----
 constexpr double kDampingFactor = 0.8;  // 决策阻尼：目标改善 80%（欠修正优于过修正，
@@ -112,6 +115,20 @@ constexpr float kHeartbeatFeatDist = 0.10f;
 bool hasHardwareAccel()
 {
     return false;
+}
+
+// ---- 退化诊断（"附着→检测→重附着→停止"闭环的检测出口）----
+// 把"实时增强改善有限"的病灶翻译成用户动作引导（状态栏展示）。
+// 块效应要求强度与噪声同时高：合成棋盘/条纹等图案对齐网格也会推高块效应比值，
+// 但其平坦区没有噪声——噪声是压缩伪影的伴生证据，叠加条件防误报。
+QString buildDiagnosis(const FrameAnalysis::FrameFeatures &f)
+{
+    if (f.blockiness >= 0.5 && f.noise >= 4.0)
+        return QStringLiteral("检出较强块效应（强度 %1）——实时增强改善有限，建议生成 AI 画质副本（课程右键）")
+            .arg(f.blockiness, 0, 'f', 2);
+    if (f.blur >= 0.6 && f.sampleRatio > 0.9)
+        return QStringLiteral("片源模糊（近原生低清采样）——实时增强改善有限，建议生成 AI 画质副本（课程右键）");
+    return QString();
 }
 
 // 4 段强度各 8bit 打包成一个原子字（0~100 均可容纳），供无锁快照读写
@@ -189,7 +206,7 @@ EnhanceAgent::EnhanceAgent()
 
 // ---------------- 执行循环 ----------------
 
-QImage EnhanceAgent::process(const QImage &in, qint64 positionMs)
+QImage EnhanceAgent::process(const QImage &in, qint64 positionMs, int maxDim)
 {
     if (in.isNull())
         return in;
@@ -202,7 +219,7 @@ QImage EnhanceAgent::process(const QImage &in, qint64 positionMs)
         for (int i = 0; i < 4; ++i)
             setStageStrength(&tuned, i,
                              std::clamp(stageStrength(m_locked, i) + m_userOffsets[i], 0, 100));
-        QImage out = VideoFx::apply(in, tuned);
+        QImage out = VideoFx::apply(in, tuned, maxDim);
         m_prev = tuned;
         m_appliedSnapshot.store(packSnapshot(tuned));
         // 变化监测：借用自检分析（一次小图分析），特征漂移/场景通知即重回 AI 检测
@@ -227,7 +244,7 @@ QImage EnhanceAgent::process(const QImage &in, qint64 positionMs)
                 setStageStrength(&applied, i,
                                  std::clamp(stageStrength(m_locked, i) + m_userOffsets[i], 0, 100));
         }
-        QImage out = VideoFx::apply(in, applied);
+        QImage out = VideoFx::apply(in, applied, maxDim);
         m_prev = applied;
         m_appliedSnapshot.store(packSnapshot(applied));
         if (++m_heartbeat >= kHeartbeatFrames) {
@@ -238,6 +255,11 @@ QImage EnhanceAgent::process(const QImage &in, qint64 positionMs)
             FrameAnalysis::BlockGrid blocks;
             const FrameAnalysis::FrameFeatures inFeats = FrameAnalysis::analyze(in, &blocks);
             m_lastFeatures = inFeats; // 保鲜：微调偏好采样/记忆键取当前画面而非陈旧帧
+            {
+                const QString d = buildDiagnosis(inFeats);
+                std::lock_guard<std::mutex> lk2(m_cfgMtx);
+                m_diagnosis = d;
+            }
             float nf[kFeatDims];
             normalizeFeats(inFeats, nf);
             // 增强帧只算自检分（与锁定分同口径：都是增强后画面的分）
@@ -268,6 +290,12 @@ QImage EnhanceAgent::process(const QImage &in, qint64 positionMs)
     const FrameAnalysis::FrameFeatures feats = FrameAnalysis::analyze(in, &blocks);
     m_lastFeatures = feats;
     m_hasLastFeatures = true;
+    {
+        // 退化诊断刷新（块效应/低清模糊 → 用户引导）
+        const QString d = buildDiagnosis(feats);
+        std::lock_guard<std::mutex> lk2(m_cfgMtx);
+        m_diagnosis = d;
+    }
 
     // 场景记忆命中：画面特征与历史锁定画面一致 → 直接采用历史参数（回看/回跳秒锁）
     if (!m_sceneMemory.isEmpty()) {
@@ -284,13 +312,14 @@ QImage EnhanceAgent::process(const QImage &in, qint64 positionMs)
         }
         if (best) {
             const VideoFx::Options safe = constrain(best->params, feats);
-            QImage out = VideoFx::apply(in, safe);
+            QImage out = VideoFx::apply(in, safe, maxDim);
             m_prev = safe;
             m_appliedSnapshot.store(packSnapshot(safe));
+            const double inScore = FrameAnalysis::compositeScore(feats);
             const double score = FrameAnalysis::compositeScore(FrameAnalysis::analyze(out));
             // 自检分与历史分对上 → 秒锁；对不上（画面似是而非/参数被改）→ 走正常评估
             if (std::abs(score - best->score) <= kMemScoreMatchDelta) {
-                transitLocked(safe, score);
+                transitLocked(safe, score, score - inScore);
                 return out;
             }
         }
@@ -307,7 +336,7 @@ QImage EnhanceAgent::process(const QImage &in, qint64 positionMs)
     const VideoFx::Options safe = constrain(target, feats);
 
     // 执行：构建并应用滤镜链（OpenCV 实时链，参数可经 toFfmpegChain 生成等价 FFmpeg 串）
-    QImage out = VideoFx::apply(in, safe);
+    QImage out = VideoFx::apply(in, safe, maxDim);
     m_prev = safe;
     m_appliedSnapshot.store(packSnapshot(safe)); // 无锁快照供 GUI 展示
 
@@ -338,12 +367,13 @@ QImage EnhanceAgent::process(const QImage &in, qint64 positionMs)
     // 首帧分携带爬坡期任意参数/工作区冷启动的偶然性（实测暗帧场景 8.45 vs 6.21 两缘之差
     // 决定永锁/永 unlocking），原始帧分才是"增强有没有把画面弄差"的语义正确的参照；
     // 且暗场等"提亮必然放大噪点"的场景有确定性的收敛目标（把力度收敛到代价可接受处即锁）。
-    const bool notWorse = score >= FrameAnalysis::compositeScore(feats) - kLockNotWorseDelta;
+    const double inScore = FrameAnalysis::compositeScore(feats);
+    const bool notWorse = score >= inScore - kLockNotWorseDelta;
     if (m_evalFrames >= kLockMinEvalFrames && m_stableCount >= kLockStableFrames && notWorse) {
         // 锁定基调 = 决策目标的完整约束、不含过渡期速率限制中间值（避免爬坡中途锁定污染基调）；
         // 锁定后从基调重新限速过渡，画面平滑收敛
         VideoFx::Options settled = constrain(target, feats, /*rangeOnly=*/true);
-        transitLocked(settled, score);
+        transitLocked(settled, score, score - inScore);
     } else if (m_evalFrames >= kEvalMaxFrames) {
         // 两倍窗口仍不满足"变好"（参数在让画面变差/无效）：目标衰减重评，
         // 最多 kMaxRetries 轮后接受当前参数（防死循环）
@@ -356,7 +386,7 @@ QImage EnhanceAgent::process(const QImage &in, qint64 positionMs)
             emitState(QStringLiteral("增强效果未达标，目标已收敛重评"));
         } else {
             VideoFx::Options settled = constrain(target, feats, /*rangeOnly=*/true);
-            transitLocked(settled, score);
+            transitLocked(settled, score, score - inScore);
         }
     }
 
@@ -365,7 +395,7 @@ QImage EnhanceAgent::process(const QImage &in, qint64 positionMs)
 
 // ---------------- 状态机流转 ----------------
 
-// 无锁读取最近应用的参数：从原子快照解包（GUI 轮询用，绝不阻塞工作线程）
+// 最近一帧实际应用的参数：从原子快照解包（GUI 轮询用，绝不阻塞工作线程）
 VideoFx::Options EnhanceAgent::lastApplied() const
 {
     const quint32 snap = m_appliedSnapshot.load();
@@ -381,7 +411,14 @@ VideoFx::Options EnhanceAgent::lastApplied() const
     return o;
 }
 
-void EnhanceAgent::transitLocked(const VideoFx::Options &params, double score)
+// 最近退化诊断（工作线程写 / GUI 读，m_cfgMtx 保护）
+QString EnhanceAgent::diagnosis() const
+{
+    std::lock_guard<std::mutex> lk(m_cfgMtx);
+    return m_diagnosis;
+}
+
+void EnhanceAgent::transitLocked(const VideoFx::Options &params, double score, double deltaIn)
 {
     m_locked = params; // 恒为 AI 纯基调（用户偏移只在应用时叠加，避免双重叠加）
     m_lockedScore = score;
@@ -403,7 +440,12 @@ void EnhanceAgent::transitLocked(const VideoFx::Options &params, double score)
         while (m_sceneMemory.size() > kMemMaxEntries)
             m_sceneMemory.removeFirst();
     }
-    emitState(QStringLiteral("综合分连续稳定，锁定参数"));
+    // 锁定原因带"增强了几分"——效果从感觉变成数字（自检分 − 原始帧分）
+    if (deltaIn >= 0)
+        emitState(QStringLiteral("参数已锁定（增强 +%1 分）").arg(deltaIn, 0, 'f', 1));
+    else
+        emitState(QStringLiteral("参数已锁定（增强 −%1 分，已收敛到保守基调）")
+                      .arg(-deltaIn, 0, 'f', 1));
 }
 
 void EnhanceAgent::transitEvaluating(const QString &reason)
@@ -475,6 +517,10 @@ void EnhanceAgent::clearSceneMemory()
     std::lock_guard<std::mutex> lk(m_stateMtx);
     m_sceneMemory.clear();
     m_hasLastFeatures = false;
+    {
+        std::lock_guard<std::mutex> lk2(m_cfgMtx);
+        m_diagnosis.clear(); // 换片：上一片的退化诊断对新片无意义
+    }
 }
 
 void EnhanceAgent::setKeySegments(const QVector<QPair<qint64, qint64>> &segments)
@@ -665,15 +711,31 @@ VideoFx::Options EnhanceAgent::decide(const FrameAnalysis::FrameFeatures &f, boo
     if (f.noise > kNoiseLow)
         denoise = 20 + static_cast<int>(
                           40 * std::min(1.0, (f.noise - kNoiseLow) / (kNoiseFull - kNoiseLow)));
+    // 块效应（网格边界梯度聚集，独立证据链）→ 降噪目标下限：
+    // "噪声低块效应高"的源只按噪声算会漏掉降噪，块边界平滑是引导滤波够得着的
+    if (f.blockiness >= kBlockyThresh)
+        denoise = qMax(denoise, kBlockyDenoiseFloor + static_cast<int>(18 * f.blockiness));
 
     // 锐度不足且噪点可控 → 锐化段（先降噪后锐化是链序，决策只看当前帧特征）。
-    // 门槛按采样率归一：低分辨率源（近原生采样，压缩伪细节垫高方差）用加倍门槛
+    // 门槛按采样率归一：低分辨率源（近原生采样，压缩伪细节垫高方差）用加倍门槛。
+    // 锐化守卫反转（2026-11-06）：旧逻辑"输入噪点>5 禁锐化"自相矛盾——锐化跑在
+    // 降噪**之后**，降噪已把噪声压掉，输入口径的噪声不该否决后段。现在噪点高时
+    // 只有本帧降噪确实启用才放行锐化（降噪未启用的高噪画面仍然禁）。
+    // 模糊度（边缘峰值梯度衰减）为第二证据链：Laplacian 方差测"整体高频含量"，
+    // 会被压缩伪细节垫高；blur 专测边缘质量，与方差互补。
     const double sharpGate = f.sampleRatio > kLowResSampleRatio
                                  ? kSharpLow * kSharpGateLowRes
                                  : kSharpLow;
+    const bool noiseOkForSharpen = f.noise <= kSharpNoiseGuard || denoise > 0;
     int sharpen = 0;
-    if (f.sharpness < sharpGate && f.noise <= kSharpNoiseGuard)
-        sharpen = 25 + static_cast<int>(50 * std::min(1.0, (sharpGate - f.sharpness) / sharpGate));
+    if (noiseOkForSharpen) {
+        if (f.sharpness < sharpGate)
+            sharpen = 25 + static_cast<int>(50 * std::min(1.0, (sharpGate - f.sharpness) / sharpGate));
+        if (f.blur >= kBlurThresh)
+            sharpen = qMax(sharpen,
+                           20 + static_cast<int>(
+                                    30 * std::min(1.0, (f.blur - kBlurThresh) / (1.0 - kBlurThresh))));
+    }
 
     // ---- 发灰/发雾检测（老片褪色/磁带数字化的主诉）----
     // 黑路：黑位抬而未黑（灰黑）——仅当场景确有暗部且未到"整屏无黑"；
@@ -705,12 +767,12 @@ VideoFx::Options EnhanceAgent::decide(const FrameAnalysis::FrameFeatures &f, boo
     // ---- 内容分类差异化 ----
     if (docLike) {
         // 课件模式：色彩重压且封顶（白底主导下任何对比增益都把近白推成死白，执行层
-        // 软肩只是兜底）；亮度只温和档（执行层 lift 曲线不伤白底）；
-        // 文字密度高时锐化减半（文字边缘自带高频，防振铃）
+        // 软肩只是兜底）；亮度只温和档（执行层 lift 曲线不伤白底）。
+        // 2026-11-06 撤销"文字密度高时锐化减半"——文字恰是课件最需要锐化的对象，
+        // CAS 的软 min/max 在近白区自适应收敛（防过冲是 CAS 的内置特性），旧防振铃
+        // 逻辑矫枉过正，是"课件录屏效果差"的主诉之一。
         vivid = std::min(vivid * 4 / 10, 15);
         tone = qMin(tone, kDocToneCap);
-        if (f.textEdgeFrac >= 0.25f)
-            sharpen = sharpen / 2;
         denoise = denoise * 8 / 10; // 录屏压缩块效应适度处理
     } else if (portraitLike) {
         denoise = qMax(denoise, 35); // 肤色降噪优先
@@ -771,6 +833,9 @@ VideoFx::Options EnhanceAgent::decide(const FrameAnalysis::FrameFeatures &f, boo
     o.denoise = { targets[1] > 0, qBound(0, scale(targets[1]), cap) };
     o.tone = { targets[2] > 0, qBound(0, scale(targets[2]), cap) };
     o.sharpen = { targets[3] > 0, qBound(0, scale(targets[3]), cap) };
+    // 课件模式跳过 CLAHE（白底上放大压缩块 = "脏感"来源）；发雾的课件不跳——
+    // CLAHE 拉开雾里小对比仍是发雾主药
+    o.skipClahe = docLike && haze <= 0.05;
     return o;
 }
 

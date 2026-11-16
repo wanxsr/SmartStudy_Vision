@@ -18,6 +18,7 @@
 #include <QToolButton>
 #include <QTextBrowser>
 #include <QUrl>
+#include <QUrlQuery>
 #include <QVBoxLayout>
 
 #include "llmutils.h" // formatDuration（画面行时间标签）
@@ -68,6 +69,13 @@ QString AssistantDialog::linkifyTimestamps(const QString &plain)
     }
     out += escaped.mid(last);
     return out.replace(QLatin1Char('\n'), QStringLiteral("<br>"));
+}
+
+// 全锚点链接化：时间戳之后补讲义页码（实现收敛在 LlmUtils::linkifyPageRefs 单处）。
+// 换行 → <br> 放最后一步，与 linkifyTimestamps 的口径一致
+QString AssistantDialog::linkifyAll(const QString &plain, const QStringList &docPaths)
+{
+    return LlmUtils::linkifyPageRefs(linkifyTimestamps(plain), docPaths);
 }
 
 AssistantDialog::AssistantDialog(QWidget *parent)
@@ -221,6 +229,19 @@ QWidget *AssistantDialog::buildChatColumn(QWidget *parent)
         if (frag.startsWith(QStringLiteral("t="))) {
             // 时间戳链接 #t=秒 → 播放器跳转
             emit seekRequested(qint64(frag.mid(2).toDouble() * 1000));
+        } else if (url.scheme() == QLatin1String("pdfpage")) {
+            // 讲义页码链接 → 打开 PDF 查看器定位该页（候选文档表编码在 path，
+            // 多份时主窗口按"哪份有此页"消歧）
+            const QString path = url.path(); // QUrl 已做 percent 解码，候选表原样还原
+            const QString docList = path.startsWith(QLatin1Char('/')) ? path.mid(1) : path;
+            QUrlQuery q(url);
+            emit openPdfPageRequested(docList, q.queryItemValue(QStringLiteral("n")).toInt());
+        } else if (url.scheme() == QLatin1String("paperdl")) {
+            // 文献「📥 入库」链接 → 主窗口下载 PDF 并挂到当前视频讲义（idx=结果集下标）
+            bool idxOk = false;
+            const int idx = url.path().remove(QLatin1Char('/')).toInt(&idxOk);
+            if (idxOk)
+                emit downloadPaperRequested(idx);
         } else if (frag == QStringLiteral("retry")) {
             // 失败重试（市面 AI 助手同款）：重发最近一句
             if (!m_busy && !m_lastUserText.isEmpty()) {
@@ -443,6 +464,12 @@ void AssistantDialog::render()
     html += QStringLiteral("<style>"
                            "p { margin:5px 0; line-height:1.45; }"
                            "a { color:#4A90D9; }"
+                           // 文献对比表（样式蓝本 mdrender.cpp styleBlock；对话列窄，
+                           // padding 收小字号降一档防撑爆）
+                           "table { border-collapse:collapse; margin:4px 0; }"
+                           "th { border:1px solid #555555; padding:2px 6px; background:#333333;"
+                           " font-size:12px; }"
+                           "td { border:1px solid #555555; padding:2px 6px; font-size:12px; }"
                            "</style>");
     for (const Entry &e : m_entries) {
         switch (e.role) {

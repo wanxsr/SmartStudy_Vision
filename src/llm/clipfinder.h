@@ -13,6 +13,8 @@
 #include <QPair>
 #include <QString>
 #include <QVector>
+#include <atomic>
+#include <memory>
 
 class QNetworkReply;
 
@@ -54,6 +56,8 @@ private:
     bool m_busy = false;
     GenerationGuard m_generation;
     QNetworkReply *m_reply = nullptr; // 在跑请求（供 stop 中止；对象由 LlmUtils 释放）
+    // 云端并发闸排队请求的取消句柄（每次 findAsync/labelAsync 换新；stop 置位撤回还没出队的请求）
+    std::shared_ptr<std::atomic<bool>> m_queueCancel;
 
     // ---- findAsync 的运行状态（分段串行）----
     QString m_path;

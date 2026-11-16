@@ -54,6 +54,10 @@ public:
     // 纯文本 → HTML：转义后把 [HH:MM:SS] 换成可点链接（anchor "#t=秒"）
     static QString linkifyTimestamps(const QString &plain);
 
+    // 全锚点链接化：时间戳 + 讲义页码 [页 N]（docPaths=候选 PDF 表，点击端消歧用）。
+    // 成稿收尾统一走这里——页码锚点的实现收敛在 LlmUtils::linkifyPageRefs 一处
+    static QString linkifyAll(const QString &plain, const QStringList &docPaths);
+
     // 时间引用（[MM:SS]/[HH:MM:SS]，兼容全角【】）的统一识别与换算——对话链接化/
     // 自动嵌帧/点击跳转全链路共用这一份，保证模型换种括号也能点、也能配图
     static const QRegularExpression &timestampRegex();
@@ -64,6 +68,10 @@ signals:
     void seekRequested(qint64 ms);
     void stopRequested();    // 生成/作答中点「暂停」（主窗口中止在途请求）
     void newChatRequested(); // 「新对话」（主窗口重置意图引擎的对话历史）
+    // 讲义页码链接被点（docList=候选 PDF 绝对路径表 '|' 分隔；多份时主窗口消歧）
+    void openPdfPageRequested(const QString &docList, int page);
+    // 文献「📥 入库」链接被点（idx=本次检索结果集的下标，主窗口下载 PDF 并挂讲义）
+    void downloadPaperRequested(int idx);
 
 protected:
     bool eventFilter(QObject *watched, QEvent *event) override; // 标题条拖动移动窗口

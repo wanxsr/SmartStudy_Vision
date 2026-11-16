@@ -40,6 +40,15 @@ void VideoFxWorker::configure(const VideoFx::Options &opt)
     ++m_paramsVersion; // 参数变了：静止复用缓存作废（工作线程检测到版本变化即重置）
 }
 
+void VideoFxWorker::resetForNewMedia()
+{
+    std::lock_guard<std::mutex> lk(m_mtx);
+    // 换片：上片的静止跳帧状态（收敛输出帧/网格采样/静止计数）对新片毫无意义——
+    // 若新片首场景在网格采样上与旧帧恰好近似，会把旧片画面当"静止收敛帧"推给新片。
+    // bump 版本号即可：工作线程检测到版本变化即清 m_stillCount/m_lastOut/m_prevSamples 链
+    ++m_paramsVersion;
+}
+
 void VideoFxWorker::submit(const QImage &frame, qint64 positionMs)
 {
     if (frame.isNull())
@@ -121,11 +130,13 @@ void VideoFxWorker::run()
             stillGate = m_stillGate;
         }
 
-        // 参数版本变化（configure/setProcessHook 被调用过）：静止复用缓存作废
+        // 参数版本变化（configure/setProcessHook/resetForNewMedia 被调用过）：静止
+        // 复用缓存作废（换片时旧片的采样/收敛帧/计数一并清掉）
         if (m_seenParamsVersion != m_paramsVersion) {
             m_seenParamsVersion = m_paramsVersion;
             m_stillCount = 0;
             m_lastOut = QImage();
+            m_prevSamples.clear();
         }
 
         // ---- 静态跳帧（第一梯队⑧）：画面静止 + 参数未变 + 门放行 → 复用上帧输出 ----
@@ -168,13 +179,21 @@ void VideoFxWorker::run()
         if (still && m_stillCount == kStillSkipFrames && gateOk)
             m_lastOut = out;
 
-        // 负载自适应：丢帧多 → 降低工作分辨率（降质不降帧率）；持续无丢帧 → 升回
+        // 负载降级阶梯（2026-11-06）：丢帧优先砍"最贵且最致糊"的段，不先降分辨率——
+        // 保帧率同时保清晰度。L1 砍降噪 → L2 工作档降 1280 → L3 再砍锐化 → L4 整链旁路。
+        // 逐级恢复（每级一个观察期，防一个恢复期连跳多级）；静止段秒回帧会让
+        // cleanStreak 快速累积、自然逐级回升。工作分辨率由 setDegradeLevel 级联管理。
         const int drops = m_drops.exchange(0, std::memory_order_relaxed);
         if (drops >= kDropThreshold) {
-            VideoFx::setWorkResolution(1280);
+            if (m_degrade < 4) {
+                ++m_degrade;
+                VideoFx::setDegradeLevel(m_degrade);
+            }
             m_cleanStreak = 0;
-        } else if (++m_cleanStreak > kRestoreCleanFrames) {
-            VideoFx::setWorkResolution(1920);
+        } else if (++m_cleanStreak > kRestoreCleanFrames && m_degrade > 0) {
+            --m_degrade;
+            VideoFx::setDegradeLevel(m_degrade);
+            m_cleanStreak = 0;
         }
 
         if (sink)

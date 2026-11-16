@@ -508,6 +508,8 @@ void KnowledgeExtractor::stop()
 {
     ++m_generation;
     m_busy = false;
+    if (m_queueCancel)
+        m_queueCancel->store(true); // 撤回还在云端闸里排队的请求（不真实发出）
     if (m_reply) {
         QNetworkReply *r = m_reply;
         m_reply = nullptr;
@@ -541,6 +543,7 @@ void KnowledgeExtractor::extractAsync(const QString &videoPath, const QString &s
     m_busy = true;
     const int gen = ++m_generation;
     m_reply = nullptr;
+    m_queueCancel = std::make_shared<std::atomic<bool>>(false); // 本轮排队请求的取消句柄
 
     emit stateChanged(QStringLiteral("抽取知识点…"));
 
@@ -549,6 +552,7 @@ void KnowledgeExtractor::extractAsync(const QString &videoPath, const QString &s
     // 4096 对 40 条「行号. 术语 | 别名」足够；默认 glm-4-flash-250414 非推理则更宽裕。
     params.maxNewTokens = 4096;
     params.queueIfBusy = true; // 云端并发闸：与总结并跑时排队而非连环 429
+    params.cancelFlag = m_queueCancel; // stop() 可撤回还在闸里排队的请求
     params.temperature = 0.2;
 
     QNetworkReply *reply = LlmUtils::postChat(

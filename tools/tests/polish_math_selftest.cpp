@@ -114,6 +114,9 @@ int main()
            QStringLiteral("温度30°"));
     checkS("一度（副词）不转", applySpokenDegrees(QStringLiteral("他一度下降")),
            QStringLiteral("他一度下降"));
+    // <10 的中文数字度数多为副词/量词用法（二度当选、三度蝉联），不转角度符号
+    checkS("二度（副词）不转", applySpokenDegrees(QStringLiteral("他二度当选")),
+           QStringLiteral("他二度当选"));
     checkS("温度/制度（无数词前缀）不转", applySpokenDegrees(QStringLiteral("这个制度很好")),
            QStringLiteral("这个制度很好"));
     checkS("三十六度→36°", applySpokenDegrees(QStringLiteral("体温三十六度")),

@@ -25,6 +25,7 @@ public:
 
     // 以下在 GUI 线程调用
     void configure(const VideoFx::Options &opt); // 改变各段开关/强度(即时生效，手动模式)
+    void resetForNewMedia(); // 换片：清静止跳帧缓存（上片收敛帧不得带进新片）
     void submit(const QImage &frame, qint64 positionMs); // 入队最新帧（带播放位置）；处理中则只保留这一帧
     void setResultSink(const std::function<void(const QImage &)> &sink); // 结果在工作线程回调
     // 处理钩子（画质 Agent）：设置后 run() 走 hook 而非 VideoFx::apply；空 = 手动模式
@@ -54,10 +55,11 @@ private:
     quint64 m_paramsVersion = 0;   // GUI 线程 configure/setProcessHook 时递增
     quint64 m_seenParamsVersion = 0;
     std::thread m_thread;
-    // 负载自适应：submit 时上一帧未处理完即计一次丢帧；工作线程据此降/升工作分辨率
-    // （降质不降帧率：1920 ↔ 1280，滞回防抖）
+    // 负载自适应：submit 时上一帧未处理完即计一次丢帧；工作线程据此驱动降级阶梯
+    // （L1 砍降噪 → L2 降 1280 → L3 砍锐化 → L4 整链旁路，滞回防抖，逐级恢复）
     std::atomic<int> m_drops { 0 };
     int m_cleanStreak = 0;
+    int m_degrade = 0; // 当前降级级数（仅工作线程触碰）
 };
 
 #endif // VIDEOFXWORKER_H

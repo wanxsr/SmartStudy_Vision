@@ -15,7 +15,9 @@
 #include <QSet>
 #include <QStringList>
 #include <QVector>
+#include <atomic>
 #include <functional>
+#include <memory>
 
 class QNetworkReply;
 
@@ -77,6 +79,8 @@ private:
     bool m_busy = false;
     GenerationGuard m_generation;
     QSet<QNetworkReply *> m_replies;         // 在途在线请求（供 stop 全部中止）
+    // 云端并发闸排队请求的取消句柄（generateAsync 换新；stop 置位撤回还没出队的请求）
+    std::shared_ptr<std::atomic<bool>> m_queueCancel;
 
     QStringList m_mapQueue;                    // 一批待跑提示词
     QVector<QString> m_mapResults;             // 按块下标归位的结果（空=失败跳过）

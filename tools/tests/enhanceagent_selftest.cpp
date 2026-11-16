@@ -756,6 +756,66 @@ int main()
         check("T23 褪色白卡增强后评分不再倒退（增强 ≥ 原图−1）", sEnh >= sRaw - 1.0, sEnh - sRaw);
     }
 
+    // ================= T24 退化检测方向性：模糊/块效应/色偏（2026-11-06） =================
+    {
+        // 模糊度载体用"白底+黑字"（真实课件边缘，em 实测 255→110→65 可分）——
+        // 高对比硬边棋盘会饱和在 255 附近，轻度模糊后仍偏高，测不出方向性
+        QImage text(kW, kH, QImage::Format_RGB888);
+        text.fill(qRgb(245, 245, 245));
+        for (int y = 16; y < kH - 60; y += 16)
+            for (int x = 20; x < kW - 40; x += 3)
+                text.setPixel(x, y, qRgb(30, 30, 30));
+        QImage textBlur = text.scaled(kW / 2, kH / 2, Qt::IgnoreAspectRatio,
+                                      Qt::SmoothTransformation)
+                              .scaled(kW, kH, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+        const auto fTextSharp = analyze(text);
+        const auto fTextBlur = analyze(textBlur);
+        check("T24 模糊帧 blur 显著高于清晰帧（Δ≥0.15）",
+              fTextBlur.blur > fTextSharp.blur + 0.15, fTextBlur.blur - fTextSharp.blur);
+        check("T24 清晰文字帧 blur 处于低位（<0.3）", fTextSharp.blur < 0.3, fTextSharp.blur);
+
+        // 块效应：8px 棋盘（双轴同时周期对齐=合成块效应）必须高；
+        // PPT 文字行（只有行方向周期）双轴取 min 后必须归零——防课件页被误开降噪
+        QImage smoothGrad(kW, kH, QImage::Format_RGB888);
+        for (int y = 0; y < kH; ++y)
+            for (int x = 0; x < kW; ++x) {
+                const int v = 60 + x * 120 / kW;
+                smoothGrad.setPixel(x, y, qRgb(v, v, v));
+            }
+        const auto fChecker = analyze(makeBwTextured());
+        const auto fGrad = analyze(smoothGrad);
+        check("T24 周期纹理块效应高于平滑渐变（Δ≥0.1）",
+              fChecker.blockiness > fGrad.blockiness + 0.1,
+              fChecker.blockiness - fGrad.blockiness);
+        check("T24 文字行不误报块效应（双轴取 min，<0.3）", fTextSharp.blockiness < 0.3,
+              fTextSharp.blockiness);
+
+        // 色偏：中性灰 vs 偏暖灰——偏色的 cast 必须显著更高
+        QImage tinted(kW, kH, QImage::Format_RGB888);
+        tinted.fill(qRgb(150, 140, 110)); // 偏黄（红+绿高、蓝低）
+        const auto fTint = analyze(tinted);
+        const auto fNeutral = analyze(makeFlatGray());
+        check("T24 偏色帧 cast 显著高于中性灰（Δ≥0.15）",
+              fTint.colorCast > fNeutral.colorCast + 0.15,
+              fTint.colorCast - fNeutral.colorCast);
+    }
+
+    // ================= T25 锐化守卫反转：降噪启用时高噪画面仍锐化（2026-11-06） =================
+    {
+        // 暗+噪+糊：旧决策输入噪>5 → 锐化恒 0（与"先降噪后锐化"链序自相矛盾）；
+        // 新逻辑本帧降噪启用 → 放行锐化（模糊度/锐度证据链生效）
+        EnhanceAgent agent;
+        VideoFx::Options locked;
+        agent.setStateCallback([&](int st, const VideoFx::Options &p, const QString &) {
+            if (st == EnhanceAgent::Locked)
+                locked = p;
+        });
+        feed(agent, makeDarkNoisyBlurry(), 120, 100000);
+        check("T25 前置：已锁定", agent.state() == EnhanceAgent::Locked, agent.state());
+        check("T25 高噪+降噪启用时锐化放行", locked.sharpen.on && locked.sharpen.strength > 0,
+              locked.sharpen.strength);
+    }
+
     std::printf(g_fail ? "\n%d 项失败\n" : "\n全部通过\n", g_fail);
     return g_fail ? 1 : 0;
 }

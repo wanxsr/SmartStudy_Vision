@@ -2,18 +2,36 @@
 
 #include <QFile>
 
+#include <algorithm>
+
 SubtitleStore &SubtitleStore::instance()
 {
     static SubtitleStore store;
     return store;
 }
 
+namespace {
+// 存储按 start 有序是下游一切二分/归并/窗口操作的前提（mergeIntoStore 的注释契约、
+// 叠加层"当前句"查找、续识别去重）。乱序输入（劣质 SRT 转换器的产物真实存在）
+// 会让这些操作错删错排 → 时间轴错乱。统一在写入入口排序兜底。
+void sortCues(QVector<Subtitle::Cue> &cues)
+{
+    std::sort(cues.begin(), cues.end(),
+              [](const Subtitle::Cue &a, const Subtitle::Cue &b) {
+                  return a.start != b.start ? a.start < b.start : a.end < b.end;
+              });
+}
+} // namespace
+
 void SubtitleStore::setCues(const QString &videoPath, const QVector<Subtitle::Cue> &cues)
 {
-    if (cues.isEmpty())
+    if (cues.isEmpty()) {
         m_store.remove(videoPath);
-    else
-        m_store.insert(videoPath, cues);
+    } else {
+        QVector<Subtitle::Cue> sorted = cues;
+        sortCues(sorted);
+        m_store.insert(videoPath, sorted);
+    }
     emit cuesChanged(videoPath);
 }
 
@@ -86,9 +104,10 @@ bool SubtitleStore::loadFromSrt(const QString &videoPath, const QString &srtPath
     QFile f(srtPath);
     if (!f.open(QIODevice::ReadOnly))
         return false;
-    const QVector<Subtitle::Cue> cues = Subtitle::parseSrt(f.readAll());
+    QVector<Subtitle::Cue> cues = Subtitle::parseSrt(f.readAll());
     if (cues.isEmpty())
         return false;
+    sortCues(cues); // 乱序 SRT（劣质转换器产物）按时间轴归位
     m_store.insert(videoPath, cues);
     m_complete[videoPath] = true;    // SRT 导入视为完整成稿（无需优化）
     m_recognized[videoPath] = true;

@@ -572,6 +572,29 @@ void CardStore::setOcr(const QString &path, qint64 timeMs, qint64 videoSize,
             QStringLiteral("知识卡片库：OCR 缓存写入失败：%1").arg(q.lastError().text()));
 }
 
+QVector<QPair<qint64, QString>> CardStore::ocrListFor(const QString &path, qint64 videoSize,
+                                                      qint64 videoMtimeMs) const
+{
+    QVector<QPair<qint64, QString>> out;
+    if (path.isEmpty() || !ensureDb())
+        return out;
+    QSqlQuery q(db());
+    q.prepare(QStringLiteral(
+        "SELECT time_ms, video_size, video_mtime, ocr_text FROM frame_ocr "
+        "WHERE path = ? ORDER BY time_ms"));
+    q.addBindValue(path);
+    if (!q.exec())
+        return out;
+    while (q.next()) {
+        // 指纹不符的行=视频改动前的旧缓存（ocrFor 同口径）：跳过不返回，留给
+        // 下一轮卡片管线按新指纹重录
+        if (q.value(1).toLongLong() != videoSize || q.value(2).toLongLong() != videoMtimeMs)
+            continue;
+        out.append({ q.value(0).toLongLong(), q.value(3).toString() });
+    }
+    return out;
+}
+
 void CardStore::removeOcrFor(const QString &path)
 {
     if (path.isEmpty() || !ensureDb())

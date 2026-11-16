@@ -76,11 +76,14 @@ signals:
     void failed(const QString &videoPath, const QString &reason);
 
 private:
-    // 组检索材料（字幕选段/知识点/卡片）。普通答疑：词面打捞相关段落。
+    // 组检索材料（字幕选段/知识文档/讲义页）。普通答疑：词面打捞相关段落。
     QString retrieve(const QString &videoPath, const QStringList &terms,
                      qint64 positionMs) const;
-    // 知识点库 + 本视频知识卡片命中（普通答疑与提炼段材料共用）
-    QString retrieveKnowledgeAndCards(const QString &videoPath, const QStringList &terms) const;
+    // 讲义/论文检索（第三材料源）：关联 PDF 的逐页文本词面命中（页码随行，供 [页 N] 锚点）
+    QString retrieveHandouts(const QString &videoPath, const QStringList &terms) const;
+    // 知识文档检索（documents 表词面命中，双层架构新源；替代旧知识点/卡片容器）
+    QString retrieveDocuments(const QString &videoPath, const QStringList &terms) const;
+    QString typeLabelOf(const QString &type) const; // 文档类型 → 中文徽章（材料行用）
 
     // ---- 提炼多路任务（分块字幕 + 视觉扫帧批次，见 askAsync 的 extract 分支）----
     struct VisionBatch

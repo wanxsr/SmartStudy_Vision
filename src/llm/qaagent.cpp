@@ -1,11 +1,12 @@
 #include "qaagent.h"
 
-#include "cardstore.h"
+#include "documentstore.h"
 #include "framegrabber.h"
-#include "knowledgestore.h"
 #include "llmutils.h"
 #include "logger.h"
 #include "mediautils.h"
+#include "pdfaligner.h"
+#include "pdfdocstore.h"
 #include "settingsdialog.h"
 #include "subtitlestore.h"
 
@@ -26,6 +27,8 @@ namespace {
 
 constexpr int kTranscriptBudget = 4000;    // 检索命中的字幕选段字符预算
 constexpr int kPositionBudget = 1200;      // 当前播放位置附近的字幕字符预算
+constexpr int kHandoutBudget = 2500;       // 讲义/论文命中选段字符预算
+constexpr int kMaxHandoutPages = 8;        // 参与材料的讲义页数上限（按命中词数优先）
 constexpr qint64 kContextWindowMs = 60000; // 命中点/播放位置前后各取多大时间窗
 constexpr int kMaxTerms = 12;              // 参与检索的词数上限（切词后多为短词，放宽些）
 constexpr int kMaxHitAnchors = 16;         // 参与展开的命中锚点数上限（按命中词数优先）
@@ -383,60 +386,123 @@ QString QaAgent::retrieve(const QString &videoPath, const QStringList &terms,
         }
     }
 
-    material += retrieveKnowledgeAndCards(videoPath, terms);
+    // 双层架构（2026-11-13）：知识点/卡片中间容器撤出检索面——材料=字幕两源 + 讲义页
+    //（retrieveHandouts），加上 documents 知识文档词面命中（新第三源）。
+    material += retrieveHandouts(videoPath, terms);
+    material += retrieveDocuments(videoPath, terms);
     return material;
 }
 
-// 知识点库 + 本视频知识卡片命中（普通答疑与提炼段材料共用）
-QString QaAgent::retrieveKnowledgeAndCards(const QString &videoPath,
-                                           const QStringList &terms) const
+// 知识文档检索（documents 表词面命中）：标题或正文含任一检索词即收录（title 优先）。
+// 行格式 "[类型·标题] 正文前 N 字"——知识文档是 Agent 产出的正式知识（总结/对比/
+// 文献点评等），作为答疑材料比旧"卡片/知识点"更完整且无重复中间层。
+QString QaAgent::retrieveDocuments(const QString &videoPath, const QStringList &terms) const
 {
-    QString material;
-    if (!terms.isEmpty()) {
-        const auto hits = KnowledgeStore::instance().search(terms, 6);
-        QString kn;
-        for (const auto &h : hits) {
-            if (!h.point.snippet.isEmpty())
-                kn += QStringLiteral("- %1：%2\n").arg(h.point.term, h.point.snippet);
+    if (terms.isEmpty())
+        return QString();
+    QStringList lines;
+    for (const KnowledgeDocument &d : DocumentStore::instance().allDocuments()) {
+        // 只取挂靠当前视频（或无挂靠的全局文献类）文档，防止跨视频材料串台
+        const bool bound = d.sourcePath == videoPath;
+        const bool globalLit = d.sourcePath.isEmpty()
+                               && (d.type == QStringLiteral("literature")
+                                   || d.type == QStringLiteral("comparison"));
+        if (!bound && !globalLit)
+            continue;
+        int score = 0;
+        for (const QString &t : terms) {
+            if (d.title.contains(t, Qt::CaseInsensitive))
+                score += 2;
+            if (d.bodyMd.contains(t, Qt::CaseInsensitive))
+                ++score;
         }
-        if (!kn.isEmpty())
-            material += QStringLiteral("相关知识点：\n%1\n").arg(kn);
+        if (score <= 0)
+            continue;
+        lines << QStringLiteral("- [%1] %2（命中权重 %3）")
+                     .arg(typeLabelOf(d.type), d.title, QString::number(score));
+        if (lines.size() >= 6)
+            break;
     }
-
-    if (!terms.isEmpty()) {
-        const auto cards = CardStore::instance().cardsFor(videoPath);
-        QStringList lines;
-        for (const auto &c : cards) {
-            if (c.type == KnowledgeCard::Qa)
-                continue; // 答疑卡不进 aux：把上次问答的回答文本回灌成材料，会让提炼的
-                          // 本地诚实短路失效（aux 非空即不短路），且等于拿旧回答再喂模型
-            bool hit = false;
-            for (const QString &t : terms) {
-                if (c.title.contains(t, Qt::CaseInsensitive)) {
-                    hit = true;
-                    break;
-                }
-                for (const QString &k : c.keywords) {
-                    if (k.contains(t, Qt::CaseInsensitive)) {
-                        hit = true;
-                        break;
-                    }
-                }
-                if (hit)
-                    break;
-            }
-            if (hit && !c.summary.isEmpty())
-                lines << QStringLiteral("- [%1] %2：%3")
-                             .arg(LlmUtils::formatDuration(c.startMs / 1000), c.title, c.summary);
-            if (lines.size() >= 6)
-                break;
-        }
-        if (!lines.isEmpty())
-            material += QStringLiteral("相关知识卡片：\n%1\n")
-                            .arg(lines.join(QStringLiteral("\n")));
-    }
-    return material;
+    if (lines.isEmpty())
+        return QString();
+    return QStringLiteral("相关知识文档（全文可在知识库查看）：\n%1\n")
+        .arg(lines.join(QStringLiteral("\n")));
 }
+
+QString QaAgent::typeLabelOf(const QString &type) const
+{
+    if (type == QLatin1String("summary"))
+        return QStringLiteral("总结");
+    if (type == QLatin1String("literature"))
+        return QStringLiteral("文献点评");
+    if (type == QLatin1String("comparison"))
+        return QStringLiteral("对比");
+    if (type == QLatin1String("qa_note"))
+        return QStringLiteral("问答笔记");
+    if (type == QLatin1String("card"))
+        return QStringLiteral("知识卡片");
+    return type;
+}
+
+// 讲义/论文检索（第三材料源）：关联 PDF 的逐页文本词面命中，行格式 "[文件名·页 N] 文本"。
+// ASCII 词走词边界匹配（论文英文词多，子串匹配噪声大——与 PdfAlign::termHitCount 同口径），
+// CJK 走 contains。命中页按词种数优先、预算内取前 K 页，按文档+页序回喂
+// （模型引用页码与文档顺序一致）。答案引用讲义内容时句末标 [页 N]——由
+// 主窗口 linkifyAnswer 统一转成可点链接。
+QString QaAgent::retrieveHandouts(const QString &videoPath, const QStringList &terms) const
+{
+    if (terms.isEmpty())
+        return QString();
+    const QStringList pdfs = PdfDocStore::instance().pdfsForVideo(videoPath);
+    if (pdfs.isEmpty())
+        return QString();
+    struct HandoutHit
+    {
+        int score = 0;
+        int page = 0;
+        QString name;
+        QString text;
+    };
+    QVector<HandoutHit> hits;
+    for (const QString &pdf : pdfs) {
+        const QString name = QFileInfo(pdf).completeBaseName();
+        for (const PdfPageText &p : PdfDocStore::instance().pagesFor(pdf)) {
+            if (p.text.trimmed().isEmpty())
+                continue; // 扫描页未识别/空白页：无材料价值
+            const int score = PdfAlign::termHitCount(p.text, terms);
+            if (score > 0)
+                hits.append({ score, p.page, name, p.text });
+        }
+    }
+    if (hits.isEmpty())
+        return QString();
+    // 命中词数降序（稳定排序：同分保持文档/页顺序），预算内取前 K 页
+    std::stable_sort(hits.begin(), hits.end(),
+                     [](const HandoutHit &a, const HandoutHit &b) { return a.score > b.score; });
+    QVector<HandoutHit> picked;
+    int budget = kHandoutBudget;
+    for (const HandoutHit &h : hits) {
+        if (picked.size() >= kMaxHandoutPages)
+            break;
+        const QString line = QStringLiteral("[%1·页 %2] %3\n").arg(h.name).arg(h.page).arg(h.text);
+        if (line.size() > budget)
+            continue; // 放不下：留预算给后面更短的页
+        budget -= line.size();
+        picked.append(h);
+    }
+    if (picked.isEmpty())
+        return QString();
+    // 回喂按文档+页序整理
+    std::stable_sort(picked.begin(), picked.end(), [](const HandoutHit &a, const HandoutHit &b) {
+        return a.name == b.name ? a.page < b.page : a.name < b.name;
+    });
+    QString pickedText;
+    for (const HandoutHit &h : picked)
+        pickedText += QStringLiteral("[%1·页 %2] %3\n").arg(h.name).arg(h.page).arg(h.text);
+    return QStringLiteral("相关讲义/论文选段（引用其中内容时句末标注 [页 N]，照抄行首页号）：\n%1\n")
+        .arg(pickedText);
+}
+
 
 QString QaAgent::scanDirFor(const QString &video) const
 {
@@ -510,12 +576,16 @@ void QaAgent::askAsync(const QString &videoPath, const QString &question, qint64
             // 编造时间戳。问的词在材料里零命中/无材料时，本地直接如实回答，
             // 不给模型自由发挥的机会（也省一次 API）。
             const bool hasCues = !SubtitleStore::instance().cues(videoPath).isEmpty();
-            const QString msg = hasCues
-                ? QStringLiteral("本视频的字幕与卡片材料里没有找到与问题相关的内容，"
+            const bool hasHandouts = !PdfDocStore::instance().pdfsForVideo(videoPath).isEmpty();
+            const QString msg = (hasCues || hasHandouts)
+                ? QStringLiteral("本视频的字幕、卡片与讲义材料里没有找到与问题相关的内容，"
                                  "无法依据材料回答。可以换个说法提问，"
                                  "或对当前播放位置问「现在这里在讲什么」。")
-                : QStringLiteral("该视频还没有字幕材料，无法依据内容回答；"
-                                 "等字幕识别完成后再问即可。");
+                : hasCues
+                    ? QStringLiteral("该视频还没有讲义材料，字幕材料里也没找到相关内容；"
+                                     "可以关联讲义/论文 PDF 后再问。")
+                    : QStringLiteral("该视频还没有字幕或讲义材料，无法依据内容回答；"
+                                     "等字幕识别完成或关联讲义 PDF 后再问即可。");
             m_busy = false;
             emit finished(m_path, m_question, msg);
             return;
@@ -523,9 +593,11 @@ void QaAgent::askAsync(const QString &videoPath, const QString &question, qint64
         emit stateChanged(QStringLiteral("正在检索并作答…"));
         postSingle(QStringLiteral(
             "你是网课答疑助手。请只依据下面的材料用中文回答用户问题；"
-            "引用到材料中某处内容时，在句末标注该处的 [时:分:秒] 时间（照抄材料里的时间）。\n"
+            "引用到材料中某处内容时，在句末标注该处的 [时:分:秒] 时间（照抄材料里的时间）。"
+            "若引用了「相关讲义/论文选段」（[文件名·页 N] 行）里的内容，句末改标该行的 [页 N]"
+            "（照抄行首页号，只写页号不带文件名）。\n"
             "材料里没有依据的内容不要编造；材料不足时如实说明。"
-            "每个 [时:分:秒] 都必须逐字来自材料，禁止编造材料里不存在的时间。"
+            "每个 [时:分:秒] 和 [页 N] 都必须逐字来自材料，禁止编造材料里不存在的时间或页号。"
             "若问题带「这里/现在/这段」等指代，优先依据「当前播放位置附近」的材料。"
             "回答要讲解全面、条理清晰：先直接回答，再分点展开（背景/原理/步骤/例证，"
             "按问题性质取用），材料里有相关内容就讲到位，不要为篇幅刻意精简；控制在 900 字内。\n\n%1\n"
@@ -556,18 +628,19 @@ void QaAgent::askAsync(const QString &videoPath, const QString &question, qint64
 
     const QVector<Subtitle::Cue> cues = SubtitleStore::instance().cues(videoPath);
     const QStringList terms = QaTerms::splitTerms(m_question);
-    const QString aux = retrieveKnowledgeAndCards(videoPath, terms);
+    // 双层架构：aux 材料源=知识文档（documents）词面命中——替代旧知识点/卡片容器
+    const QString aux = retrieveDocuments(videoPath, terms);
     m_chunkMaterials = QaExtract::splitTranscriptChunks(cues, kExtractChunkBudget);
     if (m_chunkMaterials.isEmpty() && aux.isEmpty()) {
-        // 无字幕也无知识点/卡片材料：诚实短路，不发无据请求（与普通答疑同款治理）。
-        // 实测免费模型对"（该视频暂无字幕与卡片材料）"占位符会凭空编造清单，
+        // 无字幕也无知识文档材料：诚实短路，不发无据请求（与普通答疑同款治理）。
+        // 实测免费模型对"（该视频暂无材料）"占位符会凭空编造清单，
         // 提炼入口在此直接如实回答（也省一次 API）。
         m_busy = false;
         emit finished(m_path, m_question,
                       cues.isEmpty()
                           ? QStringLiteral("该视频还没有字幕材料，无法提炼；"
                                            "等字幕识别完成后再试即可。")
-                          : QStringLiteral("该视频暂无可供提炼的字幕与卡片材料。"));
+                          : QStringLiteral("该视频暂无可供提炼的字幕材料。"));
         return;
     }
     for (int i = 0; i < m_chunkMaterials.size(); ++i) {
@@ -576,13 +649,13 @@ void QaAgent::askAsync(const QString &videoPath, const QString &question, qint64
                   .arg(i + 1)
                   .arg(m_chunkMaterials.size())
             : QStringLiteral("完整字幕（按时间顺序，供通览提炼）：\n");
-        // 知识点/卡片是全片级材料，只随首段进一次提示词（逐段重复会诱导重复条目）
+        // 知识文档是全片级材料，只随首段进一次提示词（逐段重复会诱导重复条目）
         m_chunkMaterials[i] = head + m_chunkMaterials.at(i) + (i == 0 ? aux : QString());
     }
     if (m_chunkMaterials.isEmpty() && !aux.isEmpty()) {
-        // 无字幕但有知识点/卡片：aux 作为单段材料，保证请求有据（旧实现会把它丢掉）。
+        // 无字幕但有知识文档：aux 作为单段材料，保证请求有据（旧实现会把它丢掉）。
         // 放在头循环之后：避免被再套一层「完整字幕」头并重复拼接 aux。
-        m_chunkMaterials.append(QStringLiteral("知识点与卡片材料（按时间顺序）：\n") + aux);
+        m_chunkMaterials.append(QStringLiteral("知识文档材料：\n") + aux);
     }
     m_textTotal = m_chunkMaterials.size();
 

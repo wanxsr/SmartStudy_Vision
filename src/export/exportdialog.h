@@ -1,6 +1,6 @@
 // ===== 导出视频对话框（M7）：把当前视频按需处理导出为独立文件。
-//        选项：输出路径 / 范围(整段或自定义) / 画质增强 / 降噪 / 跳过静音段(裁剪) / 烧录字幕。
-//        处理通过本机 ffmpeg 完成，支持“跳过静音段”需要先有该视频的静音分析结果。
+//        选项：输出路径 / 范围(整段或自定义) / 画质增强 / 降噪 / 烧录字幕。
+//        处理通过本机 ffmpeg 完成。
 #ifndef EXPORTDIALOG_H
 #define EXPORTDIALOG_H
 
@@ -68,8 +68,6 @@ private:
     // mtime 晚于起跑时刻）才删——ffmpeg 打开输入即死（损坏/不可读源）时根本没碰
     // 输出，目标路径上的旧成片必须原样保留（2026-10-15 探针实测抓到的残留误删）
     void removeTouchedOutput();
-    void applyOptionsGuard();
-    void updateEstimate(); // 勾选去静音/范围变化时刷新“预计裁剪”统计
     QString makeSubtitleFile(qint64 startShiftMs) const; // startShiftMs>0 时把字幕时间轴平移到截取片段内
     void finishSuccess();
 
@@ -77,7 +75,6 @@ private:
     QString m_out;
     qint64 m_srcDurationMs = 0;
     bool m_hasCues = false;
-    bool m_hasRanges = false;
     int m_probedHeight = 0; // 后台预探测的画面高度（烧录字幕字号换算用；<=0 回退 720）
 
     QLineEdit *m_outEdit = nullptr;
@@ -87,10 +84,8 @@ private:
     QTimeEdit *m_endEdit = nullptr;
     QCheckBox *m_enhance = nullptr;
     QCheckBox *m_denoise = nullptr;
-    QCheckBox *m_skipSilence = nullptr;
     QCheckBox *m_burnSub = nullptr;
     QLabel *m_hint = nullptr;
-    QLabel *m_estimate = nullptr; // 预计裁剪统计（勾选去静音且范围变化时刷新）
     QPlainTextEdit *m_log = nullptr;
     QProgressBar *m_progress = nullptr;
     QLabel *m_status = nullptr;
@@ -99,7 +94,7 @@ private:
 
     QList<Plan> m_plans;
     int m_step = 0;
-    Plan m_fallbackPlan;        // 主路径失败后的兼容模式（强制重编码，含精确截段）
+    Plan m_fallbackPlan;        // 主路径失败后的兼容模式（强制重编码）
     bool m_hasFallback = false;
     bool m_fallbackUsed = false;
     Remaster::Pipeline *m_pipe = nullptr; // 管线步骤在跑实例（取消/守卫用）
@@ -108,7 +103,6 @@ private:
     qint64 m_doneMs = 0;
     qint64 m_totalMs = 0;
     QString m_tmpDir;
-    QString m_mergeTmp;
     QProcess *m_proc = nullptr;
     QByteArray m_errBuf;
     bool m_cancelled = false;

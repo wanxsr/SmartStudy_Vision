@@ -1,41 +1,22 @@
 #!/usr/bin/env bash
-# ===== 本地 LLM 调用链路自测（不依赖 GUI）=====
-# 逐条真实跑 llama-cli，再用【从 src 提取的真实解析函数】校验输出：
-#   1) 字幕校对  TextPolisher  (1.5B)  关键: 行号全量对齐 + 编辑距离护栏 + 数字/格式护栏
-#   2) 解析单测  合并行恢复（不跑模型）：无换行合并长行/数字串邻接/缺行拒绝
-# 用法: bash tools/llm_selftest.sh [all|polish|parse] [--keep]
-# 复现自: textpolisher.cpp（本地 1.5B 校对；内容总结/断点已改云端，不再本地自测）
+# ===== LLM 解析链路自测（不依赖 GUI、不跑模型）=====
+# 用【从 src 提取的真实解析函数】跑用例：
+#   1) 解析单测  合并行恢复（splitMergedNumberedLines）：无换行合并长行/数字串邻接/缺行部分采纳
+# 复现自: llmutils.cpp（解析）+ textpolisher.cpp（编辑距离护栏）。
+# 历史: 曾含 t_polish（本地 1.5B 真跑校对）——校对已改仅在线（2026-11-10 移除本地
+# llama 通道），真跑自测随之移除；解析器与护栏仍被在线通道使用，单测保留。
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-LLAMA_DIR="$ROOT/tools/llama"
 WORK="$ROOT/build/llmselftest"
 mkdir -p "$WORK"
 
-POLISH_MODEL="$LLAMA_DIR/qwen2.5-1.5b-instruct-q4_k_m.gguf"
-LLAMA_CLI="$LLAMA_DIR/llama-cli.exe"
 CLI_PATH="/c/Qt/6.8.3/mingw_64/bin"   # 运行 harness 所需 Qt DLL
 
 TARGET="${1:-all}"
 KEEP=0; [ "${2:-}" = "--keep" ] && KEEP=1
 PASS=0; FAIL=0; SKIPED=0
 declare -a RESULTS
-
-qbound() { # $1=min $2=val $3=max
-    local v=$2
-    [ "$v" -lt "$1" ] && v=$1
-    [ "$v" -gt "$3" ] && v=$3
-    echo "$v"
-}
-
-# hms(ms) -> MM:SS / H:MM:SS（与 C++ hms 一致；注意 local 不能参与自身算术展开）
-hms() {
-    local ms sec h m s
-    ms=$1; sec=$((ms/1000))
-    h=$((sec/3600)); m=$(((sec%3600)/60)); s=$((sec%60))
-    if [ "$h" -gt 0 ]; then printf '%d:%02d:%02d' "$h" "$m" "$s"
-    else printf '%02d:%02d' "$m" "$s"; fi
-}
 
 # 记录单个用例结果
 record() { # $1=用例名 $2=ok(1/0) $3=说明
@@ -82,67 +63,11 @@ build_harness() {
     echo "  harness OK: $WORK/llm_parsecheck.exe"
 }
 
-# run_llama 精确复刻应用进程参数（--no-display-prompt -st 单轮必须）
-run_llama() { # $1=model $2=temp $3=ctx $4=maxnew $5=promptfile $6=outfile
-    "$LLAMA_CLI" -m "$1" --temp "$2" -c "$3" -n "$4" \
-        --no-display-prompt -st -p "$(cat "$5")" > "$6" 2> "$6.log"
-    echo $?
-}
-
-# ============ 1) 字幕校对 (TextPolisher, 1.5B) ============
-t_polish() {
-    echo "==> [1/4] 字幕校对 (TextPolisher, 1.5B)"
-    local cues="$WORK/polish_cues.txt" prompt="$WORK/polish_prompt.txt" out="$WORK/polish_out.txt"
-    cat > "$cues" <<'EOF'
-编意是程序运行的必经工序
-这个方案的结过非常正确
-入库钱先检查一下内存是否够用
-老师让我们提高速读阅读能力
-特醒直接决定程序执行效率
-他犯了范错误导致程序崩溃
-大义上这个问题有两种解法
-视点应该重点复习
-EOF
-    {
-        cat <<'EOF'
-你是字幕校对员。下面是一段语音识别得到的视频字幕，里面混入了同音字错误和错别字。请逐行校对：
-规则：
-1. 只有当你确定某个字明显是错别字、能给出正确写法时才修改；稍有疑虑就原样保留，不猜不改；
-2. 每行仅修正该行内的文字，可补标点；严禁增删字词、改写句式、合并拆分或翻译；
-3. 专有名词、英文、数字保持原样；中文数字(一/二/三…)与阿拉伯数字(1/2/3…)不得互相转换；不得使用上标/下标等特殊字符（如 ₁₂₃、x²、CO₂），化学式与编号一律写普通字符；
-4. 输出行数和顺序必须与输入完全一致，每行格式固定为：行号. 修正后文本；每一行必须独占一行，行与行之间必须换行分隔，严禁把多个行号写在同一行、严禁合并或省略任何行；
-5. 只要输出修正后的字幕，禁止括号注释、禁止解释说明。
-
-文本：
-EOF
-        n=1; while IFS= read -r line; do echo "$n. $line"; n=$((n+1)); done < "$cues"
-    } > "$prompt"
-    local expected=8 maxn; maxn=$(qbound 512 $((expected*80)) 4096)
-    echo "    llama-cli 调用($maxn tokens) ..."
-    local rc; rc=$(run_llama "$POLISH_MODEL" 0.1 8192 "$maxn" "$prompt" "$out")
-    [ "$rc" != 0 ] && { record polish 0 "llama-cli 退出码=$rc"; return; }
-    local sum
-    sum=$(PATH="$CLI_PATH:$PATH" "$WORK/llm_parsecheck.exe" polish "$out" "$expected" "$cues")
-    if echo "$sum" | grep -q "line alignment failed"; then
-        record polish 0 "行对齐失败（模型输出行号不全）"
-    else
-        local changed rejected
-        changed=$(echo "$sum" | grep -oP 'changed=\K\d+')
-        rejected=$(echo "$sum" | grep -oP 'rejected=\K\d+')
-        echo "    修正 $changed 行, 护栏拦截 $rejected 行"
-        echo "$sum" | head -12
-        [ -n "$changed" ] && [ "$changed" -ge 1 ] && [ "$rejected" -ge 0 ] \
-            && record polish 1 "对齐OK 修正$changed 拦截$rejected" \
-            || record polish 0 "未见修正"
-    fi
-    cp "$out" "$WORK/last_polish_out.txt" 2>/dev/null
-}
-
-# ============ 2) 解析器单测（不跑模型，纯用例） ============
+# ============ 1) 解析器单测（不跑模型，纯用例） ============
 # 覆盖 2026-10-16 实测回归：1.5B 把整块 30 行连成一个无换行长行，行首锚定解析
 # 30 行 -> 0，AI 校对全块失效。splitMergedNumberedLines 须能按行号标记切分恢复。
 t_parse() {
-    echo "==> [2/2] 解析器合并行恢复单测 (splitMergedNumberedLines)"
+    echo "==> [1/1] 解析器合并行恢复单测 (splitMergedNumberedLines)"
     local exe="$WORK/llm_parsecheck.exe"
     local dir="$WORK/parse_cases"; mkdir -p "$dir"
     local nfail=0 ncase=0
@@ -225,7 +150,6 @@ run_one() { # $1=函数 $2=用户键 $3=开关
 }
 
 build_harness
-run_one t_polish   "polish"   "$TARGET"
 run_one t_parse    "parse"    "$TARGET"
 
 echo ""
@@ -233,6 +157,6 @@ echo "==================== 结果汇总 ===================="
 for r in "${RESULTS[@]}"; do echo "  $r"; done
 echo "-------------------------------------------------"
 echo "  PASS=$PASS  FAIL=$FAIL  SKIP=$SKIPED"
-[ "$KEEP" = 0 ] && rm -f "$WORK"/*.txt "$WORK"/*.log "$WORK"/aidetect_* 2>/dev/null
+[ "$KEEP" = 0 ] && rm -f "$WORK"/*.txt "$WORK"/*.log 2>/dev/null
 [ "$FAIL" -gt 0 ] && exit 1
 exit 0

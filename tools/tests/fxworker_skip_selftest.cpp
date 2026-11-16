@@ -65,12 +65,13 @@ int main()
     check("阶段2：门关闭恢复逐帧处理", hookCount == 41, hookCount);
     check("阶段2：sink 连续计数", sinkCount == 50, sinkCount);
 
-    // 阶段3：门恢复 → 需重新积累 31 静止帧才跳（版本重置过）
+    // 阶段3：门恢复 → 需重新积累 31 静止帧才跳（版本重置过；重置同时清网格采样，
+    // 重置后第 1 帧重建参照不计数，与阶段 1 的第 1 帧同理）
     w.setStillnessGate([] { return true; });
     feed(10);
     check("阶段3：重置后不立即跳帧", hookCount == 51, hookCount);
     feed(21); // 静止累计到第 31 帧（本段）→ 起跳，余下 10 帧复用
-    check("阶段3：重新静止后恢复跳帧（处理停在 61）", hookCount == 61, hookCount);
+    check("阶段3：重新静止后恢复跳帧（处理停在 62）", hookCount == 62, hookCount);
     check("阶段3：sink 全程连续", sinkCount == 81, sinkCount);
 
     std::printf(g_fail ? "\n%d 项失败\n" : "\n全部通过\n", g_fail);
