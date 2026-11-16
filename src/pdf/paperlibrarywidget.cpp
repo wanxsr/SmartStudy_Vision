@@ -7,18 +7,26 @@
 #include <QFileDialog>
 #include <QFile>
 #include <QFileInfo>
+#include <QGuiApplication>
+#include <QApplication>
 #include <QGroupBox>
-#include <QRegularExpression>
 #include <QHBoxLayout>
 #include <QHeaderView>
+#include <QInputDialog>
+#include <QJsonArray>
+#include <QJsonDocument>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
 #include <QMenu>
 #include <QMessageBox>
+#include <QMouseEvent>
 #include <QPushButton>
+#include <QScrollBar>
 #include <QSpinBox>
 #include <QSplitter>
+#include <QStatusTipEvent>
+#include <QToolButton>
 #include <QVBoxLayout>
 
 #ifdef HAVE_QTPDF
@@ -26,6 +34,37 @@
 #include <QPdfPageNavigator>
 #include <QPdfView>
 #endif
+
+// bboxJson（[[x1,y1,x2,y2,…]] 页点坐标多边形）→ 包围矩形；解析失败返回无效矩形。
+// 注意不能用 QRectF::united 逐点并：0×0 的点矩形是 null 矩形，united() 对 null
+// 参数直接返回另一操作数（永不增长）——实测结果只剩最后一个角点，全部命中失败。
+static QRectF bboxRectOf(const QString &bboxJson)
+{
+    const QJsonDocument doc = QJsonDocument::fromJson(bboxJson.toUtf8());
+    const QJsonArray outer = doc.array();
+    if (outer.isEmpty())
+        return QRectF();
+    const QJsonArray ptsArr = outer.at(0).toArray();
+    double minX = 0, minY = 0, maxX = 0, maxY = 0;
+    bool any = false;
+    for (int i = 0; i + 1 < ptsArr.size(); i += 2) {
+        const double x = ptsArr.at(i).toDouble();
+        const double y = ptsArr.at(i + 1).toDouble();
+        if (!any) {
+            minX = maxX = x;
+            minY = maxY = y;
+            any = true;
+        } else {
+            minX = qMin(minX, x);
+            minY = qMin(minY, y);
+            maxX = qMax(maxX, x);
+            maxY = qMax(maxY, y);
+        }
+    }
+    if (!any)
+        return QRectF();
+    return QRectF(QPointF(minX, minY), QPointF(maxX, maxY));
+}
 
 PaperLibraryWidget::PaperLibraryWidget(QWidget *parent)
     : QWidget(parent)
@@ -77,6 +116,18 @@ PaperLibraryWidget::PaperLibraryWidget(QWidget *parent)
     readerTop->addWidget(m_pageLabel);
     readerTop->addWidget(m_chip);
     readerTop->addStretch();
+    // ---- 批注 v2（2026-11-16 交互改版）：不再底端占位——「✏ 批注」开模式，
+    // 点击页面文字行自动取该行原文+行框位置，弹小输入框收批注内容；「批注 N」
+    // 钮弹出跳转/删除菜单（原列表行的两个动作收编于此）
+    m_annModeBtn = new QToolButton(reader);
+    m_annModeBtn->setText(QStringLiteral("✏ 批注"));
+    m_annModeBtn->setCheckable(true);
+    m_annModeBtn->setToolTip(QStringLiteral("批注模式：开启后点击页面文字，自动取该行原文与位置"
+                                            "，输入批注即可；再点一次退出模式"));
+    readerTop->addWidget(m_annModeBtn);
+    m_annListBtn = new QPushButton(QStringLiteral("批注 0"), reader);
+    m_annListBtn->setToolTip(QStringLiteral("查看已有批注：点击条目跳到所在页，可在此删除"));
+    readerTop->addWidget(m_annListBtn);
     readerTop->addWidget(m_pageJump);
     readerLay->addLayout(readerTop);
 #ifdef HAVE_QTPDF
@@ -87,6 +138,9 @@ PaperLibraryWidget::PaperLibraryWidget(QWidget *parent)
     m_view->setZoomMode(QPdfView::ZoomMode::FitToWidth);
     m_view->setPageSpacing(6);
     readerLay->addWidget(m_view, 1);
+    // 批注模式视口点击拦截（filter 先于 QPdfView 自身处理，命中即消费——模式内
+    // 点击文字不会误触发链接跳转）
+    m_view->viewport()->installEventFilter(this);
     // 翻页跟随（QPdfView 无 pageChanged 信号——通知在 pageNavigator，页号 0-based）
     connect(m_view->pageNavigator(), &QPdfPageNavigator::currentPageChanged, this,
             [this](int page) {
@@ -97,25 +151,6 @@ PaperLibraryWidget::PaperLibraryWidget(QWidget *parent)
                     HistoryStore::instance().setReadingProgress(
                         m_openPath, m_page >= m_pageCount ? 2 : 1, m_page);
             });
-    // ---- 批注 v1（P0a-4，零坐标依赖：引文文本搜索定位，行框高亮留 v1.1）----
-    auto *annBox = new QGroupBox(QStringLiteral("批注（引文自动定位到页）"), reader);
-    auto *annLay = new QGridLayout(annBox);
-    annLay->setContentsMargins(6, 6, 6, 6);
-    m_annQuote = new QLineEdit(annBox);
-    m_annQuote->setPlaceholderText(QStringLiteral("粘贴/输入该页上的原句（逐字，程序据此定位）"));
-    m_annNote = new QLineEdit(annBox);
-    m_annNote->setPlaceholderText(QStringLiteral("你的批注（为什么记它）"));
-    m_annAddBtn = new QPushButton(QStringLiteral("添加批注"), annBox);
-    m_annList = new QListWidget(annBox);
-    m_annList->setMaximumHeight(96);
-    m_annList->setContextMenuPolicy(Qt::CustomContextMenu);
-    m_annList->setToolTip(QStringLiteral("双击跳到该批注所在页；右键删除。定位口径=页级"
-                                         "（扫描页无文本层，批注仍保存但无法验证引文）"));
-    annLay->addWidget(m_annQuote, 0, 0);
-    annLay->addWidget(m_annNote, 0, 1);
-    annLay->addWidget(m_annAddBtn, 0, 2);
-    annLay->addWidget(m_annList, 1, 0, 1, 3);
-    readerLay->addWidget(annBox);
 #else
     m_placeholder = new QLabel(
         QStringLiteral("未安装 Qt PDF 组件，无法在此预览。\n"
@@ -131,60 +166,17 @@ PaperLibraryWidget::PaperLibraryWidget(QWidget *parent)
     updatePageUi(); // 初始无文献：页导航禁用 +「未打开文献」占位（m_pageCount=0）
 
     // ---- 行为 ----
-    // 批注添加（宁严勿松）：引文必须在该页原文中逐字定位（空白归一）；扫描页无文本层
-    // 时如实提示（批注仍可保存但不做引文核验）
-    connect(m_annAddBtn, &QPushButton::clicked, this, [this] {
-        if (m_openPath.isEmpty() || m_page < 1) {
-            QMessageBox::information(this, QStringLiteral("批注"),
-                                     QStringLiteral("请先打开一篇文献。"));
-            return;
-        }
-        const QString quote = m_annQuote->text().trimmed();
-        if (quote.size() < 4) {
-            flashAnnHint(QStringLiteral("引文太短（至少 4 字）"));
-            return;
-        }
-        QString pageText;
-        for (const PdfPageText &p : PdfDocStore::instance().pagesFor(m_openPath))
-            if (p.page == m_page)
-                pageText = p.text;
-        static const QRegularExpression wsRe(QStringLiteral("\\s+"));
-        QString nq = quote;
-        nq.remove(wsRe);
-        QString np = pageText;
-        np.remove(wsRe);
-        const bool scanned = pageText.trimmed().isEmpty();
-        if (!scanned && !np.contains(nq, Qt::CaseInsensitive)) {
-            flashAnnHint(QStringLiteral("引文未能在第 %1 页原文逐字定位（请核对是否原文）")
-                             .arg(m_page));
-            return;
-        }
-        HistoryStore::instance().addPaperAnnotation(m_openPath, m_page, quote,
-                                                    m_annNote->text().trimmed());
-        m_annQuote->clear();
-        m_annNote->clear();
-        reloadAnnotations();
+    // 批注模式开关：开启即进入"点文字=批注"状态（点击拦截在 eventFilter），
+    // 状态经 QStatusTipEvent 上抛主窗口状态栏
+    connect(m_annModeBtn, &QToolButton::toggled, this, [this](bool on) {
+        QStatusTipEvent tip(on
+                                ? QStringLiteral("批注模式已开启：点击页面文字行即可添加批注")
+                                : QStringLiteral("已退出批注模式"));
+        QApplication::sendEvent(this, &tip);
     });
-    // 批注列表：双击跳页，右键删除
-    connect(m_annList, &QListWidget::itemDoubleClicked, this, [this](QListWidgetItem *it) {
-        const int page = it->data(Qt::UserRole).toInt();
-        if (page >= 1 && m_view)
-            m_view->pageNavigator()->jump(page - 1, QPointF(), m_view->zoomFactor());
-    });
-    connect(m_annList, &QListWidget::customContextMenuRequested, this,
-            [this](const QPoint &pos) {
-                QListWidgetItem *it = m_annList->itemAt(pos);
-                if (!it)
-                    return;
-                QMenu menu(m_annList);
-                QAction *delAct = menu.addAction(QStringLiteral("删除该批注"));
-                QAction *chosen = menu.exec(m_annList->viewport()->mapToGlobal(pos));
-                if (chosen != delAct)
-                    return;
-                HistoryStore::instance().removePaperAnnotation(
-                    it->data(Qt::UserRole + 1).toInt());
-                reloadAnnotations();
-            });
+    // 「批注 N」：跳转/删除菜单（原列表行的双击跳页/右键删除收编于此）
+    connect(m_annListBtn, &QPushButton::clicked, this,
+            &PaperLibraryWidget::showAnnotationMenu);
     connect(m_addBtn, &QPushButton::clicked, this, &PaperLibraryWidget::addPapersRequested);
     connect(m_webBtn, &QPushButton::clicked, this, &PaperLibraryWidget::webSearchRequested);
     connect(m_reviewBtn, &QPushButton::clicked, this, [this] {
@@ -301,27 +293,203 @@ void PaperLibraryWidget::rebuild()
     }
 }
 
-// ---- 批注 v1 辅助（P0a-4）----
+// ---- 批注 v2 辅助（2026-11-16 点击行框交互）----
 
-void PaperLibraryWidget::reloadAnnotations()
+// 「批注 N」钮：文案随当前文献的批注数刷新（切文献/保存/删除后调用）
+void PaperLibraryWidget::refreshAnnButton()
 {
-    m_annList->clear();
+    const int n = m_openPath.isEmpty()
+                      ? 0
+                      : HistoryStore::instance().annotationsFor(m_openPath).size();
+    m_annListBtn->setText(QStringLiteral("批注 %1").arg(n));
+}
+
+// 「批注 N」菜单：条目点击=跳到所在页；「🗑 删除批注…」子菜单逐条删
+void PaperLibraryWidget::showAnnotationMenu()
+{
     if (m_openPath.isEmpty())
         return;
     const auto list = HistoryStore::instance().annotationsFor(m_openPath);
-    for (const auto &a : list) {
-        auto *it = new QListWidgetItem(
-            QStringLiteral("第%1页  \"%2\"  — %3").arg(a.page).arg(a.quote, a.note),
-            m_annList);
-        it->setData(Qt::UserRole, a.page);   // 双击跳页
-        it->setData(Qt::UserRole + 1, a.id); // 右键删除
-        it->setToolTip(it->text());
+    QMenu menu(this);
+    if (list.isEmpty()) {
+        QAction *empty = menu.addAction(QStringLiteral("（还没有批注：开「✏ 批注」后点页面文字）"));
+        empty->setEnabled(false);
+    } else {
+        for (const auto &a : list) {
+            const QString quote = a.quote.isEmpty()
+                                      ? QStringLiteral("（无文字层）")
+                                      : (a.quote.left(40) + (a.quote.size() > 40
+                                                                 ? QStringLiteral("…")
+                                                                 : QString()));
+            const QString note = a.note.left(30) + (a.note.size() > 30
+                                                        ? QStringLiteral("…")
+                                                        : QString());
+            const QString label = QStringLiteral("第%1页 \"%2\"%3%4")
+                                      .arg(QString::number(a.page), quote,
+                                           note.isEmpty() ? QString()
+                                                          : QStringLiteral(" — "),
+                                           note);
+            QAction *act = menu.addAction(label);
+            const int page = a.page;
+            connect(act, &QAction::triggered, this, [this, page] {
+                if (m_view)
+                    m_view->pageNavigator()->jump(page - 1, QPointF(),
+                                                  m_view->zoomFactor());
+            });
+        }
+        QMenu *delMenu = menu.addMenu(QStringLiteral("🗑 删除批注…"));
+        for (const auto &a : list) {
+            const QString label = QStringLiteral("第%1页 \"%2\"")
+                                      .arg(QString::number(a.page),
+                                           a.quote.left(36)
+                                               + (a.quote.size() > 36
+                                                      ? QStringLiteral("…")
+                                                      : QString()));
+            QAction *act = delMenu->addAction(label);
+            const int id = a.id;
+            connect(act, &QAction::triggered, this, [this, id] {
+                HistoryStore::instance().removePaperAnnotation(id);
+                refreshAnnButton(); // 计数与列表同步收缩
+            });
+        }
     }
+    menu.exec(QCursor::pos());
 }
 
-void PaperLibraryWidget::flashAnnHint(const QString &msg)
+// 批注模式：视口点击 → 命中行框 → 弹批注输入（引文=该行原文，位置=行框几何）
+void PaperLibraryWidget::addAnnotationAtClick(const QPointF &viewportPos)
 {
-    QMessageBox::information(this, QStringLiteral("批注"), msg);
+    int page = -1; // 0 基
+    QPointF pt;    // 页点坐标（原点左上，与 page_blocks bboxJson 同系）
+    if (!pagePointAtViewport(viewportPos, &page, &pt)) {
+        QStatusTipEvent tip(QStringLiteral("点击处不在页面内"));
+        QApplication::sendEvent(this, &tip);
+        return;
+    }
+    // 行框命中：取含点且面积最小的框（行距/空白处点不中任何框 → 如实提示）
+    const QVector<PdfBox> boxes = PdfDocStore::instance().blocksFor(m_openPath);
+    const PdfBox *hit = nullptr;
+    qreal hitArea = 0;
+    for (const PdfBox &b : boxes) {
+        if (b.page != page + 1 || b.blockKind == QLatin1String("scan_empty"))
+            continue;
+        const QRectF r = bboxRectOf(b.bboxJson);
+        if (!r.isValid() || !r.contains(pt))
+            continue;
+        const qreal area = r.width() * r.height();
+        if (!hit || area < hitArea) {
+            hit = &b;
+            hitArea = area;
+        }
+    }
+    if (!hit) {
+        QStatusTipEvent tip(QStringLiteral("点击处没有文字（行距/空白/图片区域）"));
+        QApplication::sendEvent(this, &tip);
+        return;
+    }
+    // 引文预览进输入框标题（扫描页/降级行如实说明：批注只锚定页码与位置）
+    const bool hasText = !hit->lineText.trimmed().isEmpty();
+    const QString label =
+        hasText
+            ? QStringLiteral("<b>第 %1 页</b> · 引文：<i>“%2”</i><br>批注内容：")
+                  .arg(page + 1)
+                  .arg(hit->lineText.left(120).toHtmlEscaped())
+            : QStringLiteral("<b>第 %1 页</b> · 该处无文字层（扫描/图形区），批注只锚定位置"
+                             "<br>批注内容：")
+                  .arg(page + 1);
+    bool ok = false;
+    const QString note =
+        QInputDialog::getMultiLineText(this, QStringLiteral("添加批注"), label,
+                                       QString(), &ok)
+            .trimmed();
+    if (!ok)
+        return;
+    HistoryStore::instance().addPaperAnnotation(m_openPath, page + 1,
+                                                hit->lineText.trimmed(), note,
+                                                hit->bboxJson);
+    refreshAnnButton();
+    QStatusTipEvent tip(QStringLiteral("已添加批注（第 %1 页）").arg(page + 1));
+    QApplication::sendEvent(this, &tip);
+}
+
+// 视口坐标 →（页号 0 基, 页点坐标）。仅支持本阅读器固定使用的 FitToWidth + MultiPage。
+// 几何公式逐行复刻 Qt 6.8.3 QPdfView 布局（calculateDocumentLayout），并已用探针
+// 双滚动条范围联立实证（预测 totalW/totalH 与 vbar/hbar 的 maximum+视口尺寸完全一致）。
+// 两个已知 Qt 坑：①布局更新后 vbar 的 VALUE 不会重锚到页面顶（jump 后读到的是旧
+// 布局遗留值，勿拿它当几何真值）；②QPdfView 自身 mouseMove 的映射没加滚动偏移
+//（其缺陷）——这里必须补 scrollbar value 才是真位置。
+bool PaperLibraryWidget::pagePointAtViewport(const QPointF &viewportPos, int *page,
+                                             QPointF *pt) const
+{
+#ifdef HAVE_QTPDF
+    if (!m_view || !m_doc || m_pageCount <= 0 || m_openPath.isEmpty())
+        return false;
+    if (m_view->zoomMode() != QPdfView::ZoomMode::FitToWidth
+        || m_view->pageMode() != QPdfView::PageMode::MultiPage)
+        return false;
+    const QMargins mg = m_view->documentMargins();
+    const int spacing = m_view->pageSpacing();
+    const int vw = m_view->viewport()->width();
+    const int availW = vw - mg.left() - mg.right();
+    if (availW <= 0)
+        return false;
+    // QPdfViewPrivate 的 screen 分辨率（源码同式：主屏逻辑 DPI / 72）
+    const qreal res =
+        QGuiApplication::primaryScreen()
+            ? QGuiApplication::primaryScreen()->logicalDotsPerInch() / 72.0
+            : 1.0;
+    // 布局坐标 = 视口坐标 + 滚动偏移（painter.translate(-viewport.topLeft()) 的逆变换）
+    const QPointF lp(viewportPos.x() + m_view->horizontalScrollBar()->value(),
+                     viewportPos.y() + m_view->verticalScrollBar()->value());
+    // 第一遍：每页像素尺寸（同源码：pts*res 截断到 QSize，再乘 scale 取整）
+    QVector<QSize> sizes(m_pageCount);
+    int totalW = 0;
+    for (int p = 0; p < m_pageCount; ++p) {
+        const QSize ps = (m_doc->pagePointSize(p) * res).toSize();
+        if (ps.width() <= 0)
+            return false;
+        const qreal pageScale = qreal(availW) / qreal(ps.width());
+        sizes[p] = QSizeF(ps.width() * pageScale, ps.height() * pageScale).toSize();
+        totalW = qMax(totalW, sizes[p].width());
+    }
+    totalW += mg.left() + mg.right();
+    // 第二遍：页面定位（水平居中 + 纵向堆叠），命中即换算页点
+    int pageY = mg.top();
+    for (int p = 0; p < m_pageCount; ++p) {
+        const QSize &ps = sizes[p];
+        const int pageX = (qMax(totalW, vw) - ps.width()) / 2;
+        if (QRect(QPoint(pageX, pageY), ps).contains(lp.toPoint())) {
+            const QSizeF pts = m_doc->pagePointSize(p);
+            const QPointF rel = lp - QPointF(pageX, pageY);
+            *pt = QPointF(rel.x() * pts.width() / qMax(1, ps.width()),
+                          rel.y() * pts.height() / qMax(1, ps.height()));
+            *page = p;
+            return true;
+        }
+        pageY += ps.height() + spacing;
+    }
+#endif
+    Q_UNUSED(viewportPos);
+    Q_UNUSED(page);
+    Q_UNUSED(pt);
+    return false;
+}
+
+// 批注模式：视口点击拦截（filter 先于 QPdfView 自身 mouseRelease，命中即消费——
+// 模式内点文字不会误触发链接跳转；非批注模式/非本视口一概放行）
+bool PaperLibraryWidget::eventFilter(QObject *watched, QEvent *event)
+{
+#ifdef HAVE_QTPDF
+    if (watched == m_view->viewport() && m_annModeBtn && m_annModeBtn->isChecked()
+        && event->type() == QEvent::MouseButtonRelease) {
+        auto *me = static_cast<QMouseEvent *>(event);
+        if (me->button() == Qt::LeftButton) {
+            addAnnotationAtClick(me->position());
+            return true; // 消费：批注模式下点击不再走 QPdfView 的链接/选择逻辑
+        }
+    }
+#endif
+    return QWidget::eventFilter(watched, event);
 }
 
 void PaperLibraryWidget::openPaper(int row)
@@ -344,7 +512,7 @@ void PaperLibraryWidget::openPaper(int row)
     m_page = 1;
     m_view->pageNavigator()->jump(0, QPointF(), m_view->zoomFactor());
     updatePageUi();
-    reloadAnnotations(); // 批注列表随文献切换重读
+    refreshAnnButton(); // 批注计数随文献切换重读
     // 阅读状态卡（P0a-3）：打开即置"在读"（上次进度由状态卡在列表展示，续读靠用户自翻）
     HistoryStore::instance().setReadingProgress(pdf, 1, 1);
     rebuild(); // 列表状态徽标刷新
@@ -371,6 +539,9 @@ void PaperLibraryWidget::updatePageUi()
     m_pageLabel->setText(hasDoc ? QStringLiteral("第 %1 / %2 页").arg(m_page).arg(m_pageCount)
                                 : QStringLiteral("未打开文献"));
     m_pageJump->setEnabled(hasDoc);
+    // 批注钮随文献启停：模式开关只对打开的文献有意义；列表钮有批注可看就可用
+    m_annModeBtn->setEnabled(hasDoc);
+    m_annListBtn->setEnabled(hasDoc);
     m_pageJump->blockSignals(true);
     m_pageJump->setValue(hasDoc ? m_page : 1);
     m_pageJump->blockSignals(false);

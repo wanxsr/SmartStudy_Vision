@@ -131,7 +131,7 @@ bool HistoryStore::ensureDb()
         Logger::instance().error(QStringLiteral("术语表：建表失败：%1").arg(q.lastError().text()));
         ok = false;
     }
-    // 文献批注 v1（P0a-4）：引文文本定位（零坐标依赖）
+    // 文献批注 v2（2026-11-16 点击行框交互）：quote=行框文本、pos_json=点击处几何
     if (ok && !q.exec(QStringLiteral(
                   "CREATE TABLE IF NOT EXISTS paper_annotations("
                   "id INTEGER PRIMARY KEY AUTOINCREMENT,"
@@ -142,6 +142,12 @@ bool HistoryStore::ensureDb()
                   "created_at INTEGER NOT NULL DEFAULT 0)"))) {
         Logger::instance().error(QStringLiteral("文献批注：建表失败：%1").arg(q.lastError().text()));
         ok = false;
+    }
+    // v1→v2 迁移：补 pos_json 列（旧库 ALTER 报"列已存在"忽略，同 subtitle_text 惯例）
+    if (ok) {
+        QSqlQuery mig(db);
+        mig.exec(QStringLiteral(
+            "ALTER TABLE paper_annotations ADD COLUMN pos_json TEXT NOT NULL DEFAULT ''"));
     }
     // 内容总结成稿：云端生成后落库，随视频走（size/mtime 新鲜度与字幕成稿一致）
     if (ok && !q.exec(QStringLiteral(
@@ -494,9 +500,10 @@ QVector<HistoryStore::PaperAnnotation> HistoryStore::annotationsFor(const QStrin
     if (!m_dbOk || path.isEmpty())
         return out;
     QSqlQuery q(QSqlDatabase::database(QStringLiteral("history")));
+    // pos_json 用 COALESCE 兼容 ALTER 前的旧行（NULL→空串）
     q.prepare(QStringLiteral(
-        "SELECT id, page, quote, note FROM paper_annotations WHERE path = ? "
-        "ORDER BY created_at"));
+        "SELECT id, page, quote, note, COALESCE(pos_json,'') FROM paper_annotations "
+        "WHERE path = ? ORDER BY created_at"));
     q.addBindValue(path);
     if (!q.exec())
         return out;
@@ -506,24 +513,26 @@ QVector<HistoryStore::PaperAnnotation> HistoryStore::annotationsFor(const QStrin
         a.page = q.value(1).toInt();
         a.quote = q.value(2).toString();
         a.note = q.value(3).toString();
+        a.posJson = q.value(4).toString();
         out.append(a);
     }
     return out;
 }
 
 int HistoryStore::addPaperAnnotation(const QString &path, int page, const QString &quote,
-                                     const QString &note)
+                                     const QString &note, const QString &posJson)
 {
     if (!m_dbOk || path.isEmpty())
         return -1;
     QSqlQuery q(QSqlDatabase::database(QStringLiteral("history")));
     q.prepare(QStringLiteral(
-        "INSERT INTO paper_annotations(path, page, quote, note, created_at) "
-        "VALUES(?, ?, ?, ?, ?)"));
+        "INSERT INTO paper_annotations(path, page, quote, note, pos_json, created_at) "
+        "VALUES(?, ?, ?, ?, ?, ?)"));
     q.addBindValue(path);
     q.addBindValue(page);
     q.addBindValue(quote);
     q.addBindValue(note);
+    q.addBindValue(posJson);
     q.addBindValue(QDateTime::currentMSecsSinceEpoch());
     if (!q.exec())
         return -1;

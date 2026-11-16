@@ -15,6 +15,7 @@ class QListWidget;
 class QLabel;
 class QPushButton;
 class QSpinBox;
+class QToolButton;
 class QPdfDocument;
 class QPdfView;
 
@@ -42,17 +43,22 @@ private:
     void rebuild();          // 从 PdfDocStore::allPapers 重读列表
     void openPaper(int row); // 载入内嵌阅读器
     void updatePageUi();     // 页码 label / 跳页框 / 回跳 chip
-    void reloadAnnotations(); // 批注列表重读（P0a-4）
-    void flashAnnHint(const QString &msg); // 批注错误提示（引文未定位等）
+    void refreshAnnButton(); // 「批注 N」钮计数刷新（保存/删除/切文献后）
+    void showAnnotationMenu();               // 「批注 N」钮 → 跳转/删除菜单
+    void addAnnotationAtClick(const QPointF &viewportPos); // 批注模式：点击行框取内容+位置
+    // 视口坐标 → （页号 0 基, 页点坐标）——复刻 Qt 6.8.3 QPdfView 布局几何
+    //（FitToWidth/MultiPage 专用，含滚动偏移；QPdfView 自身鼠标映射忽略滚动属其缺陷，勿参照）
+    bool pagePointAtViewport(const QPointF &viewportPos, int *page, QPointF *pt) const;
+
+protected:
+    bool eventFilter(QObject *watched, QEvent *event) override; // 批注模式视口点击拦截
 
     QLineEdit *m_search = nullptr;
     QPushButton *m_addBtn = nullptr;
     QPushButton *m_webBtn = nullptr;
     QPushButton *m_reviewBtn = nullptr; // 多篇综述（2~8 篇多选跨篇综述）
-    QLineEdit *m_annQuote = nullptr;    // 批注引文（逐字定位用）
-    QLineEdit *m_annNote = nullptr;     // 批注笔记
-    QPushButton *m_annAddBtn = nullptr;
-    QListWidget *m_annList = nullptr;
+    QToolButton *m_annModeBtn = nullptr; // 「✏ 批注」模式开关（开启后点文字即批注）
+    QPushButton *m_annListBtn = nullptr; // 「批注 N」列表钮（跳转/删除菜单）
     QListWidget *m_list = nullptr;
     QStringList m_papers; // 全局文献路径表（列表行映射）
     QLabel *m_pageLabel = nullptr;

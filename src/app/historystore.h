@@ -77,17 +77,19 @@ public:
     void appendPaperMemory(const QString &path, const QString &questionBrief); // 深读完成追加
     void removeReading(const QString &path);
 
-    // ---- 文献批注 v1（P0a-4，零坐标依赖：引文文本搜索定位，行框高亮留 v1.1）----
+    // ---- 文献批注 v2（2026-11-16 交互改版：点击页面行框取内容/位置，不再手贴引文）----
     struct PaperAnnotation
     {
         int id = 0;
         int page = 0;
-        QString quote; // 用户粘贴/输入的引文（程序在该页文本里搜索定位）
+        QString quote; // 批注锚定的原文（点击处行框文本；扫描页无文字层时为空）
         QString note;
+        QString posJson; // 点击处行框几何（bboxJson 原样，页点坐标多边形；高亮渲染 v1.1 用）
     };
     QVector<PaperAnnotation> annotationsFor(const QString &path) const; // created_at 升序
     int addPaperAnnotation(const QString &path, int page, const QString &quote,
-                           const QString &note); // 返回 id（失败 -1）
+                           const QString &note,
+                           const QString &posJson = QString()); // 返回 id（失败 -1）
     void removePaperAnnotation(int id);
 
     // ---- 图表页理解缓存（P1：视觉模型产出的图表描述，深读附加材料；诚实标注"可能失真"）----
