@@ -102,3 +102,22 @@ err.log
 /tools/rife/
 /tools/_dl/
 /.zcode/
+.tmp/
+
+# ===== 2026-12-06 上传治理：根目录构建垃圾与可再生内容不入库 =====
+# Qt Creator 在源码根目录生成的 Ninja/CMake 构建产物（曾误入库，已删）
+/CMakeFiles/
+/ZhiYing_autogen/
+/CMakeCache.txt
+/build.ninja
+/.ninja_deps
+/.ninja_log
+/cmake_install.cmake
+# 根目录散落的 pip wheel（正式存放处是 tools/python/wheels/）
+/*.whl
+# Qt Creator 用户本机预设（含机器专属 GUID，按约定不入库；CMakePresets.json 可共享）
+/CMakeUserPresets.json
+# Qt Creator 新默认构建目录
+/out/
+# npm 依赖可由 package-lock.json 完整重建（npm ci），不入库
+/contest_work/node_modules/
