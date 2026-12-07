@@ -134,3 +134,17 @@ err.log
 /subprojects/*/cmake_install.cmake
 /subprojects/*/build.ninja
 /subprojects/*/.ninja_*
+
+# ===== 2026-12-07 第二轮：纯代码库治理（用户定案：仓库只保留代码）=====
+# 文档与材料（本地保留，历史已全量 filter 清除）
+/AGENTS.md
+/MD/
+/docs/
+/contest_work/
+/文档/
+# 生成物与会话数据
+/.qt/
+# 二进制/环境资产（运行时由脚本或手动放置，不入库）
+/tools/python/
+/tools/fonts/
+/tools/rnnoise/
