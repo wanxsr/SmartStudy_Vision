@@ -121,3 +121,16 @@ err.log
 /out/
 # npm 依赖可由 package-lock.json 完整重建（npm ci），不入库
 /contest_work/node_modules/
+
+# ===== 2026-12-07：个人内容与杂项不入库（用户定案：仓库只放知映项目相关内容）=====
+# 求职冲刺课 / LLM 教学课 / 本机 ACL 权限报告——仅本地保留，禁止入库（历史已 filter 清除）
+/learning-cpp/
+/learning/
+/.dsh-acl-report/
+# 子项目构建产物
+/subprojects/*/build/
+/subprojects/*/CMakeFiles/
+/subprojects/*/*_autogen/
+/subprojects/*/cmake_install.cmake
+/subprojects/*/build.ninja
+/subprojects/*/.ninja_*
