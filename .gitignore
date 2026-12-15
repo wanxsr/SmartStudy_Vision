@@ -148,3 +148,4 @@ err.log
 /tools/python/
 /tools/fonts/
 /tools/rnnoise/
+.zcode/
