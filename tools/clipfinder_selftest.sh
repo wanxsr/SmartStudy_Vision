@@ -21,7 +21,7 @@ done
 
 echo "==> 编译 clipfinder 集成自测 ..."
 # stubs 放 -I 最前面：settingsdialog.h 命中桩（AppSettings 直读真实 QSettings），
-# 避免真的 settingsdialog.cpp 拖入 VideoFx/OpenCV 整条 UI 依赖（同 llama_server_probe.sh）
+# 避免真的 settingsdialog.cpp 拖入 VideoFx/OpenCV 整条 UI 依赖（同 agent_cloud_probe.sh 的做法）
 if ! PATH="$CLI_PATH:/c/Qt/Tools/mingw1310_64/bin:$PATH" g++ -std=gnu++17 -O0 -DQT_CORE_LIB \
     -DQT_NETWORK_LIB -DQT_GUI_LIB -DQT_WIDGETS_LIB \
     -I/c/Qt/6.8.3/mingw_64/include -I/c/Qt/6.8.3/mingw_64/include/QtCore \

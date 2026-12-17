@@ -3,7 +3,7 @@
 // 打一次真实 GLM，打印每段增量到达的相对时刻，确认：
 //   ① 正文是**分多次**增量到达的（不是等 finished 才一次拿到）；
 //   ② 拼接结果非空且与整包兜底路径一致。
-// AppSettings 只实现本探针用到的四个 getter（读 QSettings 真实配置），
+// AppSettings 只实现本探针用到的三个 getter（读 QSettings 真实配置），
 // 避免把整个 Widgets 版 settingsdialog.cpp 拖进来。
 #include "llmutils.h"
 
@@ -16,7 +16,6 @@
 #include <cstdio>
 
 namespace AppSettings {
-QString llamaCliPath() { return QSettings().value(QStringLiteral("llm/cli")).toString(); }
 QString llmApiBase() { return QSettings().value(QStringLiteral("llm/apiBase")).toString(); }
 QString llmApiKey() { return QSettings().value(QStringLiteral("llm/apiKey")).toString(); }
 QString llmApiModel() { return QSettings().value(QStringLiteral("llm/apiModel")).toString(); }

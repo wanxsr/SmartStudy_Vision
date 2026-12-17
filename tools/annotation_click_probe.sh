@@ -29,7 +29,7 @@ echo "==> moc + 编译 ..."
     -o "$WORK/moc_logger.cpp" || exit 1
 
 # 真实头文件直连（不用 stubs：Logger 是 QObject 版且被 src/app 引号 include 命中，
-# 内联桩与之 ODR 冲突——历史教训见 tools/tests/stubs/logger_impl.cpp 注释）
+# 内联桩与之 ODR 冲突）
 if ! PATH="$QT/bin:/c/Qt/Tools/mingw1310_64/bin:$PATH" g++ -std=gnu++17 -O0 -DHAVE_QTPDF \
     -I "$ROOT/src/pdf" -I "$ROOT/src/app" \
     -I "$QT/include" -I "$QT/include/QtCore" -I "$QT/include/QtGui" \

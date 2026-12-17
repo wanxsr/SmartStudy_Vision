@@ -43,7 +43,7 @@ PID=$!
 sleep 10
 if kill -0 "$PID" 2>/dev/null; then
   echo "[smoke] 主窗口进程存活（PID $PID）✓"
-  grep -E "QSQLITE|llama-cli|程序已启动" "$T/gui.log" || true
+  grep -E "QSQLITE|程序已启动" "$T/gui.log" || true
   kill "$PID" 2>/dev/null || true
 else
   echo "[smoke][FAIL] 进程已退出，日志如下："

@@ -15,7 +15,6 @@ namespace AppSettings {
 QString llmApiKey() { return QStringLiteral("test-key"); }
 QString llmApiBase() { return QString(); }
 QString llmApiModel() { return QString(); }
-QString llamaCliPath() { return QString(); }
 } // namespace AppSettings
 
 static int g_fail = 0;

@@ -3,7 +3,7 @@
 # 两包均为 ncnn-vulkan 预编译（独立 exe+模型，无需 Python/运行时安装），共约 170MB。
 # 落位：tools/realesrgan/ 与 tools/rife/（.gitignore 已排除，换机重跑本脚本即可）。
 # GitHub 直连不稳：按 ghfast.top → gh-proxy.com → ghproxy.net → mirror.ghproxy.com → 直连
-# 依次尝试（与 download_llm_models.sh 同一套代理链约定）。
+# 依次尝试。
 # 用法: bash tools/download_quality_ai_tools.sh
 set -uo pipefail
 

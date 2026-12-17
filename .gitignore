@@ -81,14 +81,11 @@ CMakeLists.txt.user*
 .uic/
 /build*/
 
-# 本地 ASR 运行资产(whisper-cli 与 ggml 模型体积大，不入库)
-/tools/whisper/
-
 # ===== 项目本地资产（构建产物/大模型/运行日志，不入库）=====
-# 模型体积大（whisper 2.3G / sherpa 299M / llama 9G），可用脚本重新下载：
-#   tools/download_llm_models.sh；whisper 模型手动放置于 tools/whisper/
+# sherpa（SenseVoice 模型 + 运行时，约 300MB）手动放置于 tools/sherpa/
 /build/
 /dist/
+# tools/llama/：应用已不使用（本地 llama 通道 2026-11-10 移除），仅防本机残留目录误入库
 /tools/llama/
 /tools/sherpa/
 err.log
@@ -101,7 +98,6 @@ err.log
 /tools/realesrgan/
 /tools/rife/
 /tools/_dl/
-/.zcode/
 .tmp/
 
 # ===== 2026-12-06 上传治理：根目录构建垃圾与可再生内容不入库 =====
@@ -119,8 +115,6 @@ err.log
 /CMakeUserPresets.json
 # Qt Creator 新默认构建目录
 /out/
-# npm 依赖可由 package-lock.json 完整重建（npm ci），不入库
-/contest_work/node_modules/
 
 # ===== 2026-12-07：个人内容与杂项不入库（用户定案：仓库只放知映项目相关内容）=====
 # 求职冲刺课 / LLM 教学课 / 本机 ACL 权限报告——仅本地保留，禁止入库（历史已 filter 清除）
@@ -149,3 +143,5 @@ err.log
 /tools/fonts/
 /tools/rnnoise/
 .zcode/
+# 自测抽取产物：tools/tests/gen_*.sh（及 llm_selftest.sh 内联 awk）在跑自测时生成到同一路径
+/tools/tests/*_inline.h

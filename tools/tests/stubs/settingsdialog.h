@@ -16,8 +16,6 @@ public:
     static QString llmApiKey() { return QSettings().value(QStringLiteral("llm/apiKey")).toString(); }
     static QString llmApiBase() { return QSettings().value(QStringLiteral("llm/apiBase")).toString(); }
     static QString llmApiModel() { return QSettings().value(QStringLiteral("llm/apiModel")).toString(); }
-    static QString llamaCliPath() { return QSettings().value(QStringLiteral("llm/cli")).toString(); }
-    static QString polishModelPath() { return QSettings().value(QStringLiteral("llm/polishModel")).toString(); }
 };
 
 #endif // SETTINGSDIALOG_H

@@ -12,9 +12,8 @@
 #   lib/                      Qt6/OpenCV/OpenSSL 等动态库（ldd 自动收集）
 #   plugins/                  Qt 插件（platforms/sqldrivers/multimedia/...）
 #   translations/             qt_zh_CN.qm
-#   tools/ffmpeg/bin/ffmpeg   静态 ffmpeg（SilenceDetector::findFfmpeg 内置候选路径）
+#   tools/ffmpeg/bin/ffmpeg   静态 ffmpeg（findFfmpeg 内置候选路径）
 #   tools/sherpa/             SenseVoice：bin+lib（运行时）+ 模型/tokens
-#   tools/llama/              llama-cli + GGUF 模型（1.5B 校对 / 3B）
 #   tools/fonts/              思源黑体（OFL）
 #   tools/rnnoise/            AI 降噪模型（仅当包内 ffmpeg 支持 arnndn 时打入）
 set -e
@@ -27,13 +26,13 @@ STAGE="$STAGE_ROOT/ZhiYing-portable-linux"
 DIST="$REPO/dist"
 
 [ -x "$BUILD/知映" ] || { echo "[pack] 未找到 $BUILD/知映，请先编译"; exit 1; }
-for tool in "$EXT/ffmpeg/ffmpeg" "$EXT/sherpa/bin/sherpa-onnx-offline" "$EXT/llama/llama-cli"; do
+for tool in "$EXT/ffmpeg/ffmpeg" "$EXT/sherpa/bin/sherpa-onnx-offline"; do
   [ -x "$tool" ] || { echo "[pack] 缺外部组件 $tool，请先跑 tools/fetch_linux_externals.sh"; exit 1; }
 done
 
 echo "[pack] 1/8 准备 staging ..."
 rm -rf "$STAGE"
-mkdir -p "$STAGE"/{lib,plugins,translations,tools/ffmpeg/bin,tools/llama,tools/rnnoise}
+mkdir -p "$STAGE"/{lib,plugins,translations,tools/ffmpeg/bin,tools/rnnoise}
 cp "$BUILD/知映" "$STAGE/知映"
 
 echo "[pack] 2/8 拷贝 Qt 插件 ..."
@@ -93,26 +92,16 @@ MISSING=$(find "$STAGE/知映" "$STAGE/lib" "$STAGE/plugins" -type f -exec file 
   | grep 'not found' | sort -u || true)
 [ -n "$MISSING" ] && { echo "[pack][WARN] 存在未解析依赖（多半在排除名单之外，需人工确认）:"; echo "$MISSING"; }
 
-echo "[pack] 4/8 外部工具：ffmpeg / sherpa-onnx / llama-cli ..."
+echo "[pack] 4/8 外部工具：ffmpeg / sherpa-onnx ..."
 cp "$EXT/ffmpeg/ffmpeg" "$STAGE/tools/ffmpeg/bin/ffmpeg"
 mkdir -p "$STAGE/tools/sherpa/bin" "$STAGE/tools/sherpa/lib"
 cp -a "$EXT/sherpa/bin/." "$STAGE/tools/sherpa/bin/"
 cp -a "$EXT/sherpa/lib/." "$STAGE/tools/sherpa/lib/"
-cp "$EXT/llama/llama-cli" "$STAGE/tools/llama/llama-cli"
 
 echo "[pack] 5/8 模型与数据文件 ..."
 # SenseVoice 模型（跨平台直接复用 Windows 侧下载的同一份）
 cp "$REPO/tools/sherpa/model.int8.onnx" "$STAGE/tools/sherpa/"
 cp "$REPO/tools/sherpa/tokens.txt" "$STAGE/tools/sherpa/"
-# GGUF：只带 1.5B（校对）与 3B；跳过损坏的 Qwen3-4B 与已弃用的 7B（文件名小写）
-shopt -s nullglob
-for g in "$REPO"/tools/llama/*.gguf; do
-  n=$(basename "$g" | tr 'A-Z' 'a-z')
-  case "$n" in
-    *qwen2.5-1.5b*|*qwen2.5-3b*) cp "$g" "$STAGE/tools/llama/"; echo "  + $(basename "$g")" ;;
-    *) echo "  - 跳过 $(basename "$g")" ;;
-  esac
-done
 # 字体（OFL 可分发）
 cp -r "$REPO/tools/fonts" "$STAGE/tools/fonts"
 # AI 降噪模型：仅当包内 ffmpeg 支持 arnndn 时打入；否则不拷（DenoisePreset 找不到
@@ -156,9 +145,9 @@ cat > "$STAGE/使用说明-Linux.txt" <<'EOF'
   2. 终端执行:  chmod +x run.sh && ./run.sh
      （或直接运行目录内「知映」，但需自设 LD_LIBRARY_PATH/QT_PLUGIN_PATH，建议用 run.sh）
 
-字幕识别 / AI 校对 / AI 断点
-  - SenseVoice 识别、llama.cpp 校对（Qwen2.5-1.5B）、3B 模型均已内置，开箱即用。
-  - 内容总结 / AI 自动断点走智谱免费 API（glm-4-flash）：
+字幕识别 / 云端 AI 功能
+  - SenseVoice 识别已内置（本地离线），开箱即用。
+  - AI 校对 / 内容总结 / AI 自动断点走智谱免费 API（glm-4-flash）：
     设置 → 在线 API → 粘贴 API Key（https://open.bigmodel.cn 免费注册）。
 
 可能需要的系统组件（主流桌面发行版一般已带）
@@ -173,8 +162,8 @@ cat > "$STAGE/使用说明-Linux.txt" <<'EOF'
 
 开源组件
   - Qt 6.4.2 (LGPLv3) / OpenCV 4.6 (Apache 2.0) / FFmpeg (GPL, 静态构建)
-  - sherpa-onnx 1.13.7 (Apache 2.0) / llama.cpp (MIT) / SenseVoice-small (Apache 2.0)
-  - Qwen2.5 1.5B/3B GGUF (Apache 2.0) / 思源黑体 (SIL OFL 1.1)
+  - sherpa-onnx 1.13.7 (Apache 2.0) / SenseVoice-small (Apache 2.0)
+  - 思源黑体 (SIL OFL 1.1)
 EOF
 
 echo "[pack] 8/8 离线自检 + 压缩 ..."
