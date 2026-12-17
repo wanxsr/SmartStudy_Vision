@@ -24,7 +24,6 @@ struct Result
 };
 
 bool configured();        // Vault 目录已设置
-QString vaultPath();      // 当前 Vault 根（未配置返回空串）
 QString appFolderName();  // Vault 内的应用子文件夹名（"知映"）
 
 // 增量导出该视频的全部卡片 + 课程总览；未配置 Vault 时 Result.errors 给出原因

@@ -50,13 +50,6 @@ public:
     // 全量读取（知识地图聚合用；数据量=知识点条数，GUI 线程一次查询可承受）
     QVector<KnowledgePoint> all() const;
 
-    // ---- 单条手动管理（知识中心「知识点」面板的新增/编辑/删除）----
-    // 新增一条：成功回填 p->id 并返回该 id；同视频已有同名 term 视为重复返回 -1
-    int addPoint(KnowledgePoint *p);
-    // 按 id 更新 term/别名/出处时间/片段（source 与 path 不变）；term 撞同视频其他条目返回 false
-    bool updatePoint(const KnowledgePoint &p);
-    bool removePoint(int id);
-
     // 跨视频检索：任一词命中 term/别名/片段即入选，按 score 降序（同分按出处时间靠前）
     QVector<KnowledgeHit> search(const QStringList &terms, int limit = 40) const;
 

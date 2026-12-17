@@ -221,7 +221,7 @@ void TaskManager::stopAll()
     if (m_frameOcr)
         m_frameOcr->stop();
     if (m_polisher)
-        m_polisher->stop(); // 队列优化任务的 llama 进程不在 ProcessRegistry，须显式停
+        m_polisher->stop(); // 队列优化任务走在线请求、不在 ProcessRegistry，须显式停（作废在途请求与排队块）
     if (m_translator)
         m_translator->stop(); // 作废在途翻译请求与排队块
     if (m_denoiseProc) {
@@ -1789,7 +1789,7 @@ void TaskManager::cancelTask(int id)
         m_polishTaskId = -1;
         m_polishQueue.clear();
         if (m_polisher)
-            m_polisher->cancelFor(item.path); // 在跑的 llama 作废、排队块丢弃
+            m_polisher->cancelFor(item.path); // 在跑的校对请求作废、排队块丢弃
         finishCancelled(id, QStringLiteral("用户取消，已丢弃优化进度"));
         return;
     case TaskOp::Denoise:

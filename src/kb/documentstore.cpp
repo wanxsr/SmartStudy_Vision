@@ -221,39 +221,12 @@ KnowledgeDocument DocumentStore::documentById(int id) const
     return d;
 }
 
-int DocumentStore::documentCount() const
-{
-    if (!ensureDb())
-        return 0;
-    QSqlQuery q(db());
-    if (!q.exec(QStringLiteral("SELECT COUNT(*) FROM documents")) || !q.next())
-        return 0;
-    return q.value(0).toInt();
-}
-
 bool DocumentStore::removeDocument(int id)
 {
     if (id <= 0 || !ensureDb())
         return false;
     QSqlQuery q(db());
     q.prepare(QStringLiteral("DELETE FROM documents WHERE id = ?"));
-    q.addBindValue(id);
-    if (!q.exec() || q.numRowsAffected() <= 0)
-        return false;
-    emit changed();
-    return true;
-}
-
-bool DocumentStore::updateBody(int id, const QString &bodyMd)
-{
-    if (id <= 0 || !ensureDb())
-        return false;
-    QSqlQuery q(db());
-    q.prepare(QStringLiteral(
-        "UPDATE documents SET body_md = ?, version = version + 1, updated_at = ? "
-        "WHERE id = ?"));
-    q.addBindValue(bodyMd);
-    q.addBindValue(QDateTime::currentMSecsSinceEpoch());
     q.addBindValue(id);
     if (!q.exec() || q.numRowsAffected() <= 0)
         return false;

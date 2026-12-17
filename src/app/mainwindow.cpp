@@ -222,7 +222,7 @@ void MainWindow::resizeEvent(QResizeEvent *event)
 }
 
 // 用户在识别/导出进行中关窗时，QProcess 的子进程不会随父进程退出，
-// 这里统一补杀注册过的 ffmpeg/llama-cli 等外部进程，避免孤儿进程占用 CPU
+// 这里统一补杀注册过的 ffmpeg/sherpa-onnx 等外部进程，避免孤儿进程占用 CPU
 void MainWindow::closeEvent(QCloseEvent *event)
 {
     // 助手窗已无 parent（任务栏独立显示）：主窗口关闭时必须显式一并关闭，
@@ -685,7 +685,7 @@ void MainWindow::buildMenus()
     auto *toolMenu = menuBar()->addMenu(QStringLiteral("工具(&T)"));
     // 注：真实逻辑由 wireXxxSignals 统一接线，这里只建动作，避免与工具栏/右键重复并出现假日志
     registerAction(QStringLiteral("tool.subtitle"), toolMenu->addAction(QStringLiteral("生成字幕")));
-    // 字幕校对改为手动入口：识别完成后不再自动跑本地 1.5B 模型
+    // 字幕校对改为手动入口：识别完成后不再自动跑云端校对
     registerAction(QStringLiteral("tool.polish"),
                    toolMenu->addAction(QStringLiteral("AI 优化字幕（重新校对当前视频）")));
     // 翻译字幕（双语，2026-11-13 自子项目移植）：入队 Translate 任务，译文回填字幕存储
@@ -4449,10 +4449,6 @@ void MainWindow::ensureFigureNotes(const QString &pdf, const std::function<void(
         onReady();
         return;
     }
-#ifndef HAVE_QTPDF
-    onReady();
-    return;
-#else
     QPdfDocument doc;
     if (doc.load(pdf) != QPdfDocument::Error::None) {
         onReady();
@@ -4479,7 +4475,6 @@ void MainWindow::ensureFigureNotes(const QString &pdf, const std::function<void(
         onReady();
         return;
     }
-#endif // HAVE_QTPDF
     const QString prompt = QStringLiteral(
         "以下是论文《%1》第 %2 页的页图（按此顺序）。请逐页描述其中的表格与图："
         "表格转成 Markdown 数据（表头+行，数值照抄），图说明类型/坐标轴/趋势。"

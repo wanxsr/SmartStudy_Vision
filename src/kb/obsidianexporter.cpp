@@ -213,11 +213,6 @@ bool configured()
     return !AppSettings::obsidianVault().isEmpty();
 }
 
-QString vaultPath()
-{
-    return AppSettings::obsidianVault();
-}
-
 QString appFolderName()
 {
     return QStringLiteral("知映");

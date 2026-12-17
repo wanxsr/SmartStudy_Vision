@@ -170,7 +170,7 @@ qt_add_executable(ZhiYing
 )
 
 # 各功能模块目录加入头文件搜索路径，源码内仍以文件名直接 include
-foreach(module_dir app player course subtitle clip fx task export llm summary kb agent pdf)
+foreach(module_dir app player course subtitle clip fx task export llm kb agent pdf)
     target_include_directories(ZhiYing PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src/${module_dir})
 endforeach()
@@ -210,7 +210,7 @@ endif()
 # ---- Qt PDF（讲义/论文解析与查看器，可选组件）----
 # 未装时 find_package 静默跳过：HAVE_QTPDF 不定义，PDF 功能自动降级（解析任务与
 # 查看器给出可行动提示），编译照常通过——与 OpenCV 的硬依赖不同，这里刻意降级。
-# 装法：Qt MaintenanceTool → Qt 6.8.3 → MinGW 64-bit → Additional Libraries → Qt PDF
+# 装法：Qt MaintenanceTool → 对应 Qt 版本 → MinGW 64-bit → Additional Libraries → Qt PDF
 find_package(Qt6 COMPONENTS Pdf PdfWidgets QUIET)
 if(TARGET Qt6::Pdf AND TARGET Qt6::PdfWidgets)
     target_compile_definitions(ZhiYing PRIVATE HAVE_QTPDF)

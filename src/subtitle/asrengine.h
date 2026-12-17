@@ -22,16 +22,13 @@ public:
 
     virtual QString id() const = 0;
 
-    void setModelPath(const QString &path) { m_modelPath = path; }
-    QString modelPath() const { return m_modelPath; }
-
     // 整段识别（0 ~ durationMs）。若返回空列表，则表示失败或用户取消。
     // onCue 可选：识别/生成到一条字幕时实时回调，供"边处理边叠加"。
     virtual QVector<Subtitle::Cue> run(const QString &mediaPath, qint64 durationMs,
                                        const ProgressFn &progress, const CueFn &onCue = {}) = 0;
 
     // 分段识别 [startMs, startMs + durationMs)，返回带绝对时间戳的字幕。
-    // 供"锚定播放进度、分段跟读生成、拖动即中止重锚"场景。
+    // 供"锚定播放进度、滚动窗口识别、拖动即中止重锚"场景。
     virtual QVector<Subtitle::Cue> runRange(const QString &mediaPath, qint64 startMs,
                                             qint64 durationMs, const ProgressFn &progress,
                                             const CueFn &onCue = {}) = 0;
@@ -39,9 +36,6 @@ public:
     virtual void resetCancel() = 0;
     // 是否已请求取消（run 返回后仍可查询，供调用方区分“失败”与“被取消”）
     virtual bool cancelRequested() const = 0;
-
-protected:
-    QString m_modelPath;
 };
 
 // 引擎工厂：按设置/可用性返回 SenseVoice 或模拟引擎。

@@ -497,17 +497,6 @@ void CardStore::removeManifest(int cardId)
     q.exec();
 }
 
-void CardStore::removeManifestFor(const QString &path)
-{
-    if (path.isEmpty() || !ensureDb())
-        return;
-    QSqlQuery q(db());
-    q.prepare(QStringLiteral("DELETE FROM export_manifest WHERE card_id IN "
-                             "(SELECT id FROM knowledge_card WHERE path = ?)"));
-    q.addBindValue(path);
-    q.exec();
-}
-
 int CardStore::removeOrphanManifests()
 {
     if (!ensureDb())

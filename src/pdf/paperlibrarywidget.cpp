@@ -205,7 +205,6 @@ PaperLibraryWidget::PaperLibraryWidget(QWidget *parent)
         // 文献出口（P0b 收尾）：BibTeX/RIS 从首页文本猜元数据（抽不到的字段不写，
         // 条目 note 指回 PDF 路径便于人工补全——绝不编造）
         menu.addAction(QStringLiteral("整篇翻译（术语表一致）"))->setData(QStringLiteral("translateWhole"));
-        menu.addAction(QStringLiteral("整篇翻译（术语表一致）"))->setData(QStringLiteral("translateWhole"));
         menu.addAction(QStringLiteral("导出 BibTeX"))->setData(QStringLiteral("bib"));
         menu.addAction(QStringLiteral("导出 RIS"))->setData(QStringLiteral("ris"));
         menu.addAction(QStringLiteral("移除文献（含解析）"))->setData(QStringLiteral("remove"));
@@ -234,8 +233,6 @@ PaperLibraryWidget::PaperLibraryWidget(QWidget *parent)
                     }
                 }
             } else if (op == QStringLiteral("translateWhole"))
-                emit translateWholeRequested(pdf);
-            else if (op == QStringLiteral("translateWhole"))
                 emit translateWholeRequested(pdf);
             else if (op == QStringLiteral("remove"))
                 emit removePaperRequested(pdf); // 三表清理（批注/阅读状态/术语表/图表）在主窗口 purge 侧统一做

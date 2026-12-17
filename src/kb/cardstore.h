@@ -68,7 +68,6 @@ public:
     QVector<CardManifestEntry> manifestFor(const QString &path) const;
     bool setManifest(int cardId, const QString &relPath, const QString &contentHash);
     void removeManifest(int cardId);
-    void removeManifestFor(const QString &path);
     // 全库清理指向已不存在卡片的清单行（分段卡整批替换会留下旧 id 的行）；返回删除行数
     int removeOrphanManifests();
 

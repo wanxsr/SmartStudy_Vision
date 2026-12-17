@@ -104,7 +104,6 @@ signals:
     void livePolishCancelRequested(const QString &path);
     // 字幕生成中的流式片段（供主窗口把已识别部分实时叠加到当前播放画面）
     void subtitlePartial(const QString &path);
-    // 内容总结的流式片段（已累积到当前的全文，供主窗口边收边显示到总结面板）
 
 private:
     void processNext();

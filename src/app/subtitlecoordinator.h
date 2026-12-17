@@ -56,11 +56,11 @@ public:
     void onChunkFinished(const QString &path, int changed = 0);
 
     // ---- 供主窗口其余流程使用 ----
-    bool polishUsable() const; // 手动 AI 优化可用（1.5B 模型 + 本地推理通道就绪）
+    bool polishUsable() const; // 手动 AI 优化可用（已配置在线 API Key）
     void polishSubtitles(const QString &path); // 手动触发整片校对（可重复调用）
     void persistSubtitles(const QString &path);
     void cancelPolishFor(const QString &path); // 移除课程：丢弃该视频排队/在跑校对块
-    void shutdownPolish() const;               // 关窗：停校对（杀 llama 进程+清排队块）
+    void shutdownPolish() const;               // 关窗：停校对（作废在途在线请求+清排队块）
 
 signals:
     void notifyUser(const QString &message, int timeoutMs); // → 主窗口状态栏

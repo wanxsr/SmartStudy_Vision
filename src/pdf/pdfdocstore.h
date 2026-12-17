@@ -89,7 +89,6 @@ public:
     bool unlink(const QString &videoPath, const QString &pdfPath);
     QStringList pdfsForVideo(const QString &videoPath) const; // 按关联时间先后
     QStringList videosForPdf(const QString &pdfPath) const;   // 反查：哪些视频挂着这份 PDF
-    bool isLinked(const QString &videoPath, const QString &pdfPath) const;
     // 全局文献库（文献层列表）：全部已解析 PDF（含无视频挂靠的）——按路径升序
     QStringList allPapers() const;
 

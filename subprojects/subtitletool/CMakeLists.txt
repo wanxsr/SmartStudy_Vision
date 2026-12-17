@@ -22,12 +22,10 @@ find_package(Qt6 REQUIRED COMPONENTS Core Gui Widgets Network Concurrent Sql)
 # 全部文件写入（音频抽取/烧录/日志全灭）。预览因此改为 ffmpeg 抽帧 + QTimer 轮播
 #（见 previewpanel），进程内不再出现任何 FFmpeg 库。
 
-# 子项目自有源码：管线编排 + 云端翻译器 + 拖拽窗口 + 烧录工具/预览面板 + API 设置对话框/配置库 + 入口 + AppSettings 兼容层
+# 子项目自有源码：管线编排 + 拖拽窗口 + 烧录工具/预览面板 + API 设置对话框/配置库 + 入口 + AppSettings 兼容层
 set(SUBTOOL_SOURCES
     subtitlepipeline.cpp
     subtitlepipeline.h
-    subtitletranslator.cpp
-    subtitletranslator.h
     videoburner.cpp
     videoburner.h
     previewpanel.cpp
@@ -42,13 +40,14 @@ set(SUBTOOL_SOURCES
     appsettings_compat.cpp
 )
 
-# 与主程序共享的管线源码（音视频定位/识别/校对/存储/日志/子进程注册/字体库）
+# 与主程序共享的管线源码（音视频定位/识别/校对/翻译/存储/日志/子进程注册/字体库）
 set(SHARED_SOURCES
     ${REPO_ROOT}/src/subtitle/asrengine.cpp        ${REPO_ROOT}/src/subtitle/asrengine.h
     ${REPO_ROOT}/src/subtitle/sensevoiceengine.cpp ${REPO_ROOT}/src/subtitle/sensevoiceengine.h
     ${REPO_ROOT}/src/subtitle/asrhelpers.cpp       ${REPO_ROOT}/src/subtitle/asrhelpers.h
     ${REPO_ROOT}/src/subtitle/subtitlestore.cpp    ${REPO_ROOT}/src/subtitle/subtitlestore.h
     ${REPO_ROOT}/src/subtitle/subtitletypes.h
+    ${REPO_ROOT}/src/subtitle/subtitletranslator.cpp ${REPO_ROOT}/src/subtitle/subtitletranslator.h
     ${REPO_ROOT}/src/subtitle/textpolisher.cpp     ${REPO_ROOT}/src/subtitle/textpolisher.h
     ${REPO_ROOT}/src/llm/llmutils.cpp              ${REPO_ROOT}/src/llm/llmutils.h
     ${REPO_ROOT}/src/llm/generationguard.h
@@ -65,20 +64,18 @@ qt_add_executable(SubtitleTool
 )
 
 # 头文件搜索路径：管线源码 #include "文件名" 直解析。
-# src/silence 仅被 asrhelpers.h/sensevoiceengine.cpp 的头链包含（silencestore.h）；
 # src/fx 仅为 settingsdialog.h 的 include 链（videoenhancer.h，Qt 头文件、无 OpenCV）——
-# 两个目录都不编译任何源码。
+# 该目录不编译任何源码。
 target_include_directories(SubtitleTool PRIVATE
     ${CMAKE_CURRENT_LIST_DIR}
     ${REPO_ROOT}/src/app
     ${REPO_ROOT}/src/subtitle
     ${REPO_ROOT}/src/llm
-    ${REPO_ROOT}/src/silence
     ${REPO_ROOT}/src/fx
 )
 
 # 开发期源码根注入（与主程序同款，见 src/app/devroot.h）：exe 落在任何构建目录都能
-# 回源码树找 tools/sherpa、tools/llama 模型；发布机上该路径不存在，候选自动失效
+# 回源码树找 tools/sherpa 模型；发布机上该路径不存在，候选自动失效
 target_compile_definitions(SubtitleTool PRIVATE ZHIYING_DEV_ROOT=${REPO_ROOT})
 
 target_link_libraries(SubtitleTool PRIVATE

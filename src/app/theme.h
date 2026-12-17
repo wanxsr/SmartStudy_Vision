@@ -187,11 +187,6 @@ QStatusBar {
 QStatusBar::item { border: none; }
 
 #videoSurface { background-color: #1A1A1A; }
-#logEdit {
-    font-family: "Consolas", "Courier New", monospace;
-    font-size: 12px;
-}
-#placeholderTitle { color: #9E9E9E; font-size: 14px; }
 
 /* ---- 右栏浮层面板（#rightPanel）紧凑化：行高/内距收紧，同屏多信息 ---- */
 #rightPanel QTabWidget::pane { border: 1px solid #555555; border-top: none; }

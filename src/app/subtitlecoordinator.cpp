@@ -271,7 +271,7 @@ void SubtitleCoordinator::cancelPolishFor(const QString &path)
 
 void SubtitleCoordinator::shutdownPolish() const
 {
-    // 校对进程不在 ProcessRegistry 里，须显式停（杀 llama 进程+清排队块）
+    // 校对走在线请求、不在 ProcessRegistry 里，须显式停（作废在途请求+清排队块）
     if (m_polisher)
         m_polisher->stop();
 }

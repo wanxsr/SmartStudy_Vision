@@ -45,9 +45,7 @@ public:
     QVector<KnowledgeDocument> allDocuments() const;              // updated_at 降序
     QVector<KnowledgeDocument> documentsByType(const QString &type) const;
     KnowledgeDocument documentById(int id) const;                 // 找不到返回 id=0
-    int documentCount() const;
     bool removeDocument(int id);
-    bool updateBody(int id, const QString &bodyMd);               // 手动编辑/再生成覆盖（version+1）
 
     // 视频派生文档刷新：按该视频源内当前状态组装 summary/card/point_index/mindmap/
     // keyframes/quiz 六类并 upsert（空类跳过不删）。迁移器与任务完成回调共用同一实现。

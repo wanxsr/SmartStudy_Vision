@@ -70,7 +70,7 @@ public:
         constexpr int kPhraseCount = static_cast<int>(sizeof(kPhrases) / sizeof(MockPhrase));
         const qint64 endMs = startMs + durationMs;
 
-        // 模拟耗时：与窗口时长弱相关且设上限（交互式跟读要求够快）
+        // 模拟耗时：与窗口时长弱相关且设上限（实时字幕窗口要求够快）
         const int simMs = qBound(120, static_cast<int>(durationMs / 60), 900);
         const qint64 tickMs = qMax<qint64>(3, simMs / 20);
 

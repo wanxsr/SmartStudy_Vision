@@ -495,18 +495,6 @@ QStringList PdfDocStore::videosForPdf(const QString &pdfPath) const
     return out;
 }
 
-bool PdfDocStore::isLinked(const QString &videoPath, const QString &pdfPath) const
-{
-    if (videoPath.isEmpty() || pdfPath.isEmpty() || !ensureDb())
-        return false;
-    QSqlQuery q(db());
-    q.prepare(QStringLiteral(
-        "SELECT 1 FROM pdf_links WHERE video_path = ? AND pdf_path = ? LIMIT 1"));
-    q.addBindValue(videoPath);
-    q.addBindValue(pdfPath);
-    return q.exec() && q.next();
-}
-
 bool PdfDocStore::replaceAlign(const QString &videoPath, const QString &pdfPath,
                                const QVector<PdfAlignRange> &ranges)
 {
